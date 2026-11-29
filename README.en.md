@@ -41,6 +41,8 @@ If this project has been useful to you, you can buy the author a coffee ☕️
 
 Tabs work like a browser. Any tab can be split into two panes showing two different folders, and you can drag files (or whole folders) from one side to the other.
 
+Dragging uses the left button, and what happens depends on the keys and the drive: hold `Ctrl` to **copy**, hold `Shift` to **move**, or press nothing to **move on the same drive and copy across drives**. You can drop onto a folder row, a breadcrumb at the top, or a sidebar entry; dropping on the sidebar's **Recycle Bin** deletes the items (with confirmation and an undo entry).
+
 When split, `Ctrl+W` closes the right pane first, and a second press closes the tab.
 
 With many tabs open, put the mouse wheel over the tab bar to scroll it sideways; an address bar whose path is too long scrolls the same way.
