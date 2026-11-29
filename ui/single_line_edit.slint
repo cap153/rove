@@ -114,6 +114,11 @@ export component SingleLineEdit inherits Rectangle {
         wrap: no-wrap;
     }
     private property <length> content-w: measure.preferred-width;
+    /// 文字是否**真的**放不下（留 2px 死区）。
+    ///
+    /// 死区是为了吃掉浮层与输入框两套测量之间的亚像素差：差个零点几像素时
+    /// 按「溢出」处理会让字先滚一点点，开头的笔画被浮层左边裁掉半截。
+    private property <bool> overflows: root.content-w > root.width + 2px;
     /// 文本向左偏移的量（0 = 显示文本开头）
     private property <length> scroll-x: 0px;
     /// 用户是否已真正动过这个框（敲键盘）。
@@ -215,7 +220,11 @@ export component SingleLineEdit inherits Rectangle {
                 root.drag-ticks = root.drag-ticks + 1;
                 root.user-touched = true;
             }
-            if (root.user-touched) {
+            // 文字本来就放得下时**绝不偏移**：形如 `pos.x - width + caret-margin`
+            // 的跟随在「刚好放得下、还差几个像素」的情况下会算出个位数偏移，
+            // 于是字先向左滚一点点，开头的笔画被浮层左边裁掉半截 ——
+            // 表现就是「框明明还有空余，字却先吃掉一点开头」。
+            if (root.user-touched && root.overflows) {
                 let visible-x = pos.x - root.scroll-x;
                 if (visible-x < 0px) {
                     root.scroll-x = max(0px, pos.x);
@@ -300,6 +309,11 @@ export component SingleLineEdit inherits Rectangle {
         return min(24, 4 + (root.hold-ticks / 4) * 4);
     }
     function clamp-scroll() {
-        root.scroll-x = max(0px, min(root.scroll-x, root.content-w - root.width + root.caret-margin));
+        // 余量只在真正溢出时才给：以前一律按 `content-w - width + caret-margin`
+        // 封顶，文字放得下（差值是个负的个位数）时仍允许偏出去 caret-margin，
+        // 结果就是框还有空余、字却先滚了一下。
+        root.scroll-x = !root.overflows
+            ? 0px
+            : max(0px, min(root.scroll-x, root.content-w - root.width + root.caret-margin));
     }
 }
