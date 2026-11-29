@@ -92,6 +92,7 @@ pub enum DropEffect {
 pub fn begin_drag_out<F: Fn() + 'static>(
     paths: &[PathBuf],
     icon_px: u32,
+    owner: isize,
     on_feedback: F,
 ) -> DragOutOutcome {
     if paths.is_empty() {
@@ -99,7 +100,7 @@ pub fn begin_drag_out<F: Fn() + 'static>(
     }
     DRAG_RELEASED.store(false, Ordering::SeqCst);
     IS_DRAGGING.store(true, Ordering::SeqCst);
-    let res = drag_out_impl(paths, icon_px, Box::new(on_feedback));
+    let res = drag_out_impl(paths, icon_px, owner, Box::new(on_feedback));
     IS_DRAGGING.store(false, Ordering::SeqCst);
     res
 }
@@ -108,13 +109,19 @@ pub fn begin_drag_out<F: Fn() + 'static>(
 pub fn begin_drag_out<F: Fn() + 'static>(
     _paths: &[PathBuf],
     _icon_px: u32,
+    _owner: isize,
     _on_feedback: F,
 ) -> DragOutOutcome {
     DragOutOutcome::Cancelled
 }
 
 #[cfg(windows)]
-fn drag_out_impl(paths: &[PathBuf], icon_px: u32, on_feedback: Box<dyn Fn()>) -> DragOutOutcome {
+fn drag_out_impl(
+    paths: &[PathBuf],
+    icon_px: u32,
+    owner: isize,
+    on_feedback: Box<dyn Fn()>,
+) -> DragOutOutcome {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
         BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
@@ -241,11 +248,10 @@ fn drag_out_impl(paths: &[PathBuf], icon_px: u32, on_feedback: Box<dyn Fn()>) ->
     /// 必须用取图返回的**真实 (w,h)** 建位图：SIIGBF_RESIZETOFIT 可能返回小于
     /// 请求尺寸的位图，按请求尺寸写会裁掉图标一角。
     fn make_drag_bitmap(path: &std::path::Path, icon_px: u32) -> Option<(HBITMAP, SIZE)> {
-        let (w, h, rgba) = match crate::ops::thumbs::get_thumbnail_timed(path, icon_px) {
-            Ok((w, h, rgba, _)) if w > 0 && h > 0 => (w, h, rgba),
-            // 大尺寸请求被缩略图管线拒绝时退回系统图标（较小但完整）。
-            _ => crate::ops::thumbs::get_system_icon(path)?,
-        };
+        // 拖拽图像是在 UI 线程上同步取的：必须用不重试的那个版本，
+        // 否则 E_PENDING 的退避重试（250/500/1000/2000/4000ms，合计近 8 秒）
+        // 会把整次拖拽卡在原地。取不到就直接没有图像。
+        let (w, h, rgba) = crate::ops::thumbs::get_thumbnail_fast(path, icon_px)?;
         let pixels = (w as usize).checked_mul(h as usize)?;
         if pixels == 0 || rgba.len() < pixels * 4 {
             return None;
@@ -278,6 +284,9 @@ fn drag_out_impl(paths: &[PathBuf], icon_px: u32, on_feedback: Box<dyn Fn()>) ->
     unsafe {
         // 1. 确保当前主线程完全初始化 OLE 拖放子系统
         let _ = OleInitialize(None);
+        // 从这里开始计时：解析 PIDL、建数据对象、取拖拽图像全都在 UI 线程上
+        // 同步跑，网络路径 / 大图标都可能拖慢「按下到拖拽真正开始」这一段。
+        let setup_started = std::time::Instant::now();
 
         // 2. 将文件路径转换为绝对 PIDL（清理路径尾部斜杠，防止文件夹解析失败）
         let mut full_pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(paths.len());
@@ -396,12 +405,26 @@ fn drag_out_impl(paths: &[PathBuf], icon_px: u32, on_feedback: Box<dyn Fn()>) ->
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let effects = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0);
-            let _ = h.DragEnter(GetForegroundWindow(), &shell_obj, &pt, effects);
+            // 拖拽图像挂在我们自己的窗口上：`GetForegroundWindow()` 在「焦点刚被
+            // 别人拿走 / 从托盘唤起后立刻开始拖」时会指向别的程序，图像被挂到
+            // 别人的窗口上，跟随与裁切都可能不对。
+            let drag_owner = if owner != 0 {
+                windows::Win32::Foundation::HWND(owner as *mut std::ffi::c_void)
+            } else {
+                GetForegroundWindow()
+            };
+            let _ = h.DragEnter(drag_owner, &shell_obj, &pt, effects);
         }
 
         // 6. 发起原生 OLE 拖放
         let source: IDropSource = DropSource { on_feedback, helper: drag_helper.clone() }.into();
         let mut out_effect = DROPEFFECT(0);
+        crate::logv!(
+            "[drag] 准备耗时={:?} n={} icon_px={}",
+            setup_started.elapsed(),
+            paths.len(),
+            icon_px
+        );
         let drag_started = std::time::Instant::now();
         let hr = DoDragDrop(
             &shell_obj,

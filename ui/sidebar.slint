@@ -20,8 +20,11 @@ export component Sidebar inherits Rectangle {
     /// 重新求值，重排/展开/滚动后各行仍上报旧坐标；这里用一个显式自增属性做
     /// 触发器，变化后每行的 `row-geom` 必然重算并重发一次。
     in-out property <int> geom-epoch: 0;
+    /// 外部（Rust）请求重报几何：收到新值就让 `geom-epoch` 自增一次。
+    in-out property <int> query-push: 0;
     private property <bool> geom-republish: true;
     changed items => { root.geom-republish = true; }
+    changed query-push => { root.geom-epoch += 1; }
     changed width => { root.geom-republish = true; }
     changed height => { root.geom-republish = true; }
     // 0ms：等当前这批布局结算完再自增，拿到的是新坐标。
@@ -43,6 +46,9 @@ export component Sidebar inherits Rectangle {
     /// 「快速访问」条目拖拽排序（含回收站），参数含义同 header_drag。
     callback quick_drag(index: int, phase: int, y: length);
     in property <bool> drop-visible: false;
+    /// 拖拽悬停到哪一行（item.id；空 = 没有）。落点高亮由 Slint 画：
+    /// GDI 那套在 Skia/Direct3D 12 下会被交换链盖掉。
+    in property <string> drop-highlight-id: "";
     in property <length> drop-y: 0px;
     /// 「添加到暂存盘」动作被关掉时，临时暂存盘整块不渲染（Rust 下发）。
     in property <bool> staging-visible: true;
@@ -133,10 +139,28 @@ export component Sidebar inherits Rectangle {
                     border-radius: Theme.dark ? 8px : 0px;
                     background: (root.active-id == item.id)
                         ? Theme.bg-selected
-                        : (item-ta.has-hover ? Theme.bg-hover : transparent);
+                        : ((root.drop-highlight-id != "" && item.id == root.drop-highlight-id)
+                            ? Theme.bg-selected
+                            : (item-ta.has-hover ? Theme.bg-hover : transparent));
                     border-width: (Theme.dark && root.active-id == item.id) ? 1px : 0px;
                     border-color: Theme.accent.transparentize(0.45);
                     animate background { duration: 100ms; easing: ease-out; }
+
+                    // 拖拽悬停：和文件行一样的虚线框。
+                    if (root.drop-highlight-id != "" && item.id == root.drop-highlight-id) : Path {
+                        x: 1px;
+                        y: 1px;
+                        width: parent.width - 2px;
+                        height: parent.height - 2px;
+                        stroke: Theme.accent;
+                        stroke-width: 1px;
+                        stroke-dash-array: [4px, 3px];
+                        MoveTo { x: 0; y: 0; }
+                        LineTo { x: parent.width / 1px; y: 0; }
+                        LineTo { x: parent.width / 1px; y: parent.height / 1px; }
+                        LineTo { x: 0; y: parent.height / 1px; }
+                        LineTo { x: 0; y: 0; }
+                    }
 
                     // 选中态指示条：暗色是胶囊内的圆角小竖条，亮色是贴边通高竖条。
                     if (root.active-id == item.id) : Rectangle {

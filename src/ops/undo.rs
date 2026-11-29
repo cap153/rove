@@ -232,6 +232,16 @@ impl UndoStack {
             );
             return;
         }
+        // 一次操作 = 一条记录 = 一次 Ctrl+Z。这里逐条打出来：真机出现
+        // 「一次撤销恢复了两个文件」时，能直接看出是一条记录里塞了两对路径，
+        // 还是两个操作被并成了一条。
+        crate::logln!(
+            "[undo] 记录 #{} {} paths={} 内容={:?}",
+            self.undo.len() + 1,
+            kind.undo_label(),
+            kind.path_count(),
+            kind
+        );
         self.undo.push(kind);
         if self.undo.len() > MAX_UNDO {
             self.undo.remove(0);
@@ -335,7 +345,9 @@ pub fn pair_created(sources: &[PathBuf], created: &[PathBuf]) -> Vec<(PathBuf, P
         if let Some(index) = created
             .iter()
             .enumerate()
-            .position(|(i, c)| !used[i] && c.file_name() == want)
+            // 源和目标同一条路径不算移动：记下来只会得到一条「把 X 搬回 X」的
+            // 假撤消记录（真机上出现过：撤销时报告成功，实际什么也没动）。
+            .position(|(i, c)| !used[i] && c.file_name() == want && *c != *src)
         {
             used[index] = true;
             pairs.push((src.clone(), created[index].clone()));

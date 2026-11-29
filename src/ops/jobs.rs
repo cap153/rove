@@ -79,6 +79,9 @@ pub struct JobSummary {
     /// 撤消 / 重做任务是被**用户取消**的（不是失败）：记录要退回原栈，
     /// 别的失败则把记录扔掉（见 `UndoStack::drop_undo`）。
     pub cancelled: bool,
+    /// 这次真正删掉的路径（删除任务才填）。侧栏据此立刻摘掉指向它们的
+    /// 「固定到快速访问」项，不用等后台核对。
+    pub deleted: Vec<PathBuf>,
     /// 任务完成后要选中 / 滚进视野的条目（目前只有「从回收站剪切粘贴」
     /// 用得上：那些路径是还原之后才知道的，UI 提交任务时拿不到）。
     pub select: Vec<PathBuf>,
@@ -275,6 +278,14 @@ fn run_transfer(
                         }
                     };
                     // 一条都没落地就别记（全被跳过 / 同名全冲突时列表还是空的）。
+                    if entry.path_count() == 0 && !sources.is_empty() {
+                        crate::logln!(
+                            "[undo] !!! 移动没有产生新条目（同名目录被合并 / 全部被跳过），\
+                             这次操作无法撤消：{:?} -> {:?}",
+                            sources,
+                            dest_dir
+                        );
+                    }
                     (entry.path_count() > 0).then_some(entry)
                 };
                 JobSummary {
@@ -432,6 +443,7 @@ fn run_delete(
                 },
                 affected_dirs: affected,
                 failed: 0,
+                deleted: if aborted { Vec::new() } else { paths.to_vec() },
                 outcome: if aborted {
                     JobOutcome::Other
                 } else {
@@ -799,7 +811,13 @@ fn apply_history(entry: &mut crate::ops::undo::Kind, redo: bool) -> Result<usize
         }
         Kind::Move { pairs } => {
             // 撤消：把条目从「现在的位置」搬回原目录；重做：再搬回去。
+            //
+            // 先把「已经不在了」的路径摘掉：Shell 对着一批里有一条不存在的路径会
+            // 整体报错（`Shell 操作失败，错误代码: 124`），把还在的那些也一起废掉。
+            // 真机上遇到的场景：拖进子文件夹的几个文件记在撤消栈里，随后那个子
+            // 文件夹自己又被搬走 / 与同名目录合并 —— 记录里的路径自然就没了。
             let mut groups: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+            let mut missing = 0usize;
             for (original, current) in pairs.iter() {
                 let (from, dir) = if redo {
                     (original, current.parent())
@@ -807,15 +825,35 @@ fn apply_history(entry: &mut crate::ops::undo::Kind, redo: bool) -> Result<usize
                     (current, original.parent())
                 };
                 let Some(dir) = dir else { continue };
+                // 搬回自己所在的目录 = 什么也不做，跳过（别让 Shell 白跑一趟）。
+                if from.parent() == Some(dir) {
+                    crate::logv!("[undo] 记录里的源和目标在同一目录，跳过：{:?}", from);
+                    continue;
+                }
+                if !from.exists() {
+                    missing += 1;
+                    crate::logv!("[undo] 记录里的路径已经不在原处，跳过：{:?}", from);
+                    continue;
+                }
                 match groups.iter_mut().find(|(d, _)| d == dir) {
                     Some((_, items)) => items.push(from.clone()),
                     None => groups.push((dir.to_path_buf(), vec![from.clone()])),
                 }
             }
+            if groups.is_empty() {
+                return Err(if missing > 0 {
+                    "这些项目已经不在记录里的位置了（可能被移动、改名或与同名目录合并）".into()
+                } else {
+                    "记录里没有可还原的路径".into()
+                });
+            }
             let mut moved = 0usize;
             for (dir, items) in groups {
                 crate::sys::shell::shell_move(&items, &dir, 0)?;
                 moved += items.len();
+            }
+            if missing > 0 {
+                crate::logv!("[undo] 撤消移动：{} 条已不在原处被跳过", missing);
             }
             Ok(moved)
         }

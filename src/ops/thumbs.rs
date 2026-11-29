@@ -58,6 +58,27 @@ pub fn is_slow_thumbnail(path: &Path) -> bool {
     SLOW.iter().any(|s| ext.eq_ignore_ascii_case(s))
 }
 
+/// 拖拽图像专用：**只试一次，绝不退避重试**。
+///
+/// `get_thumbnail_timed` 遇到 E_PENDING 会按 250/500/1000/2000/4000ms 退避重试，
+/// 合计最多近 8 秒。拖拽图像是**在 UI 线程上同步取**的，用那一条会让整次拖拽
+/// 卡在原地（网络盘 / 首帧缩略图还没就绪时最容易踩到）。这里取不到就直接退回
+/// 系统图标：宁可图像糙一点，也不能让拖拽迟迟不开始。
+pub fn get_thumbnail_fast(path: &Path, size: u32) -> Option<(u32, u32, Vec<u8>)> {
+    match get_thumbnail_impl(path, size) {
+        Ok((w, h, rgba)) if w > 0 && h > 0 => Some((w, h, rgba)),
+        Ok(_) => get_system_icon(path),
+        Err(e) => {
+            crate::logv!(
+                "[drag] 拖拽图像取图失败（不重试，退回系统图标）{}: {}",
+                path.display(),
+                e
+            );
+            get_system_icon(path)
+        }
+    }
+}
+
 /// 每线程一次的 COM 初始化（CoInitializeEx 幂等：已初始化返回 S_FALSE 也算成功）。
 fn ensure_com() -> Result<(), String> {
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};

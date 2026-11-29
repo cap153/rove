@@ -1380,11 +1380,28 @@ export component FileList inherits Rectangle {
                 background: (row.index == root.drop-hover-index && row.is-dir) || row.selected
                     ? Theme.bg-selected
                     : (row.index == root.drop-hover-index ? Theme.bg-hover : (ta.has-hover ? Theme.bg-hover : transparent));
-                border-width: (row.index == root.drop-hover-index && row.is-dir) ? 2px : 0px;
-                border-color: Theme.accent;
+                // 拖拽悬停：不再用边框（Slint 没有虚线边框），改成下面那个虚线 Path。
+                border-width: 0px;
                 // 详细信息 / 列表视图的选中底色是整行通铺的，不留圆角（圆角会让行尾露出缺口）。
                 border-radius: 0px;
                 animate background { duration: 100ms; easing: ease-out; }
+
+                // 拖拽悬停到目录行：虚线框（DropFocusRect）。以前这是 GDI 画在窗口
+                // DC 上的，Skia/Direct3D 12 下会被交换链盖掉，所以搬进 Slint。
+                if (row.index == root.drop-hover-index && row.is-dir) : drop-focus := Path {
+                    x: 1px;
+                    y: 1px;
+                    width: parent.width - 2px;
+                    height: parent.height - 2px;
+                    stroke: Theme.accent;
+                    stroke-width: 1px;
+                    stroke-dash-array: [4px, 3px];
+                    MoveTo { x: 0; y: 0; }
+                    LineTo { x: parent.width / 1px; y: 0; }
+                    LineTo { x: parent.width / 1px; y: parent.height / 1px; }
+                    LineTo { x: 0; y: parent.height / 1px; }
+                    LineTo { x: 0; y: 0; }
+                }
 
                 ta := TouchArea {
                     // 行容器本身已截止到最后一列边界，这里铺满行即可；
@@ -1867,10 +1884,25 @@ export component FileList inherits Rectangle {
                 background: (row.index == root.drop-hover-index && row.is-dir) || row.selected
                     ? Theme.bg-selected
                     : (row.index == root.drop-hover-index || ta-icons.has-hover ? Theme.bg-hover : transparent);
-                border-width: (row.index == root.drop-hover-index && row.is-dir) ? 2px
-                    : (row.index == root.drop-hover-index ? 1px : 0px);
-                border-color: (row.index == root.drop-hover-index && row.is-dir) ? Theme.accent : Theme.border;
+                border-width: (row.index == root.drop-hover-index && !row.is-dir) ? 1px : 0px;
+                border-color: Theme.border;
                 animate background { duration: 100ms; easing: ease-out; }
+
+                // 拖拽悬停到文件夹格子：虚线框（Slint 内部绘制，三种渲染器都可见）。
+                if (row.index == root.drop-hover-index && row.is-dir) : drop-focus-icons := Path {
+                    x: 1px;
+                    y: 1px;
+                    width: parent.width - 2px;
+                    height: parent.height - 2px;
+                    stroke: Theme.accent;
+                    stroke-width: 1px;
+                    stroke-dash-array: [4px, 3px];
+                    MoveTo { x: 0; y: 0; }
+                    LineTo { x: parent.width / 1px; y: 0; }
+                    LineTo { x: parent.width / 1px; y: parent.height / 1px; }
+                    LineTo { x: 0; y: parent.height / 1px; }
+                    LineTo { x: 0; y: 0; }
+                }
 
                 ta-icons := TouchArea {
                     width: 100%;

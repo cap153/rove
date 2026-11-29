@@ -310,6 +310,31 @@ export component MainWindow inherits Window {
     in-out property <int> tab-drop-slot: -1;
     /// 被拖标签跟手位移（像素，相对它自己的槽位）。
     in-out property <length> tab-drag-dx: 0px;
+    /// 拖拽落点提示（Rust 在拖出期间按光标位置写入）。
+    /// 以前这些提示是 GDI 直接画在窗口 DC 上的，Skia（Direct3D 12）下会被交换链
+    /// 整块盖掉，所以改成 Slint 内部绘制。
+    in-out property <bool> drop-card-visible: false;
+    /// 落点卡片：动词（复制/移动/删除，单独上色）+ 目标文本。
+    in property <string> drop-card-verb: "";
+    /// 连接词（中文「到」/ 英文「 to 」）。
+    in property <string> drop-card-rest: "";
+    /// 目标名：用主题强调色（暗色主题是紫，亮色主题是绿）。
+    in property <string> drop-card-path: "";
+    /// 0 = 没有落点，1 = 复制，2 = 移动，3 = 删除（决定动词颜色）。
+    in property <int> drop-card-kind: 0;
+    in property <length> drop-card-x: 0px;
+    in property <length> drop-card-y: 0px;
+    /// 拖拽几何查询令牌：Rust 每次开始拖拽前自增一次，面包屑各段 / 侧栏各行
+    /// 收到变化就立刻重新上报自己的窗口几何。
+    ///
+    /// 为什么需要它：几何是靠 `changed seg-geom` 被动上报的，而面包屑条会
+    /// 自己横滚到最右（`content-x` 由 0ms 定时器补滚），新建 / 关闭标签后
+    /// 滚动位置和段数都变过一轮；被动上报可能停留在「滚动之前」的坐标，
+    /// 于是可落点区域整体偏移。主动问一次，拿到的就是当下这一刻的坐标。
+    in-out property <int> drop-geom-query: 0;
+    /// 拖拽悬停命中的面包屑段下标（-1 = 没有）与侧栏条目 id（空 = 没有）。
+    in-out property <int> crumb-drop-index: -1;
+    in-out property <string> sidebar-drop-id: "";
     /// 文件列表可视高度（Rust 只读，用于虚拟窗口计算；由 FileList 绑定）。
     in-out property <length> list-height;
 /// 视图模式（Pulse 式视图切换）。直通 FileList。
@@ -626,12 +651,6 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
         file-list.row-hit-test(wx - file-list.absolute-position.x, wy - file-list.absolute-position.y);
     }
 
-    /// 获取指定行相对主窗口的坐标几何 [x, y, width, height]（用于原生高亮框绘制）。
-    public function get-item-rect(idx: int) -> [length] {
-        let r = file-list.get-item-rect(idx);
-        return [r[0] + file-list.absolute-position.x, r[1] + file-list.absolute-position.y, r[2], r[3]];
-    }
-
     /// 获取指定窗口坐标下的目标 pane 和行索引，返回 [pane_index, row_index]。
     /// 分屏时以右栏左边界为分界判定命中哪一栏。
     public function get-drop-target(wx: length, wy: length) -> [int] {
@@ -641,16 +660,6 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
             }
         }
         return [0, file-list.row-hit-test(wx - file-list.absolute-position.x, wy - file-list.absolute-position.y)];
-    }
-
-    /// 获取指定 pane 和行索引相对窗口的坐标几何 [x, y, width, height]。
-    public function get-item-rect-target(pane: int, idx: int) -> [length] {
-        if (pane == 0) {
-            let r = file-list.get-item-rect(idx);
-            return [r[0] + file-list.absolute-position.x, r[1] + file-list.absolute-position.y, r[2], r[3]];
-        }
-        let r = file-list-right.get-item-rect(idx);
-        return [r[0] + file-list-right.absolute-position.x, r[1] + file-list-right.absolute-position.y, r[2], r[3]];
     }
 
     /// 拖出上膛：行按下时禁用 flick 交互滚动，让拖动只发起 OLE 拖放。
@@ -982,6 +991,13 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                                     root.crumb_rect(i, crumb-ta.absolute-position.x, crumb-ta.absolute-position.y,
                                                     crumb-ta.width, crumb-ta.height);
                                 }
+                                // 拖拽开始前 Rust 自增这个令牌：无条件重报一次，
+                                // 不管 seg-geom 字符串有没有变过。
+                                private property <int> query-seen: root.drop-geom-query;
+                                changed query-seen => {
+                                    root.crumb_rect(i, crumb-ta.absolute-position.x, crumb-ta.absolute-position.y,
+                                                    crumb-ta.width, crumb-ta.height);
+                                }
 
                                 // 分隔箭头 "›"
                                 if (i > 0) : Text {
@@ -1002,7 +1018,25 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                                     height: 22px;
                                     y: (parent.height - 22px) / 2;
                                     border-radius: 5px;
-                                    background: crumb-ta.has-hover ? Theme.bg-hover : transparent;
+                                    background: (i == root.crumb-drop-index)
+                                        ? Theme.bg-selected
+                                        : (crumb-ta.has-hover ? Theme.bg-hover : transparent);
+
+                                    // 拖拽悬停到这一段：虚线框（Slint 内部绘制）。
+                                    if (i == root.crumb-drop-index) : Path {
+                                        x: 1px;
+                                        y: 1px;
+                                        width: parent.width - 2px;
+                                        height: parent.height - 2px;
+                                        stroke: Theme.accent;
+                                        stroke-width: 1px;
+                                        stroke-dash-array: [4px, 3px];
+                                        MoveTo { x: 0; y: 0; }
+                                        LineTo { x: parent.width / 1px; y: 0; }
+                                        LineTo { x: parent.width / 1px; y: parent.height / 1px; }
+                                        LineTo { x: 0; y: parent.height / 1px; }
+                                        LineTo { x: 0; y: 0; }
+                                    }
 
                                     crumb-text := Text {
                                         text: seg.label;
@@ -1292,6 +1326,8 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     staging-expanded <=> root.staging-expanded;
                     drop-visible: root.sidebar-drop-visible;
                     drop-y: root.sidebar-drop-y;
+                    drop-highlight-id <=> root.sidebar-drop-id;
+                    query-push: root.drop-geom-query;
                     item_activated(id) => {
                         root.clear-all-focus();
                         root.sidebar_item_activated(id);
@@ -1909,6 +1945,59 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
     /// 弹窗打开后把焦点交给地址输入框（Rust 侧等一帧再调）。
     public function focus-network-dialog() {
         network-dialog.focus-server();
+    }
+
+    // 拖拽落点卡片：跟着光标，告诉用户"松手会发生什么"。
+    // 声明在最末尾 = 画在所有内容之上（Slint 后声明者在上）。
+    if (root.drop-card-visible) : drop-card := Rectangle {
+        x: max(8px, min(root.drop-card-x, root.width - self.width - 8px));
+        y: max(8px, min(root.drop-card-y, root.height - self.height - 8px));
+        width: card-verb.preferred-width + card-rest.preferred-width + card-path.preferred-width + 22px;
+        height: 12px + max(card-verb.preferred-height, max(card-rest.preferred-height, card-path.preferred-height)) + 12px;
+        border-radius: 6px;
+        background: Theme.bg-popup;
+        border-width: 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 10px;
+        drop-shadow-color: Theme.dark ? #00000060 : #00000022;
+        drop-shadow-offset-y: 2px;
+
+        // 动词单独上色：复制=蓝、移动=琥珀、删除=红（深色主题各调亮一档）。
+        // 不用 HorizontalLayout：它的高度在自适应卡片里会撑开，文字被压到下面，
+        // 上面留一大块空白（真机上量到的就是那个）。两段直接按 preferred-width
+        // 排开，高度取两段里高的那个，上下 padding 都是 12px。
+        card-verb := Text {
+            x: 11px;
+            y: 12px;
+            text: root.drop-card-verb;
+            color: root.drop-card-kind == 3
+                ? (Theme.dark ? #F17A6E : Theme.danger)
+                : (root.drop-card-kind == 2
+                    ? (Theme.dark ? #E8A33D : #B45309)
+                    : (Theme.dark ? #6BA8F0 : #1D6FD0));
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+
+        card-rest := Text {
+            x: 11px + card-verb.preferred-width;
+            y: 12px;
+            text: root.drop-card-rest;
+            color: Theme.text-primary;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+
+        card-path := Text {
+            x: 11px + card-verb.preferred-width + card-rest.preferred-width;
+            y: 12px;
+            text: root.drop-card-path;
+            color: Theme.accent;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
     }
 
 }

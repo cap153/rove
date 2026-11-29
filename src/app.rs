@@ -1216,6 +1216,31 @@ pub struct App {
     drop_timer: Timer,
     /// 拖出待定手势：(按下时行局部 x, y, 待拖路径)。
     drag_pending: Option<(f32, f32, Vec<PathBuf>)>,
+    /// 最近一次「落到面包屑 / 侧栏条目 / 回收站」的拖放：`(路径, 时刻)`。
+    ///
+    /// 一次放下会被两条路各看见一次 —— 窗口自己的放下事件（`process_external_drop`）
+    /// 和拖拽收尾的兜底（`finish_posted_drag`）。两边都动手就会把同一批文件搬两遍
+    ///（分屏时从另一栏拖到面包屑最容易踩到）。这里让第一次认领的那条路干活。
+    zone_drop: Option<(Vec<PathBuf>, std::time::Instant)>,
+    /// 放下那一刻的光标位置（窗口逻辑坐标）。
+    ///
+    /// winit 的 `DroppedFile` 不带坐标，而真正判定落点是在 120ms 之后跑；
+    /// 期间光标早就可能移开了（松手后手一动就偏），落点会算到别的地方去。
+    /// 所以在事件到达的那一瞬间就把坐标记下来。
+    drop_cursor: Option<(f32, f32)>,
+    /// 快速访问里**已经不存在的路径**（小写字符串）。
+    ///
+    /// 固定的文件夹被删掉之后，配置里的那条记录还在，侧栏就会一直挂着它。
+    /// 核对要用 `metadata()`，掉线的网络位置一次能卡几十秒，所以放到后台线程，
+    /// 结果写进这里，侧栏构建时据此把死项摘掉。
+    quick_missing: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// 后台核对结果有变化，等 UI 轮询来处理（跨线程只能用原子量/锁，不能碰 Slint）。
+    quick_missing_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 上次核对快速访问的时刻（节流）。
+    quick_probe_at: Option<std::time::Instant>,
+    /// 恢复会话时发现「已经不存在的标签页路径」，等 UI 轮询统一处理。
+    restore_missing: std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    restore_missing_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 那次「按下」的时刻：拖放要据此判断是点击还是按住拖拽。
     drag_armed_at: Option<std::time::Instant>,
     /// 这一次按下时光标还在滑（高 DPI 鼠标的常态）：拖拽门槛抬高，但不禁止
@@ -1551,6 +1576,15 @@ impl App {
             dir_mtimes: HashMap::new(),
             drop_timer: Timer::default(),
             drag_pending: None,
+            zone_drop: None,
+            drop_cursor: None,
+            quick_missing: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
+            quick_missing_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            quick_probe_at: None,
+            restore_missing: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            restore_missing_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             drag_armed_at: None,
             drag_glide: false,
             cursor_prev_pos: None,
@@ -1855,13 +1889,26 @@ impl App {
             pane.loading = false;
             pane.list_failed = true;
             pane.pending_scroll_restore = false;
-            logal!(
-                "!! [list] read failed: tab={} pane={} path={:?} keeping {} entries",
-                result.tab_id,
-                result.pane,
-                pane.path,
-                pane.entries.len()
-            );
+            let restore_pending = pane
+                .path
+                .as_deref()
+                .is_some_and(restore_pending_contains);
+            if restore_pending {
+                logv!(
+                    "[list] 恢复的路径读不到（稍后回退此电脑）：tab={} pane={} path={:?}",
+                    result.tab_id,
+                    result.pane,
+                    pane.path
+                );
+            } else {
+                logal!(
+                    "!! [list] read failed: tab={} pane={} path={:?} keeping {} entries",
+                    result.tab_id,
+                    result.pane,
+                    pane.path,
+                    pane.entries.len()
+                );
+            }
             if result.pane == tab.active_pane {
                 tab_loading_flag(&self.ui, is_active_tab, false, true);
             }
@@ -3284,6 +3331,27 @@ fn is_rove_data_path(path: &Path) -> bool {
     path.to_string_lossy().to_lowercase().starts_with(root.as_str())
 }
 
+/// 恢复会话时「正在核对是否存在」的标签页路径（小写字符串）。
+///
+/// 这些路径如果已经被删（上次会话里删掉 / 改名 / 盘没插），启动时发出的第一次
+/// 列举注定失败。那两条 `!! [list] … read failed` 属于**预期噪音**：核对完成后
+/// 面板会自动回退到「此电脑」。有了这份名单，这类失败按 L2 记并带上说明，
+/// L0 只留给真正需要用户看的读取故障。
+static RESTORE_PENDING: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+fn restore_pending_set() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    RESTORE_PENDING.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// 这条路径是不是「恢复会话时正在核对」的路径。
+fn restore_pending_contains(path: &Path) -> bool {
+    restore_pending_set()
+        .lock()
+        .map(|set| set.contains(&path.to_string_lossy().to_lowercase()))
+        .unwrap_or(false)
+}
+
 /// 强制把面板的 scroll_y 推送到 UI，让视图与虚拟列表的计算同步。
 ///
 /// 使用 `invoke_set_file_scroll_y` 直接调用 Slint 的公开函数，
@@ -3324,12 +3392,20 @@ fn spawn_list_worker(rx: Receiver<ListRequest>, tx: Sender<ListResult>) {
                                 }
                                 Err(err) => {
                                     // 失败单独标记，UI 侧保留旧列表而不是清空。
-                                    logal!(
-                                        "!! [list] worker read failed: path={:?} err={} after {}ms",
-                                        path,
-                                        err,
-                                        started.elapsed().as_millis()
-                                    );
+                                    if restore_pending_contains(path) {
+                                        logv!(
+                                            "[list] 恢复的路径暂时读不到（稍后回退此电脑）：{:?} err={}",
+                                            path,
+                                            err
+                                        );
+                                    } else {
+                                        logal!(
+                                            "!! [list] worker read failed: path={:?} err={} after {}ms",
+                                            path,
+                                            err,
+                                            started.elapsed().as_millis()
+                                        );
+                                    }
                                     (Vec::new(), true)
                                 }
                             }
@@ -5789,8 +5865,234 @@ impl App {
         }
     }
 
+    /// 后台核对「恢复出来的标签页路径还在不在」。
+    ///
+    /// 绝不能在 UI 线程 stat（掉线的网络位置一次 `metadata()` 能卡几十秒）。
+    /// 结果经共享槽 + 脏标记回到 1 秒轮询里统一处理。
+    /// 网络路径直接跳过：客户端分不清「暂时连不上」和「已经被删」，
+    /// 误判成删除会把用户好好的网络位置顶掉。
+    #[cfg(windows)]
+    fn queue_restore_path_check(&mut self) {
+        let mut targets: Vec<PathBuf> = Vec::new();
+        for tab in &self.state.tabs {
+            if tab.kind != crate::state::TabKind::Explorer {
+                continue;
+            }
+            for pane in &tab.panes {
+                let Some(path) = pane.path.clone() else { continue };
+                if self.path_looks_remote(&path) {
+                    continue;
+                }
+                targets.push(path);
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        if let Ok(mut set) = restore_pending_set().lock() {
+            for p in &targets {
+                set.insert(p.to_string_lossy().to_lowercase());
+            }
+        }
+        let slot = self.restore_missing.clone();
+        let dirty = self.restore_missing_dirty.clone();
+        std::thread::Builder::new()
+            .name("rove-restore-check".into())
+            .spawn(move || {
+                let mut gone: Vec<PathBuf> = Vec::new();
+                for p in targets {
+                    // 只有「明确不存在」才回退：权限不足 / 盘暂时不可用都算存在。
+                    if let Err(e) = std::fs::metadata(&p) {
+                        if e.kind() == std::io::ErrorKind::NotFound {
+                            gone.push(p);
+                        }
+                    }
+                }
+                // 哪怕一条都没缺也要把结果交回去：UI 侧负责清掉「恢复中」名单，
+                // 否则它会永久残留，以后同一路径的真故障会被静默降成 L2。
+                if let Ok(mut s) = slot.lock() {
+                    *s = gone;
+                }
+                dirty.store(true, std::sync::atomic::Ordering::Release);
+            })
+            .ok();
+    }
+
+    /// 把「路径不存在的恢复标签页」回退到「此电脑」，状态栏提示一次。
+    #[cfg(windows)]
+    fn apply_restore_missing(&mut self) {
+        let gone = self
+            .restore_missing
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default();
+        // 核对已经出结果：后面的读取失败不再算「恢复中的预期噪音」。
+        // 不管有没有缺失都必须清，否则名单永久残留。
+        if let Ok(mut set) = restore_pending_set().lock() {
+            set.clear();
+        }
+        if gone.is_empty() {
+            return;
+        }
+        self.fall_back_missing_panes(&gone, "restore");
+    }
+
+    /// 把「路径已经不存在」的栏回退到「此电脑」（启动恢复与删除任务共用）。
+    ///
+    /// `deleted` 里是已经消失的路径：栏当前的目录等于它、或落在它下面，都算失效。
+    /// `why` 只用于日志标签（restore / delete）。
+    #[cfg(windows)]
+    fn fall_back_missing_panes(&mut self, missing: &[PathBuf], why: &str) {
+        if missing.is_empty() {
+            return;
+        }
+        let mut requests: Vec<(u32, usize, u64, Option<PathBuf>, crate::fs::SortState)> = Vec::new();
+        // 状态栏里要写清楚是**哪个**位置没了：只写「原来的位置」用户根本不知道指哪儿。
+        let mut first_missing: Option<PathBuf> = None;
+        for tab in self.state.tabs.iter_mut() {
+            if tab.kind != crate::state::TabKind::Explorer {
+                continue;
+            }
+            for (pi, pane) in tab.panes.iter_mut().enumerate() {
+                let Some(path) = pane.path.clone() else { continue };
+                if !missing
+                    .iter()
+                    .any(|g| path == *g || path.starts_with(g))
+                {
+                    continue;
+                }
+                logln!("[{why}] 路径已不存在，回退到此电脑：{:?}", path);
+                if first_missing.is_none() {
+                    first_missing = Some(path.clone());
+                }
+                pane.navigate(None);
+                // 这是「纠正」不是「导航」：别把死路径留在历史里，
+                // 否则后退一步又回到那个不存在的目录。
+                pane.history.truncate(1);
+                pane.history_filters.truncate(1);
+                pane.history_types.truncate(1);
+                pane.history_selection.truncate(1);
+                pane.history_scroll.truncate(1);
+                pane.history_index = 0;
+                requests.push((tab.id, pi, pane.generation, pane.path.clone(), pane.sort));
+            }
+        }
+        if requests.is_empty() {
+            return;
+        }
+        // 这条死路径别再继续「自动重试 3 秒 × 4 次」了：它已经不存在，重试也没有用。
+        self.list_retry = None;
+        for (id, pi, gen, path, sort) in requests {
+            self.request_listing(id, pi, gen, path, sort);
+        }
+        // 状态改了、路径也换了：面包屑 / 导航按钮 / 标签标题必须跟着刷新，
+        // 否则会出现「列表已经是此电脑、面包屑还挂着那条死路径」的错位。
+        self.align_active_pane();
+        self.sync_nav();
+        self.sync_breadcrumbs();
+        self.sync_status();
+        self.sync_split_state();
+        self.sync_file_list();
+        if let Some(path) = first_missing {
+            let shown = path.display().to_string();
+            self.set_status_job(self.trf("{} 已不存在，已打开此电脑", &[shown]));
+        }
+    }
+
+    /// 删除清单里如果包含「固定到快速访问」的目录（或它的上级），立刻把那条
+    /// 固定项摘掉并重建侧栏。
+    ///
+    /// 只做路径比较，绝不 stat：删除任务结束的那一刻文件已经没了，直接比路径
+    /// 又快又准；真正「路径上还有没有东西」由后台核对负责兜底。
+    fn drop_deleted_quick_items(&mut self, deleted: &[PathBuf]) {
+        let pins: Vec<String> = self
+            .config
+            .quick_items
+            .iter()
+            .filter(|q| !q.path.is_empty())
+            .map(|q| q.path.clone())
+            .collect();
+        if pins.is_empty() {
+            return;
+        }
+        let mut removed: Vec<String> = Vec::new();
+        if let Ok(mut set) = self.quick_missing.lock() {
+            for pin in pins {
+                let path = PathBuf::from(&pin);
+                if deleted.iter().any(|d| path == *d || path.starts_with(d))
+                    && set.insert(pin.to_lowercase())
+                {
+                    removed.push(pin);
+                }
+            }
+        }
+        for p in &removed {
+            logln!("[sidebar] 固定项已被删除，从快速访问移除：{}", p);
+        }
+        if !removed.is_empty() {
+            self.sync_sidebar();
+        }
+    }
+
+    /// 后台核对「固定的快速访问文件夹还在不在」。
+    ///
+    /// 节流 2 秒；同一时刻只跑一个线程。结果与上次不同就再同步一次侧栏，
+    /// 把已经不存在的项摘掉。**绝不在 UI 线程上 stat**：掉线的网络位置
+    /// 一次 `metadata()` 就能把界面卡住几十秒。
+    fn probe_quick_items(&mut self) {
+        #[cfg(windows)]
+        {
+            let paths: Vec<PathBuf> = self
+                .config
+                .quick_items
+                .iter()
+                .filter(|q| !q.path.is_empty())
+                .map(|q| PathBuf::from(&q.path))
+                .collect();
+            if paths.is_empty() {
+                return;
+            }
+            if self
+                .quick_probe_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2))
+            {
+                return;
+            }
+            self.quick_probe_at = Some(std::time::Instant::now());
+            let missing = self.quick_missing.clone();
+            let dirty = self.quick_missing_dirty.clone();
+            std::thread::Builder::new()
+                .name("rove-quick-check".into())
+                .spawn(move || {
+                    let mut gone: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    for p in &paths {
+                        // 只有「明确不存在」才算死项：权限不足 / 盘暂时不可用
+                        // 都算存在，宁可多显示一条也不要误删用户的固定项。
+                        if let Err(e) = std::fs::metadata(p) {
+                            if e.kind() == std::io::ErrorKind::NotFound {
+                                gone.insert(p.to_string_lossy().to_lowercase());
+                            }
+                        }
+                    }
+                    let Ok(mut shared) = missing.lock() else { return };
+                    if *shared != gone {
+                        crate::logln!(
+                            "[sidebar] 快速访问里已经不存在的目录 {} 个：{:?}",
+                            gone.len(),
+                            gone
+                        );
+                        *shared = gone;
+                        dirty.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                })
+                .ok();
+        }
+    }
+
     /// 用持有数据重建侧栏模型（不再做任何系统调用，数据来自后台探测）。
     fn sync_sidebar(&mut self) {
+        self.probe_quick_items();
         let stats = self.recycle_stats;
         // 用户自己添加的（`网络位置` 分区，显示别名）。
         let network: Vec<(String, String)> = self
@@ -5873,6 +6175,21 @@ impl App {
         ] {
             fingerprint = fingerprint.wrapping_mul(31).wrapping_add(exp as u64);
         }
+        // 「哪些固定项已经不存在」同样决定侧栏内容，必须纳入指纹。
+        //
+        // 配置一个字都没变、只是那个文件夹被删了 —— 指纹不变就会走下面这个短路，
+        // 模型不重建，被删的那一行继续挂在界面上（真机上：删除后 0.1 秒还能点它，
+        // 点进去报「找不到路径」）。
+        if let Ok(gone) = self.quick_missing.lock() {
+            let mut keys: Vec<&String> = gone.iter().collect();
+            keys.sort();
+            for k in keys {
+                fingerprint = fingerprint
+                    .wrapping_mul(31)
+                    .wrapping_add(k.bytes().map(|b| b as u64).sum::<u64>())
+                    .wrapping_add(k.len() as u64);
+            }
+        }
         if fingerprint == self.sidebar_fingerprint {
             return;
         }
@@ -5909,7 +6226,19 @@ impl App {
                         None => continue,
                     }
                 } else {
-                    PathBuf::from(&q.path)
+                    let p = PathBuf::from(&q.path);
+                    // 固定项指向的文件夹已经不在了：不显示（配置保留，重建后还会回来）。
+                    let key = p.to_string_lossy().to_lowercase();
+                    let gone = self
+                        .quick_missing
+                        .lock()
+                        .map(|set| set.contains(&key))
+                        .unwrap_or(false);
+                    if gone {
+                        logv!("[sidebar] 快速访问跳过已删除的固定项 {:?}", p);
+                        continue;
+                    }
+                    p
                 };
                 let is_recycle = q.is_special();
                 #[cfg(windows)]
@@ -6133,6 +6462,17 @@ impl App {
             }
         };
         self.ui.set_sidebar_active_id(active_id.into());
+        // 侧栏模型整份重建：真机排查「删掉的固定项还在」时，这一行能直接看出
+        // 模型里到底还有没有它（quick 是快速访问的行数，不含标题）。
+        logv!(
+            "[sidebar] 同步完成 items={} quick={} 待移除={:?}",
+            items.len(),
+            quick_items.len().saturating_sub(1),
+            self.quick_missing
+                .lock()
+                .map(|s| s.clone())
+                .unwrap_or_default()
+        );
         self.ui
             .set_sidebar_items(ModelRc::new(VecModel::from(items)));
     }
@@ -8255,6 +8595,10 @@ impl App {
         logv!("[tab] close tab id={} tabs={}", id, self.state.tabs.len());
         if self.state.close_tab(id) {
             self.sync_active_tab();
+            // 接过来了另一个标签：它可能停在旧内容上（同「切标签」的理由）。
+            if self.state.active().kind == crate::state::TabKind::Explorer {
+                self.reload_active();
+            }
             return;
         }
         if self.state.tabs.len() == 1 {
@@ -8988,6 +9332,10 @@ fn status_is_danger(text: &str) -> bool {
 struct CrumbDrop {
     rect: (f32, f32, f32, f32),
     target: Option<std::path::PathBuf>,
+    /// 侧栏条目 id（面包屑段为 None）：拖拽悬停时要回传给 Slint 做高亮。
+    id: Option<String>,
+    /// 这一块是回收站：落下 = 删除到回收站，不是移动。
+    recycle: bool,
 }
 
 /// UNC 主机段（`\\server`）：只是 IP / 域名，不是可用目录，不能作为落点。
@@ -9002,7 +9350,8 @@ fn is_unc_host(path: &str) -> bool {
 fn crumb_hit(list: &[CrumbDrop], x: f32, y: f32) -> i32 {
     list.iter()
         .position(|c| {
-            c.target.is_some()
+            // 回收站没有路径（`target` 是 None），但它是合法落点。
+            (c.target.is_some() || c.recycle)
                 && x >= c.rect.0
                 && x <= c.rect.0 + c.rect.2
                 && y >= c.rect.1
@@ -9035,6 +9384,8 @@ fn drag_crumbs(app: &App) -> Vec<CrumbDrop> {
         out.push(CrumbDrop {
             rect,
             target: eligible.then(|| std::path::PathBuf::from(&path)),
+            id: None,
+            recycle: false,
         });
     }
     out
@@ -9088,11 +9439,25 @@ fn drag_sidebar_zones(app: &App) -> Vec<CrumbDrop> {
     for i in 0..n {
         let Some(item) = items.row_data(i) else { continue };
         let id = item.id.to_string();
+        // 回收站不是目录，但可以当落点：拖上去松手 = 删除到回收站。
+        if id == "quick:recycle" {
+            if let Some(rect) = rects.get(&id).copied() {
+                out.push(CrumbDrop {
+                    rect,
+                    target: None,
+                    id: Some(id.clone()),
+                    recycle: true,
+                });
+            }
+            continue;
+        }
         let Some(target) = sidebar_id_to_dir(app, &id) else { continue };
         let Some(rect) = rects.get(&id).copied() else { continue };
         out.push(CrumbDrop {
             rect,
             target: Some(target),
+            id: Some(id.clone()),
+            recycle: false,
         });
     }
     out
@@ -11319,6 +11684,9 @@ impl App {
         if closed > 0 {
             logv!("[tab] 批量关闭 {scope:?} 锚点={anchor} 关闭 {closed} 个");
             self.sync_active_tab();
+            if self.state.active().kind == crate::state::TabKind::Explorer {
+                self.reload_active();
+            }
         }
         true
     }
@@ -11730,9 +12098,20 @@ impl App {
         }
         self.list_retry = None;
         if tries > 3 {
-            logal!(
-                "!! [list] giving up auto retry after {tries} attempts: tab={tab_index} pane={pane}"
-            );
+            let restore_pending = self
+                .state
+                .tabs
+                .get(tab_index)
+                .and_then(|t| t.panes.get(pane))
+                .and_then(|p| p.path.as_deref())
+                .is_some_and(restore_pending_contains);
+            if restore_pending {
+                logv!("[list] 恢复的路径放弃自动重试（等核对结果）：tab={tab_index} pane={pane}");
+            } else {
+                logal!(
+                    "!! [list] giving up auto retry after {tries} attempts: tab={tab_index} pane={pane}"
+                );
+            }
             return;
         }
         let still_failed = self
@@ -11745,7 +12124,20 @@ impl App {
             return;
         }
         self.state.tabs[tab_index].panes[pane].list_failed = false;
-        logal!("[list] auto retry failed read (attempt {tries}): tab={tab_index} pane={pane}");
+        let restore_pending = self
+            .state
+            .tabs
+            .get(tab_index)
+            .and_then(|t| t.panes.get(pane))
+            .and_then(|p| p.path.as_deref())
+            .is_some_and(restore_pending_contains);
+        if restore_pending {
+            logv!(
+                "[list] 恢复的路径自动重试中（等核对结果）：tab={tab_index} pane={pane}"
+            );
+        } else {
+            logal!("[list] auto retry failed read (attempt {tries}): tab={tab_index} pane={pane}");
+        }
         // 登记不清掉、次数不回零：这次重试如果再失败，apply_list_result 会
         // 在它基础上 +1，才能真正收敛到「放弃」；成功了则由成功分支清空。
         self.list_retry = Some((tab_index, pane, Instant::now(), tries));
@@ -13558,6 +13950,18 @@ impl App {
     /// 任务完成后的处理：刷新受影响目录。
     fn on_job_finished(&mut self, mut summary: JobSummary) {
         self.shell_op_running = false;
+        // 每次任务结束都重新核对一次快速访问（撤销删除后固定项要能回来）：
+        // 清掉节流，后台线程马上重跑；删除清单里命中固定项的，再立刻重建侧栏
+        //（纯字符串比较，不碰文件系统），不用等 1 秒轮询那一拍。
+        self.quick_probe_at = None;
+        let deleted = std::mem::take(&mut summary.deleted);
+        if !deleted.is_empty() {
+            self.drop_deleted_quick_items(&deleted);
+            // 有标签正开着被删掉的目录（含子目录）时，那一栏一直停在死路径上：
+            // 1 秒轮询里反复自动重试到放弃，界面还是旧内容。这里直接回退到
+            // 「此电脑」并提示是哪个路径没了。
+            self.fall_back_missing_panes(&deleted, "delete");
+        }
         // 撤消栈：普通操作成功就记一笔；撤消 / 重做任务只有失败时才把记录退回原处
         // （成功时提交那一步已经搬过了）。
         if let Some(kind) = summary.recorded.take() {
@@ -13766,6 +14170,7 @@ impl App {
 
     /// 同上，顺便记下加载完要选中的条目（「在文件夹中显示」）。
     fn navigate_active_reveal(&mut self, path: Option<PathBuf>, select: Option<PathBuf>) {
+        logv!("[nav] 导航 → {:?} reveal={:?}", path, select);
         self.flush_pending_search();
         self.state.active_mut().active_mut().navigate(path);
         self.sync_after_navigate();
@@ -14635,212 +15040,225 @@ impl App {
 
     /// 任务 2.3：发起 OLE 拖放循环（阻塞至释放）。
     fn begin_drag_out(&mut self, paths: Vec<PathBuf>) {
-        logln!(
-            "[drag] begin n={} first={:?} pane={} sel={}",
-            paths.len(),
-            paths.first(),
-            self.state.active().active_pane,
-            self.state.active().active().selection.len()
-        );
-        if paths.is_empty() {
-            return;
-        }
-        // 自己（或自己所在目录）不能被拖走：拖出去落下就是一次移动。
-        let wanted = paths.len();
-        let paths: Vec<PathBuf> = paths.into_iter().filter(|p| !is_self_path(p)).collect();
-        if paths.len() != wanted {
-            logln!("!! [drag] 已排除 Rove 自己的镜像文件/目录");
-            self.set_status_job(self.tr("不能移动、改名或删除 Rove 自己"));
-        }
-        if paths.is_empty() {
-            self.set_status_job(self.tr("不能移动、改名或删除 Rove 自己"));
-            return;
-        }
-
         #[cfg(windows)]
-        let ui_weak = self.ui.as_weak();
-        #[cfg(windows)]
-        let scale = self.ui.window().scale_factor() as f32;
-        // 拖拽图像按当前视图图标的屏幕尺寸取图（dnd 模块不碰 Slint，尺寸由这里注入）。
-        #[cfg(windows)]
-        let icon_px = self.drag_icon_px();
-        // 非 Windows 上 ops::thumbs 整个模块被 cfg 掉，这里只给个占位值
-        //（dnd 的非 Windows 桩会忽略它）。
-        #[cfg(not(windows))]
-        let icon_px = 44u32;
+        {
+            logln!(
+                "[drag] begin n={} first={:?} pane={} sel={}",
+                paths.len(),
+                paths.first(),
+                self.state.active().active_pane,
+                self.state.active().active().selection.len()
+            );
+            if paths.is_empty() {
+                return;
+            }
+            // 自己（或自己所在目录）不能被拖走：拖出去落下就是一次移动。
+            let wanted = paths.len();
+            let paths: Vec<PathBuf> = paths.into_iter().filter(|p| !is_self_path(p)).collect();
+            if paths.len() != wanted {
+                logln!("!! [drag] 已排除 Rove 自己的镜像文件/目录");
+                self.set_status_job(self.tr("不能移动、改名或删除 Rove 自己"));
+            }
+            if paths.is_empty() {
+                self.set_status_job(self.tr("不能移动、改名或删除 Rove 自己"));
+                return;
+            }
+            let (Some(app_weak), Some(hwnd)) = (self.self_weak.clone(), get_window_hwnd(&self.ui))
+            else {
+                return;
+            };
 
-        // 原生焦点框高亮（仅 Windows）：DrawFocusRect 对同一矩形二次绘制即为自擦除。
-        #[cfg(windows)]
-        // 原生 HWND（供 DrawFocusRect 绘制悬停焦点框；非 Windows 平台为 0）。
-        let hwnd: isize = get_window_hwnd(&self.ui).unwrap_or(0);
-
-        // 定义为嵌套 fn（不捕获环境），避免把借用带入 move 闭包与收尾擦除。
-        #[cfg(windows)]
-        unsafe fn draw_focus(hwnd: isize, rect: &windows_sys::Win32::Foundation::RECT) {
-            use windows_sys::Win32::Graphics::Gdi::{DrawFocusRect, GetDC, ReleaseDC};
-            let hdc = GetDC(hwnd as _);
-            DrawFocusRect(hdc, rect);
-            ReleaseDC(hwnd as _, hdc);
-        }
-
-        // dnd::begin_drag_out 的回调类型是 Fn()（非 FnMut），跨调用保留状态
-        // 必须走内部可变性，否则闭包无法编译通过。
-        #[cfg(windows)]
-        let last_highlight_rect: std::rc::Rc<std::cell::RefCell<Option<windows_sys::Win32::Foundation::RECT>>> =
-            std::rc::Rc::new(std::cell::RefCell::new(None));
-        #[cfg(windows)]
-        let last_pane: std::rc::Rc<std::cell::Cell<i32>> = std::rc::Rc::new(std::cell::Cell::new(-1));
-        #[cfg(windows)]
-        let last_idx: std::rc::Rc<std::cell::Cell<i32>> = std::rc::Rc::new(std::cell::Cell::new(-1));
-
-        // 面包屑落点：几何与「是否可落点」在拖动前快照 —— DoDragDrop 期间不能再
-        // 读 Slint（模态循环不跑事件循环），悬停高亮也只能靠 GDI 自绘。
-        #[cfg(windows)]
-        let crumbs = std::rc::Rc::new(std::cell::RefCell::new({
-            // 落点优先级：面包屑 → 侧栏条目 → 文件行。前两者的几何都在拖动前
-            // 快照，因为 DoDragDrop 的模态循环里不能再读 Slint。
-            let mut zones = drag_crumbs(self);
-            zones.extend(drag_sidebar_zones(self));
-            zones
-        }));
-        #[cfg(windows)]
-        let last_crumb: std::rc::Rc<std::cell::Cell<i32>> =
-            std::rc::Rc::new(std::cell::Cell::new(-1));
-
-        let outcome = crate::sys::dnd::begin_drag_out(&paths, icon_px, {
-            #[cfg(windows)]
-            let last_highlight_rect = last_highlight_rect.clone();
-            #[cfg(windows)]
-            let last_pane = last_pane.clone();
-            #[cfg(windows)]
-            let last_idx = last_idx.clone();
-            #[cfg(windows)]
-            let last_crumb = last_crumb.clone();
-            #[cfg(windows)]
-            let crumbs = crumbs.clone();
-            move || {
-                #[cfg(windows)]
-                if let Some(ui) = ui_weak.upgrade() {
-                    #[cfg(windows)]
-                    if let Some((lx, ly)) = cursor_window_logical(&ui, scale) {
-                        // 0. 面包屑优先：命中可落点段就只高亮它，并跳过文件行高亮。
-                        let crumb = crumb_hit(&crumbs.borrow(), lx, ly);
-                        if crumb != last_crumb.get() {
-                            last_crumb.set(crumb);
-                            if let Some(old_rect) = last_highlight_rect.borrow_mut().take() {
-                                if hwnd != 0 {
-                                    unsafe { draw_focus(hwnd, &old_rect) };
-                                }
-                            }
-                            // 目标切换后，重新进入列表区域要重新判定并重绘。
-                            last_pane.set(-1);
-                            last_idx.set(-1);
-                            if crumb >= 0 && hwnd != 0 {
-                                let r = crumbs.borrow()[crumb as usize].rect;
-                                let new_rect = windows_sys::Win32::Foundation::RECT {
-                                    left: (r.0 * scale) as i32,
-                                    top: (r.1 * scale) as i32,
-                                    right: ((r.0 + r.2) * scale) as i32,
-                                    bottom: ((r.1 + r.3) * scale) as i32,
-                                };
-                                unsafe { draw_focus(hwnd, &new_rect) };
-                                *last_highlight_rect.borrow_mut() = Some(new_rect);
-                            }
-                        }
-
-                        let res = ui.invoke_get_drop_target(lx, ly);
-                        let pane = if res.row_count() == 2 { res.row_data(0).unwrap_or(0) as i32 } else { 0 };
-                        let idx = if res.row_count() == 2 { res.row_data(1).unwrap_or(-1) as i32 } else { -1 };
-
-                        if crumb < 0 && (pane != last_pane.get() || idx != last_idx.get()) {
-                            last_pane.set(pane);
-                            last_idx.set(idx);
-
-                            // 1. 擦除上一个高亮框
-                            if let Some(old_rect) = last_highlight_rect.borrow_mut().take() {
-                                if hwnd != 0 {
-                                    unsafe { draw_focus(hwnd, &old_rect) };
-                                }
-                            }
-
-                            // 2. 在当前悬停项绘制原生高亮焦点框
-                            if idx >= 0 && hwnd != 0 {
-                                let rect_arr = ui.invoke_get_item_rect_target(pane, idx);
-                                if rect_arr.row_count() == 4 {
-                                    let rx = rect_arr.row_data(0).unwrap_or(0.0) * scale;
-                                    let ry = rect_arr.row_data(1).unwrap_or(0.0) * scale;
-                                    let rw = rect_arr.row_data(2).unwrap_or(0.0) * scale;
-                                    let rh = rect_arr.row_data(3).unwrap_or(0.0) * scale;
-
-                                    let new_rect = windows_sys::Win32::Foundation::RECT {
-                                        left: rx as i32,
-                                        top: ry as i32,
-                                        right: (rx + rw) as i32,
-                                        bottom: (ry + rh) as i32,
-                                    };
-                                    unsafe { draw_focus(hwnd, &new_rect) };
-                                    *last_highlight_rect.borrow_mut() = Some(new_rect);
-                                }
-                            }
-                        }
+            // 拖动期间是 OLE 的模态循环，读不到也借不到 `self`：落点表、当前目录、
+            // 文案全部先快照。
+            let pane_dirs: [Option<PathBuf>; 2] = {
+                let panes = &self.state.active().panes;
+                [
+                    panes.first().and_then(|p| p.path.clone()),
+                    panes.get(1).and_then(|p| p.path.clone()),
+                ]
+            };
+            let pane_rows: [Vec<(bool, PathBuf)>; 2] = {
+                let panes = &self.state.active().panes;
+                let mut snap: [Vec<(bool, PathBuf)>; 2] = [Vec::new(), Vec::new()];
+                for (i, pane) in panes.iter().take(2).enumerate() {
+                    let mut di = 0usize;
+                    while let Some(e) = pane.display_entry(di) {
+                        snap[i].push((e.is_dir, e.path.clone()));
+                        di += 1;
                     }
                 }
-            }
-        });
+                snap
+            };
+            // 先主动问一次几何：面包屑段 / 侧栏行收到令牌会同步重报当前坐标，
+            // 避免用到「上一次布局 / 上一次横滚」留下的旧矩形（新建、关闭标签
+            // 之后最容易踩到，表现为可落点区域整体偏移）。
+            let q = self.ui.get_drop_geom_query();
+            self.ui.set_drop_geom_query(q.wrapping_add(1));
+            // 落点优先级：面包屑 → 侧栏条目 → 文件行。前两者的几何只能在这里快照。
+            let mut crumbs = drag_crumbs(self);
+            let crumb_count = crumbs.len();
+            crumbs.extend(drag_sidebar_zones(self));
 
-        // 拖拽释放：彻底擦除高亮边框
-        #[cfg(windows)]
-        if let Some(old_rect) = last_highlight_rect.borrow_mut().take() {
-            if hwnd != 0 {
-                unsafe { draw_focus(hwnd, &old_rect) };
+            let pending = PendingDrag {
+                ui: self.ui.as_weak(),
+                app: app_weak,
+                icon_px: self.drag_icon_px(),
+                scale: self.ui.window().scale_factor(),
+                hwnd,
+                first_path: paths[0].clone(),
+                paths,
+                crumbs,
+                crumb_count,
+                pane_dirs,
+                pane_rows,
+                verb_copy: self.tr("复制").to_string(),
+                verb_move: self.tr("移动").to_string(),
+                verb_delete: self.tr("删除").to_string(),
+                fmt_to: self.tr("到").to_string(),
+                recycle_name: self.tr("回收站").to_string(),
+                fmt_none: self.tr("没有可放置的位置").to_string(),
+            };
+            // 关键：拖拽循环**不能在 winit 的事件回调里启动**。
+            // winit 的窗口过程对 WM_PAINT 的处理是「正在派发用户回调就先缓冲」，
+            // OLE 模态循环里再刷新就永远等不到；投递一条自定义消息，等它被派发时
+            // 回调栈已经退出，WM_PAINT 才会立刻变成 RedrawRequested → Slint 重绘。
+            // （rust-explorer 用 PostMessage(START_FILE_DRAG) + 窗口子类化做同一件事。）
+            if !drag_hittest::post_drag(pending) {
+                logln!("!! [drag] 投递拖拽消息失败");
             }
         }
+        #[cfg(not(windows))]
+        let _ = paths;
+    }
 
+    /// 拖拽循环结束后的收尾（在窗口过程里跑，此时已不在 winit 回调栈里）。
+    #[cfg(windows)]
+    fn finish_posted_drag(
+        &mut self,
+        outcome: crate::sys::dnd::DragOutOutcome,
+        paths: &[PathBuf],
+        crumbs: &[CrumbDrop],
+        last_crumb: i32,
+    ) {
         // 「松开左键」那条消息被 OLE 的模态循环吃掉了（DoDragDrop 自己捕获鼠标直到
         // 松手），Slint 收不到 up，按下状态就一直卡着：拖完之后点哪儿，那一次点击都
-        // 被当成「上一下的释放」——焦点切不过去，而且拖出前的多选会被塌缩成拖的
-        // 那一行。补一条合成的 up 把状态复位（不影响拖放结果，up 里也不改选择集）。
-        #[cfg(windows)]
-        {
-            reset_pointer_press(&self.ui);
-            logv!("[drag] 合成 up 复位按下状态");
-        }
+        // 被当成「上一下的释放」——焦点切不过去，拖出前的多选也会塌缩成拖的那一行。
+        reset_pointer_press(&self.ui);
+        logv!("[drag] 合成 up 复位按下状态");
 
-        // 拖到面包屑松手：无 IDropTarget 的区域只会返回 CANCEL，用「松手结束」
-        // 标志 + 拖动前快照的几何判断落点，命中就直接移动。
-        #[cfg(windows)]
-        {
-            let hit = last_crumb.get();
-            if hit >= 0 && crate::sys::dnd::drag_released() {
-                let target = crumbs
-                    .borrow()
-                    .get(hit as usize)
-                    .and_then(|c| c.target.clone());
-                if let Some(dir) = target {
-                    drop_into_crumb(self, &paths, &dir);
-                }
+        // 拖到面包屑 / 侧栏条目松手：无 IDropTarget 的区域只会返回 CANCEL，用
+        // 「松手结束」标志 + 拖动前快照的几何判断落点，命中就直接搬。
+        if last_crumb >= 0 && crate::sys::dnd::drag_released() && self.claim_zone_drop(paths) {
+            if let Some(zone) = crumbs.get(last_crumb as usize) {
+                let recycle = zone.recycle;
+                let target = zone.target.clone();
+                self.apply_zone_drop(paths, recycle, target);
             }
         }
 
-        self.ui.set_file_drop_hover_index(-1);
-        self.ui.window().request_redraw();
+        clear_drag_visuals(&self.ui);
+        // 只在「拖给别的程序、我们自己没提交任务」时立刻重列一次：那种情况下
+        // 文件已经被对方搬走，不列一次列表就还挂着它。
+        // 落到 Rove 自己身上的放下会走任务队列，任务结束时按受影响目录统一重列，
+        // 这里再列一遍就是重复劳动（以前每次放下都列举两次、缩略图重取两轮）。
         if let crate::sys::dnd::DragOutOutcome::Dropped(_) = outcome {
-            self.reload_active();
+            if !self.jobs.is_running() {
+                self.reload_active();
+            }
         }
     }
 
     /// 任务 2.2：处理外部或内部拖入（支持左右分屏跨栏）。
+    /// 认领一次「落到面包屑 / 侧栏条目 / 回收站」的放下。
+    ///
+    /// 同一个放下只允许处理一次：第一次调用返回 true，2 秒内同路径的第二次调用
+    /// 返回 false。这样窗口放下事件和拖拽收尾兜底不会把同一批文件搬两遍。
+    fn claim_zone_drop(&mut self, paths: &[PathBuf]) -> bool {
+        let now = std::time::Instant::now();
+        let mut sorted: Vec<PathBuf> = paths.to_vec();
+        sorted.sort();
+        if let Some((seen, at)) = &self.zone_drop {
+            // 顺序按排序比：两条路拿到的路径顺序未必一致（Shell 排过序）。
+            if now.duration_since(*at) < std::time::Duration::from_secs(2) && seen == &sorted {
+                logv!("[drag] 这次面包屑/侧栏落点已经处理过，跳过重复处理");
+                return false;
+            }
+        }
+        self.zone_drop = Some((sorted, now));
+        true
+    }
+
+    /// 执行一次「落到面包屑 / 侧栏条目 / 回收站」的落下。
+    #[cfg(windows)]
+    fn apply_zone_drop(&mut self, paths: &[PathBuf], recycle: bool, target: Option<PathBuf>) {
+        if recycle {
+            // 拖到回收站上松手：走正常的删除流程（Shell 确认 + 撤销记录）。
+            let in_recycle = self.state.active().active().path.as_deref()
+                == Some(fs::drives::recycle_virtual_path().as_path());
+            if in_recycle {
+                // 回收站里的条目是虚拟路径，再「删除到回收站」没有意义。
+                logv!("[drag] 当前就在回收站，忽略退回回收站");
+            } else if paths.iter().any(|p| is_self_path(p)) {
+                self.set_status_job(self.tr("不能移动、改名或删除 Rove 自己"));
+            } else if !paths.is_empty() {
+                logln!("[drag] 落到回收站 → 删除 {} 项", paths.len());
+                self.submit_job(JobKind::Delete {
+                    paths: paths.to_vec(),
+                    to_trash: true,
+                });
+            }
+        } else if let Some(dir) = target {
+            drop_into_crumb(self, paths, &dir);
+        }
+    }
+
+    /// 指定窗口坐标落在哪个面包屑 / 侧栏落点上。
+    #[cfg(windows)]
+    fn zone_at(zones: &[CrumbDrop], x: f32, y: f32) -> Option<&CrumbDrop> {
+        let hit = crumb_hit(zones, x, y);
+        (hit >= 0).then(|| &zones[hit as usize])
+    }
+
     fn process_external_drop(&mut self) {
         let paths = std::mem::take(&mut self.drop_buffer);
         if paths.is_empty() || self.ui.get_settings_open() {
             return;
         }
 
+        // 落点判定统一用「放下那一刻」的光标位置：这里是 120ms 后跑，
+        // 现读光标的话，松手后手一动落点就变到别处去了。
+        #[cfg(windows)]
+        let drop_at: Option<(f32, f32)> = self.drop_cursor.take().or_else(|| {
+            let scale = self.ui.window().scale_factor();
+            cursor_window_logical(&self.ui, scale)
+        });
+        #[cfg(not(windows))]
+        let drop_at: Option<(f32, f32)> = None;
+
+        // 0. 面包屑 / 侧栏条目 / 回收站优先：这三块不是文件行，按行算出来的目标
+        //    会退化成「当前目录」，是错的。外部拖入（从资源管理器拖到面包屑）也走
+        //    这里，所以两边行为一致。
+        #[cfg(windows)]
+        {
+            let q = self.ui.get_drop_geom_query();
+            self.ui.set_drop_geom_query(q.wrapping_add(1));
+            let mut zones = drag_crumbs(self);
+            zones.extend(drag_sidebar_zones(self));
+            let hit_zone = drop_at.and_then(|(x, y)| Self::zone_at(&zones, x, y));
+            if let Some(zone) = hit_zone {
+                let recycle = zone.recycle;
+                let target = zone.target.clone();
+                if self.claim_zone_drop(&paths) {
+                    self.apply_zone_drop(&paths, recycle, target);
+                }
+                return;
+            }
+        }
+
         // 1. 根据鼠标光标位置判断目标是哪个 pane 和哪一行
         #[cfg(windows)]
         let (target_pane, target_row) = {
-            let scale = self.ui.window().scale_factor() as f32;
-            if let Some((lx, ly)) = cursor_window_logical(&self.ui, scale) {
+            if let Some((lx, ly)) = drop_at {
                 let res = self.ui.invoke_get_drop_target(lx, ly);
                 if res.row_count() == 2 {
                     (
@@ -15678,6 +16096,21 @@ fn setup_timers(app: &Rc<RefCell<App>>) {
                 let Some(app) = timer_app.upgrade() else { return };
                 let mut app = app.borrow_mut();
                 app.poll_dir_changes();
+                // 后台核对完「固定到快速访问的目录还在不在」后在这里收口：
+                // 有变化就重建侧栏，把死掉的项摘掉。
+                if app
+                    .quick_missing_dirty
+                    .swap(false, std::sync::atomic::Ordering::AcqRel)
+                {
+                    app.sync_sidebar();
+                }
+                // 恢复时路径不存在的标签页：回退到「此电脑」。
+                if app
+                    .restore_missing_dirty
+                    .swap(false, std::sync::atomic::Ordering::AcqRel)
+                {
+                    app.apply_restore_missing();
+                }
                 // 搜索设置页可见时刷新看板指标：索引构建中条目数会持续增长，
                 // 只刷高频字段，不重建驱动器模型（避免打断悬停 / 开关动画）。
                 let on_search_settings = {
@@ -15883,6 +16316,9 @@ fn setup_keyboard(app: &Rc<RefCell<App>>) {
             };
             let mut app = key_app.borrow_mut();
             app.drop_buffer.push(path.to_path_buf());
+            // 落点判定要等 120ms 之后才跑，光标必须现在记（松手后手一动就偏）。
+            let scale = app.ui.window().scale_factor();
+            app.drop_cursor = cursor_window_logical(&app.ui, scale);
             let timer_app = key_app.clone();
             app.drop_timer.start(
                 TimerMode::SingleShot,
@@ -16225,8 +16661,12 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
                 app.flush_pending_search();
                 app.state.active_tab = index;
                 app.sync_active_tab();
-                // 标签内容已在状态中，直接展示；若正在加载则保持 loading。
-                if app.state.active().active().loading {
+                // 切过去之后**一律重列**：后台标签没人盯文件系统（1 秒轮询只看
+                // 当前栏），在另一个标签里对同一目录新建 / 删除之后切回来，
+                // 看到的还是旧内容（真机：新建文件夹 + 新建文本文档，切到已经
+                // 打开同一目录的标签，什么都没变）。代价是一次目录列举。
+                // 设置页没有目录，不用列。
+                if app.state.active().kind == crate::state::TabKind::Explorer {
                     app.reload_active();
                 }
             }
@@ -16345,6 +16785,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_sidebar_item_activated(move |id| {
             let Some(app) = app.upgrade() else { return };
+            logln!("[sidebar] 点击侧栏条目 id={}", id);
             app.borrow_mut().sidebar_activated(&id);
         });
     }
@@ -17975,6 +18416,262 @@ fn reset_pointer_press(ui: &MainWindow) {
     }
 }
 
+/// 一次「投递出去」的拖出请求：由 UI 线程填好，窗口过程里消费。
+///
+/// 为什么要投递：`DoDragDrop` 只要是在 winit 的事件回调里调用，OLE 模态循环里
+/// 的 `WM_PAINT` 就会被 winit 缓冲掉（它判断「正在派发用户回调」），Slint 拿不到
+/// `RedrawRequested`，界面上什么都不会出现。投递成一条窗口消息后回调栈已退出，
+/// 立刻重绘就能生效。踩过两次坑：另外那次是把 `DoDragDrop` 挪到子线程，OLE 收不到
+/// 松手消息永远不返回。
+#[cfg(windows)]
+struct PendingDrag {
+    ui: slint::Weak<MainWindow>,
+    app: std::rc::Weak<std::cell::RefCell<App>>,
+    paths: Vec<PathBuf>,
+    icon_px: u32,
+    scale: f32,
+    hwnd: isize,
+    first_path: PathBuf,
+    crumbs: Vec<CrumbDrop>,
+    /// `crumbs` 里前多少条是面包屑段（其余是侧栏条目）。
+    crumb_count: usize,
+    pane_dirs: [Option<PathBuf>; 2],
+    pane_rows: [Vec<(bool, PathBuf)>; 2],
+    /// 动词（复制 / 移动 / 删除）：卡片上单独上色。
+    verb_copy: String,
+    verb_move: String,
+    verb_delete: String,
+    /// 连接词（中文「到」/ 英文「 to 」），后面紧接目标名。
+    fmt_to: String,
+    fmt_none: String,
+    /// 本地化的「回收站」。
+    recycle_name: String,
+}
+
+/// 消费 [`PendingDrag`]：跑完整个拖拽循环，然后收尾。
+#[cfg(windows)]
+fn run_pending_drag() {
+    let Some(pending) = drag_hittest::take_pending() else {
+        return;
+    };
+    logv!(
+        "[drag] 窗口过程里开始拖拽 n={} hwnd={} 落点快照={}",
+        pending.paths.len(),
+        pending.hwnd,
+        pending.crumbs.len()
+    );
+    let last_crumb = std::rc::Rc::new(std::cell::Cell::new(-1));
+    let fb_count = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    // 最后一次反馈算出来的落点：拖拽结束时有这一行，才知道「停在哪个文件夹上」。
+    let last_hover = std::rc::Rc::new(std::cell::Cell::new(-1i32));
+    let last_target: std::rc::Rc<std::cell::RefCell<Option<PathBuf>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let outcome = {
+        let ui_weak = pending.ui.clone();
+        let crumbs = pending.crumbs.clone();
+        let crumb_count = pending.crumb_count;
+        let first_path = pending.first_path.clone();
+        let drag_srcs = pending.paths.clone();
+        let pane_dirs = pending.pane_dirs.clone();
+        let pane_rows = pending.pane_rows.clone();
+        let (verb_copy, verb_move, verb_delete, fmt_to, fmt_none) = (
+            pending.verb_copy.clone(),
+            pending.verb_move.clone(),
+            pending.verb_delete.clone(),
+            pending.fmt_to.clone(),
+            pending.fmt_none.clone(),
+        );
+        // 回收站没有路径，名字直接取本地化的「回收站」。
+        let recycle_name = pending.recycle_name.clone();
+        let scale = pending.scale;
+        let hwnd = pending.hwnd;
+        let last_crumb = last_crumb.clone();
+        let fb_count = fb_count.clone();
+        let last_hover = last_hover.clone();
+        let last_target = last_target.clone();
+        crate::sys::dnd::begin_drag_out(&pending.paths, pending.icon_px, hwnd, move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let Some((lx, ly)) = cursor_window_logical(&ui, scale) else {
+                return;
+            };
+            // 光标已经拖出窗口：把高亮和卡片收掉。
+            //
+            // 不判的话落点会退化成「当前目录」，卡片被夹在窗口边缘一直挂着
+            //（真机上就是「拖到 Rove 外面，卡片贴在边上不走」）。
+            let win_w = ui.window().size().width as f32 / scale;
+            let win_h = ui.window().size().height as f32 / scale;
+            if lx < 0.0 || ly < 0.0 || lx > win_w || ly > win_h {
+                ui.set_file_drop_hover_index(-1);
+                ui.set_crumb_drop_index(-1);
+                ui.set_sidebar_drop_id("".into());
+                ui.set_drop_card_visible(false);
+                last_crumb.set(-1);
+                last_hover.set(-1);
+                *last_target.borrow_mut() = None;
+                if hwnd != 0 {
+                    unsafe {
+                        use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
+                        InvalidateRect(hwnd as _, std::ptr::null(), 0);
+                        UpdateWindow(hwnd as _);
+                    }
+                }
+                return;
+            }
+
+            // 0. 面包屑 / 侧栏条目优先：命中就不高亮文件行。
+            let crumb = crumb_hit(&crumbs, lx, ly);
+            last_crumb.set(crumb);
+
+            // 面包屑段与侧栏条目各自有自己的高亮属性。
+            let crumb_index = if crumb >= 0 && (crumb as usize) < crumb_count {
+                crumb
+            } else {
+                -1
+            };
+            let sidebar_id = if crumb >= 0 && (crumb as usize) >= crumb_count {
+                crumbs[crumb as usize].id.clone().unwrap_or_default()
+            } else {
+                String::new()
+            };
+
+            let mut hover_index: i32 = -1;
+            let mut target: Option<PathBuf> = None;
+            let mut to_recycle = false;
+            if crumb >= 0 {
+                target = crumbs[crumb as usize].target.clone();
+                to_recycle = crumbs[crumb as usize].recycle;
+            } else {
+                let res = ui.invoke_get_drop_target(lx, ly);
+                let (pane, idx) = if res.row_count() == 2 {
+                    (res.row_data(0).unwrap_or(0) as usize, res.row_data(1).unwrap_or(-1))
+                } else {
+                    (0, -1)
+                };
+                if pane < 2 {
+                    match pane_rows[pane].get(idx.max(0) as usize) {
+                        Some((true, path)) if idx >= 0 => {
+                            target = Some(path.clone());
+                            // 只有左栏列表绑定了悬停下标。
+                            if pane == 0 {
+                                hover_index = idx;
+                            }
+                        }
+                        Some((false, _)) if idx >= 0 => target = pane_dirs[pane].clone(),
+                        _ => target = pane_dirs[pane].clone(),
+                    }
+                }
+            }
+
+            // 和目标接受方（`process_external_drop`）用同一套规则判定有没有意义：
+            // 放到自己身上、放到自己的子目录里、以及原地放下（父目录就是目标）
+            // 都会被拒。以前这里不做这个判断，卡片会理直气壮地写「移动到 新建文件夹」
+            // ——拖的正好就是那个文件夹自己（日志里 20:19:09 那一串 hover=0）。
+            if let Some(dir) = &target {
+                let useless = drag_srcs.iter().any(|p| dir == p || dir.starts_with(p))
+                    || drag_srcs
+                        .iter()
+                        .all(|p| p.parent() == Some(dir.as_path()));
+                if useless {
+                    target = None;
+                    hover_index = -1;
+                }
+            }
+
+            // 文案：Ctrl = 复制，跨卷 = 复制，否则移动；回收站是删除。
+            // 三段分开交给 Slint：动词按动作上色，路径按主题强调色。
+            let (verb, rest, path, kind) = match &target {
+                None if to_recycle => (verb_delete.clone(), fmt_to.clone(), recycle_name.clone(), 3),
+                None => (String::new(), fmt_none.clone(), String::new(), 0),
+                Some(dir) => {
+                    let name = dir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| dir.display().to_string());
+                    let (verb, kind) = if key_down(VK_CONTROL) || !same_volume(&first_path, dir) {
+                        (verb_copy.clone(), 1)
+                    } else {
+                        (verb_move.clone(), 2)
+                    };
+                    (verb, fmt_to.clone(), name, kind)
+                }
+            };
+            // 诊断：反馈回调真的被调到了吗、算出来的落点对不对（每条拖拽前 10 次）。
+            ui.set_crumb_drop_index(crumb_index);
+            ui.set_sidebar_drop_id(sidebar_id.as_str().into());
+
+            let n = fb_count.get() + 1;
+            fb_count.set(n);
+            if n <= 10 {
+                logv!(
+                    "[dragfb] #{} lx={:.0} ly={:.0} crumb={} hover={} target={:?}",
+                    n,
+                    lx,
+                    ly,
+                    crumb,
+                    hover_index,
+                    target
+                );
+            }
+            last_hover.set(hover_index);
+            *last_target.borrow_mut() = target.clone();
+            ui.set_file_drop_hover_index(hover_index);
+            ui.set_drop_card_verb(verb.as_str().into());
+            ui.set_drop_card_rest(rest.as_str().into());
+            ui.set_drop_card_path(path.as_str().into());
+            ui.set_drop_card_kind(kind);
+            ui.set_drop_card_x(lx + 14.0);
+            ui.set_drop_card_y(ly + 18.0);
+            ui.set_drop_card_visible(true);
+
+            // OLE 模态循环不跑 winit 的事件循环，只有 WM_PAINT 会被派发：
+            // 显式失效 + 立即重绘，Slint 才会用新属性重画一帧（Skia 同理）。
+            if hwnd != 0 {
+                unsafe {
+                    use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
+                    InvalidateRect(hwnd as _, std::ptr::null(), 0);
+                    UpdateWindow(hwnd as _);
+                }
+            }
+        })
+    };
+
+    logv!(
+        "[drag] 拖拽循环结束，反馈回调 {} 次；最后一次 hover={} target={:?}",
+        fb_count.get(),
+        last_hover.get(),
+        last_target.borrow()
+    );
+    let Some(app) = pending.app.upgrade() else {
+        // 会话已经销毁（拖拽途中关窗 / 退出）：窗口没了，但界面属性还在，
+        // 顺手擦掉，免得残留的高亮挡住下一次会话的首帧。
+        if let Some(ui) = pending.ui.upgrade() {
+            clear_drag_visuals(&ui);
+        }
+        return;
+    };
+    // 窗口过程是在消息派发里跑的：极端情况下（嵌套派发）App 可能正被借用。
+    // 这里绝不能 `borrow_mut` 硬上 —— 一 panic 整个进程就没了。借不到就把界面
+    // 上的拖拽痕迹先擦掉（那只需要 Slint），落点处理留日志跳过。
+    if let Ok(mut app) = app.try_borrow_mut() {
+        app.finish_posted_drag(outcome, &pending.paths, &pending.crumbs, last_crumb.get());
+        return;
+    }
+    crate::logln!("!! [drag] 收尾时 App 正被借用，跳过落点处理");
+    if let Some(ui) = pending.ui.upgrade() {
+        clear_drag_visuals(&ui);
+    }
+}
+
+/// 擦掉拖拽留下的所有视觉痕迹（高亮、落点卡片）。只需要 Slint，不碰 App。
+#[cfg(windows)]
+fn clear_drag_visuals(ui: &MainWindow) {
+    ui.set_file_drop_hover_index(-1);
+    ui.set_crumb_drop_index(-1);
+    ui.set_sidebar_drop_id("".into());
+    ui.set_drop_card_visible(false);
+    ui.window().request_redraw();
+}
+
 /// 取窗口的原生 Win32 HWND（仅 Windows）。用于无边框标题栏的
 /// 最小化 / 最大化 / 拖拽移动等原生窗口操作。
 #[cfg(windows)]
@@ -18068,6 +18765,32 @@ fn resync_follow_system_theme() {
 mod drag_hittest {
     use std::sync::atomic::{AtomicI64, Ordering};
 
+    /// 拖出请求的窗口消息（`WM_APP` 段，不会被别的程序占用）。
+    pub const WM_APP_DRAG_START: u32 = 0x8000 + 0x7D0;
+
+    thread_local! {
+        /// 待处理的拖出请求：UI 线程填、窗口过程里取走。
+        static PENDING_DRAG: std::cell::RefCell<Option<super::PendingDrag>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// 存下拖出请求并投递消息。返回 false = 投递失败。
+    pub fn post_drag(pending: super::PendingDrag) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+        let hwnd = pending.hwnd;
+        PENDING_DRAG.with(|slot| *slot.borrow_mut() = Some(pending));
+        let ok = unsafe { PostMessageW(hwnd as _, WM_APP_DRAG_START, 0, 0) } != 0;
+        if !ok {
+            PENDING_DRAG.with(|slot| slot.borrow_mut().take());
+        }
+        ok
+    }
+
+    /// 取走待处理的拖出请求。
+    pub fn take_pending() -> Option<super::PendingDrag> {
+        PENDING_DRAG.with(|slot| slot.borrow_mut().take())
+    }
+
     /// 前一窗口过程（`SetWindowLongPtrW` 的返回值）。
     static PREV_WNDPROC: AtomicI64 = AtomicI64::new(0);
     /// 钩子已安装到的 HWND（0 = 未安装）。
@@ -18118,6 +18841,13 @@ mod drag_hittest {
         // 否则用户选的是固定主题，系统怎么变都与我们无关。
         if msg == WM_SETTINGCHANGE && super::is_immersive_color_set(lparam) {
             super::resync_follow_system_theme();
+        }
+
+        // 拖出：必须在这里跑（不是 winit 的事件回调里），否则 OLE 模态循环里的
+        // 重绘会被 winit 缓冲掉，悬停高亮与落点卡片一帧都出不来。
+        if msg == WM_APP_DRAG_START {
+            super::run_pending_drag();
+            return 0;
         }
 
         let prev: WNDPROC = std::mem::transmute(PREV_WNDPROC.load(Ordering::Relaxed));
@@ -18630,6 +19360,13 @@ pub fn start_ui_watchdog() {
                     modal_seen = false;
                     reported = false;
                     stalled_for = 0;
+                    continue;
+                }
+                // 自己发起的 OLE 拖拽：`DoDragDrop` 的模态循环就占着 UI 线程，
+                // 拖多久就卡多久，这是设计使然而不是卡死。复用模态对话框那套
+                // 「跳过本轮 + 结束后再跳过一拍」，避免拖拽时刷 L0 日志。
+                if crate::sys::dnd::IS_DRAGGING.load(std::sync::atomic::Ordering::SeqCst) {
+                    modal_seen = true;
                     continue;
                 }
                 if lag > 5000 {
@@ -20173,6 +20910,16 @@ fn create_session(
                     })
                 })
                 .collect();
+            // 名单必须在发出列举之前填好：worker 可能比后台核对先跑完，
+            // 晚了就变成「第一次失败还是 L0」。
+            if let Ok(mut set) = restore_pending_set().lock() {
+                set.clear();
+                for (_, _, _, path, _) in &requests {
+                    if let Some(p) = path {
+                        set.insert(p.to_string_lossy().to_lowercase());
+                    }
+                }
+            }
             for (id, pi, gen, path, sort) in requests {
                 app.request_listing(id, pi, gen, path, sort);
             }
@@ -20244,6 +20991,9 @@ fn create_session(
         if !restored_last_tabs || initial_needs_listing {
             app.reload_active();
         }
+        // 恢复出来的路径可能早就不在了（上次会话里被删 / 改名 / 盘没插）：
+        // 后台核对一遍，不存在的那一栏回退到「此电脑」并在状态栏说明。
+        app.queue_restore_path_check();
         // 启动即预热全盘索引：懒加载会让首次搜索撞上冷启动（等待扫描），
         // 且状态栏空等。shared() 是幂等的（OnceLock），常驻进程重复调用无副作用。
         //

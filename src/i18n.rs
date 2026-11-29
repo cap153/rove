@@ -401,6 +401,9 @@ pub const ZH: &[&str] = &[
     "这个快捷方式的目标已不存在：{}", // 386
     "不能移动、改名或删除 Rove 自己", // 387
     "右键菜单不可用：请重启 Rove（可执行文件已被移动或删除）", // 388
+    "没有可放置的位置", // 389
+    "到", // 390
+    "{} 已不存在，已打开此电脑", // 391
 ];
 
 pub const EN: &[&str] = &[
@@ -793,6 +796,9 @@ pub const EN: &[&str] = &[
     "This shortcut's target no longer exists: {}",
     "Rove can't move, rename or delete itself",
     "Context menu unavailable: restart Rove (its executable was moved or deleted)",
+    "Nowhere to drop",
+    " to ",
+    "{} no longer exists - opened This PC",
 ];
 
 /// 把设置里的语言选项解析成实际使用的字典。
@@ -864,6 +870,30 @@ fn system_is_chinese() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 运行时查表是「中文原文 → 下标 → 另一种语言」：`self.tr("xxx")` 里的
+    /// `xxx` 必须是数组里真实存在的中文原文，否则 `text()` 会原样返回这个键，
+    /// 界面上就会出现 `到 {}` 这种带占位符的字面量（真机上就踩过：
+    /// 文案改成「到」之后 Rust 还在查 `"到 {}"`，中英文界面都显示 `到 {}`）。
+    #[test]
+    fn lookup_keys_exist_in_chinese_table() {
+        for key in [
+            "复制",
+            "移动",
+            "删除",
+            "回收站",
+            "到",
+            "没有可放置的位置",
+        ] {
+            assert!(
+                text_index().contains_key(key),
+                "界面查表用了字典里没有的键：{key}"
+            );
+        }
+        assert_eq!(text("en", "到").as_str(), " to ");
+        assert_eq!(text("en", "复制").as_str(), "Copy");
+        assert_eq!(text("en", "移动").as_str(), "Move");
+    }
 
     #[test]
     fn dictionaries_are_aligned() {
