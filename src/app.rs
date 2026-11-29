@@ -1162,6 +1162,11 @@ pub struct App {
     refresh_defer_at: Option<std::time::Instant>,
     /// 上一次「窗口激活 → 补刷网络路径」的时刻（切来切去时别每次都重列）。
     remote_focus_at: Option<std::time::Instant>,
+    /// 等着交给后台线程解析的 `.lnk`（列表落地时收集，250ms 定时器统一送走）。
+    ///
+    /// 不在这里直接起线程：`apply_list_result` 里还借着 `&mut self.state`，
+    /// 攒起来交给定时器既避开借用冲突，也顺手把多批合并成一次。
+    lnk_warm: Vec<PathBuf>,
     /// mtime 兜底轮询的节拍计数（有信号的目录每 3 拍 stat 一次，只用来发现「目录没了」）。
     mtime_tick: u32,
     /// 日志目录（exe 同目录）用「带文件名」的监听：我们自己写 `rove.log` 也会
@@ -1661,6 +1666,7 @@ impl App {
             refresh_queue: std::collections::HashMap::new(),
             refresh_defer_at: None,
             remote_focus_at: None,
+            lnk_warm: Vec::new(),
             mtime_tick: 0,
             log_dir_watch: None,
             log_dir_tx,
@@ -2591,6 +2597,36 @@ impl App {
                 );
             }
             pane.rebuild_display();
+            // 预热 `.lnk` 解析缓存：落点判定要用它区分「指向文件夹」和「指向程序」。
+            //
+            // 只有内部拖拽在「拖拽开始」时预热是不够的 —— 从资源管理器往 Rove 里拖
+            // 没有这一步，缓存没热就会把指向文件夹的快捷方式当成程序落点，弹出
+            // 一句「再拖一次」的提示。列表落地时顺手把本目录的快捷方式解析掉，
+            // 非常便宜（后台线程，已解析的按 mtime 直接跳过）。
+            {
+                let cache = self.lnk_targets.clone();
+                let links: Vec<PathBuf> = pane
+                    .display
+                    .iter()
+                    .filter_map(|&ei| pane.entries.get(ei))
+                    .filter(|e| !e.is_dir && crate::sys::shell::is_shortcut(&e.path))
+                    .filter(|e| {
+                        let key = e.path.to_string_lossy().to_lowercase();
+                        cache
+                            .lock()
+                            .map(|m| !m.contains_key(&key))
+                            .unwrap_or(false)
+                    })
+                    .map(|e| e.path.clone())
+                    .take(200)
+                    .collect();
+                if !links.is_empty() {
+                    if self.lnk_warm.len() > 512 {
+                        self.lnk_warm.clear();
+                    }
+                    self.lnk_warm.extend(links);
+                }
+            }
             // 后退/前进恢复出来的选中项里，可能有不存在的条目（文件被删、
             // 改名，或者搜索页结果变了）：核对一遍，别让状态栏报一个点不动的
             // 「1 项已选择」。只在「刚恢复过」时做，普通选择集一律不动。
@@ -15665,21 +15701,47 @@ impl App {
                     // 修改时间没变就不用重新解（改了指向 → 时间变了 → 重新解）。
                     let mtime = std::fs::metadata(&link).and_then(|m| m.modified()).ok();
                     if let Ok(map) = cache.lock() {
-                        if map.get(&key).is_some_and(|(seen, _)| *seen == mtime && mtime.is_some())
+                        if map
+                            .get(&key)
+                            .is_some_and(|info| info.mtime == mtime && mtime.is_some())
                         {
                             continue;
                         }
                     }
-                    let program = crate::sys::shell::shortcut_launch_info(&link)
+                    let target = crate::sys::shell::shortcut_launch_info(&link)
                         .ok()
-                        .map(|(target, _, _)| target)
-                        .filter(|target| crate::sys::shell::is_launch_program(target));
-                    crate::logv!("[drag] 快捷方式解析 {:?} → {:?}", link, program);
+                        .map(|(target, _, _)| target);
+                    // 指向文件夹 = 文件夹落点；指向程序 = 用它打开；其余（文档、
+                    // 解不出来）= 保持「打开」并让落下时明确报错。
+                    // `is_dir` 要碰磁盘，所以只能在这里（后台线程）判。
+                    let folder = target
+                        .as_ref()
+                        .filter(|t| t.is_dir())
+                        .cloned();
+                    let program = target
+                        .as_ref()
+                        .filter(|t| crate::sys::shell::is_launch_program(t))
+                        .cloned();
+                    if folder.is_some() || program.is_some() {
+                        crate::logv!(
+                            "[drag] 快捷方式解析 {:?} → 文件夹={:?} 程序={:?}",
+                            link,
+                            folder,
+                            program
+                        );
+                    }
                     if let Ok(mut map) = cache.lock() {
                         if map.len() > 2048 {
                             map.clear();
                         }
-                        map.insert(key, (mtime, program));
+                        map.insert(
+                            key,
+                            LnkInfo {
+                                mtime,
+                                program,
+                                folder,
+                            },
+                        );
                     }
                 }
             });
@@ -15712,6 +15774,7 @@ impl App {
                     match crate::sys::shell::shortcut_launch_info(&onto) {
                         Ok((target, args, dir)) => {
                             let launchable = crate::sys::shell::is_launch_program(&target);
+                            let folder = target.is_dir();
                             if let Ok(mut map) = cache.lock() {
                                 let key = onto.to_string_lossy().to_lowercase();
                                 let mtime =
@@ -15719,16 +15782,32 @@ impl App {
                                 if map.len() > 2048 {
                                     map.clear();
                                 }
-                                map.insert(key, (mtime, launchable.then(|| target.clone())));
+                                map.insert(
+                                    key,
+                                    LnkInfo {
+                                        mtime,
+                                        program: launchable.then(|| target.clone()),
+                                        folder: folder.then(|| target.clone()),
+                                    },
+                                );
                             }
                             if !launchable {
-                                // 指向文件夹 / 文档的快捷方式不做「搬进去」也不做
-                                // 「用文档打开」：直接说清楚，别猜。
-                                crate::ops::report_launch_error(format!(
-                                    "{} 指向的不是可执行程序：{}",
-                                    onto.display(),
-                                    target.display()
-                                ));
+                                // 走到这里说明缓存里还没有这个快捷方式的解析结果
+                                // （拖得太快），落点判定没能认出「它指向文件夹」。
+                                // 不擅自搬文件，把该做的事实说清楚。
+                                crate::ops::report_launch_error(if folder {
+                                    format!(
+                                        "{} 指向文件夹：{}（再拖一次会按文件夹落点处理）",
+                                        onto.display(),
+                                        target.display()
+                                    )
+                                } else {
+                                    format!(
+                                        "{} 指向的不是可执行程序：{}",
+                                        onto.display(),
+                                        target.display()
+                                    )
+                                });
                                 return;
                             }
                             (target, args, dir)
@@ -16058,6 +16137,10 @@ impl App {
         #[cfg(not(windows))]
         let (target_pane, target_row) = (self.state.active().active_pane, -1);
 
+        // 1b 前置：`.lnk` 指向文件夹时，落点就是那个文件夹（下面第 3 步用它）。
+        #[cfg(windows)]
+        let mut lnk_folder: Option<PathBuf> = None;
+
         // 1b. 落到程序上（exe / 脚本 / 指向程序的快捷方式）：用它打开这批文件。
         //     外部拖入和内部拖拽都会走到这里；内部那条在 `finish_posted_drag`
         //     也有一份兜底，共用 `claim_zone_drop`，同一批文件只启动一次。
@@ -16077,14 +16160,18 @@ impl App {
                 let onto_itself = paths
                     .iter()
                     .any(|src| crate::fs::dir::same_path_loose(src, &path));
-                if !onto_itself
-                    && (crate::sys::shell::is_launch_program(&path)
-                        || crate::sys::shell::is_shortcut(&path))
-                {
-                    if self.claim_zone_drop(&paths) {
-                        self.launch_dropped(&path, &paths);
+                if !onto_itself {
+                    // 指向文件夹的快捷方式：按「落到那个文件夹」处理，不当程序用。
+                    lnk_folder = lnk_folder_cached(&path, &self.lnk_targets);
+                    if lnk_folder.is_none()
+                        && (crate::sys::shell::is_launch_program(&path)
+                            || crate::sys::shell::is_shortcut(&path))
+                    {
+                        if self.claim_zone_drop(&paths) {
+                            self.launch_dropped(&path, &paths);
+                        }
+                        return;
                     }
-                    return;
                 }
             }
         }
@@ -16117,6 +16204,15 @@ impl App {
                 .filter(|e| e.is_dir)
                 .map(|e| e.path.clone());
             if let Some(dir) = hit_dir {
+                target_dir = dir;
+                dropped_on_dir = true;
+            }
+        }
+        // 落在「指向文件夹的快捷方式」上：目标就是它指向的那个文件夹，
+        // 与真的落到该文件夹上完全一样（同盘移动 / 跨盘或 Ctrl 复制）。
+        #[cfg(windows)]
+        if !dropped_on_dir {
+            if let Some(dir) = lnk_folder.take() {
                 target_dir = dir;
                 dropped_on_dir = true;
             }
@@ -16921,6 +17017,10 @@ fn setup_timers(app: &Rc<RefCell<App>>) {
                 app.poll_dir_signals();
                 for (old, new) in crate::sys::shell::take_renames() {
                     app.follow_external_rename(&old, &new);
+                }
+                if !app.lnk_warm.is_empty() {
+                    let links = std::mem::take(&mut app.lnk_warm);
+                    app.spawn_lnk_probe(links);
                 }
                 app.poll_refresh_queue();
             });
@@ -19285,16 +19385,34 @@ struct PendingDrag {
     lnk_targets: LnkCache,
 }
 
-/// `.lnk` 解析缓存：小写路径 → (快捷方式自己的修改时间, 目标程序)。
+/// 一个 `.lnk` 解析出来的东西。
+#[derive(Clone, Debug)]
+struct LnkInfo {
+    /// 快捷方式自己的修改时间：用来发现「被重新指向了」。
+    mtime: Option<std::time::SystemTime>,
+    /// 指向的可执行程序（`.exe/.com/.bat/.cmd`）。不是程序时 None。
+    program: Option<PathBuf>,
+    /// 指向的**文件夹**。是文件夹时才有 —— 这种快捷方式要当文件夹落点用，
+    /// 而不是「用这个快捷方式打开」。
+    folder: Option<PathBuf>,
+}
+
+/// `.lnk` 解析缓存：小写路径 → [`LnkInfo`]。
 ///
-/// 值里的 `program`：`Some` = 目标是可执行程序；`None` = 解不出来 / 不是程序。
 /// 修改时间用来发现「快捷方式被重新指向了」—— 只按路径缓存的话，用户改完
 /// 指向还得重启 Rove 才生效。读写都只在后台线程（`rove-lnk-probe` /
 /// `rove-launch`），UI 线程只查表。
 type LnkCache = std::sync::Arc<LnkCacheInner>;
-type LnkCacheInner = std::sync::Mutex<
-    std::collections::HashMap<String, (Option<std::time::SystemTime>, Option<PathBuf>)>,
->;
+type LnkCacheInner = std::sync::Mutex<std::collections::HashMap<String, LnkInfo>>;
+
+/// 查缓存：这个 `.lnk` 指向的文件夹（没解出来 / 不是文件夹 → None）。
+fn lnk_folder_cached(path: &std::path::Path, cache: &LnkCache) -> Option<PathBuf> {
+    let key = path.to_string_lossy().to_lowercase();
+    cache
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&key).and_then(|info| info.folder.clone()))
+}
 
 /// 消费 [`PendingDrag`]：跑完整个拖拽循环，然后收尾。
 #[cfg(windows)]
@@ -19427,6 +19545,8 @@ fn run_pending_drag() {
                 String::new()
             };
 
+            // `.lnk` 指向的文件夹（查缓存，不碰磁盘）。
+            let lnk_target_folder = |path: &PathBuf| lnk_folder_cached(path, &lnk_targets);
             // 这一行能不能当「程序」落点：可执行文件直接认，`.lnk` 看后台
             // 解析结果（缓存里没解出来之前一律不认，避免误判成搬文件）。
             let launch_of = |path: &PathBuf| -> Option<PathBuf> {
@@ -19439,7 +19559,7 @@ fn run_pending_drag() {
                         .lock()
                         .ok()
                         .and_then(|m| m.get(&key).cloned())
-                        .and_then(|(_, program)| program);
+                        .and_then(|info| info.program);
                     // 还没解出来 / 目标不是程序：卡片仍写「打开 快捷方式名」——
                     // 落下时确实会尝试打开，失败会明确报一句，而不是悄悄搬文件。
                     return Some(cached.unwrap_or_else(|| path.clone()));
@@ -19481,6 +19601,16 @@ fn run_pending_drag() {
                                     .any(|src| crate::fs::dir::same_path_loose(src, path)) =>
                         {
                             target = None;
+                        }
+                        // `.lnk` 指向**文件夹**：直接当文件夹落点（卡片写「移动到 xx」），
+                        // 与 `process_external_drop` 第 1b / 3 步的判定保持一致。
+                        Some((false, path)) if idx >= 0 && lnk_target_folder(path).is_some() => {
+                            target = lnk_target_folder(path);
+                            if pane == 0 {
+                                hover_index = idx;
+                            } else {
+                                hover_index_right = idx;
+                            }
                         }
                         Some((false, path)) if idx >= 0 => match launch_of(path) {
                             Some(program) => {
@@ -21693,6 +21823,57 @@ mod renderer_fallback_tests {
             Some(v) => std::env::set_var("APPDATA", v),
             None => std::env::remove_var("APPDATA"),
         }
+    }
+}
+
+#[cfg(test)]
+mod lnk_cache_tests {
+    use super::{LnkCache, LnkCacheInner, LnkInfo, lnk_folder_cached};
+    use std::path::PathBuf;
+
+    fn cache_with(items: &[(&str, LnkInfo)]) -> LnkCache {
+        let map: LnkCacheInner = std::sync::Mutex::new(
+            items
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        );
+        std::sync::Arc::new(map)
+    }
+
+    fn info(folder: Option<&str>, program: Option<&str>) -> LnkInfo {
+        LnkInfo {
+            mtime: None,
+            program: program.map(PathBuf::from),
+            folder: folder.map(PathBuf::from),
+        }
+    }
+
+    /// 指向文件夹的快捷方式：查到文件夹 → 拖拽按「落到那个文件夹」处理。
+    #[test]
+    fn folder_target_is_returned() {
+        let cache = cache_with(&[(
+            "c:\\users\\me\\desktop\\docs.lnk",
+            info(Some("D:\\Docs"), None),
+        )]);
+        let link = PathBuf::from("C:\\Users\\Me\\Desktop\\Docs.lnk");
+        assert_eq!(
+            lnk_folder_cached(&link, &cache),
+            Some(PathBuf::from("D:\\Docs"))
+        );
+    }
+
+    /// 指向程序 / 文档 / 没解析出来的：都不是文件夹落点。
+    #[test]
+    fn other_targets_are_not_folders() {
+        let cache = cache_with(&[
+            ("c:\\a\\prog.lnk", info(None, Some("C:\\app\\tool.exe"))),
+            ("c:\\a\\doc.lnk", info(None, None)),
+        ]);
+        assert_eq!(lnk_folder_cached(&PathBuf::from("C:\\a\\Prog.lnk"), &cache), None);
+        assert_eq!(lnk_folder_cached(&PathBuf::from("C:\\a\\doc.lnk"), &cache), None);
+        // 缓存里根本没有这一条。
+        assert_eq!(lnk_folder_cached(&PathBuf::from("C:\\a\\none.lnk"), &cache), None);
     }
 }
 

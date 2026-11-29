@@ -182,21 +182,16 @@ pub fn get_thumbnail_timed(path: &Path, size: u32) -> Result<(u32, u32, Vec<u8>,
 
 fn get_thumbnail_impl(path: &Path, size: u32) -> Result<(u32, u32, Vec<u8>), String> {
     ensure_com()?;
-    use windows::core::{PCWSTR, Interface};
-    use windows::Win32::UI::Shell::{
-        SHCreateItemFromParsingName, IShellItemImageFactory, SIIGBF_RESIZETOFIT,
-    };
-    use windows::Win32::Graphics::Gdi::{
-        DeleteObject, GetDC, GetDIBits, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
-    };
 
-    // 图标类文件（快捷方式/可执行）先走系统图列表（Pulse 的做法）：
-    // `GetImage` 对它们返回的是**不透明整帧**，画稿小也没法裁。
-    // 文件夹只有「设了自定义图标」才走这条，其余保留 `GetImage` 的封面缩略图。
+    // 快捷方式先按**缩略图**问 Shell（见 `shell_thumbnail_image`）：指向文件夹时
+    // 能拿到目标文件夹的内容合成图，比图列表里那张静态文件夹图标更像资源管理器。
+    // 可执行文件 / MSI 之类没有缩略图，仍走图列表。
+    // 文件夹只有「设了自定义图标」才走图列表，其余保留 Shell 的封面缩略图。
+    let shortcut = is_shortcut_preview(path);
     let use_image_list = if path.is_dir() {
         folder_has_custom_icon(path)
     } else {
-        is_icon_like(path)
+        is_icon_like(path) && !shortcut
     };
     if use_image_list {
         if let Some((w, h, rgba)) = icon_from_image_list(path, size) {
@@ -207,6 +202,49 @@ fn get_thumbnail_impl(path: &Path, size: u32) -> Result<(u32, u32, Vec<u8>), Str
         }
     }
 
+    // 先按缩略图问 Shell，拿不到才退回图列表的图标。
+    match shell_thumbnail_image(path, size, shortcut) {
+        Ok(bitmap) => Ok(bitmap),
+        Err(err) => {
+            if shortcut {
+                if let Some((w, h, rgba)) = icon_from_image_list(path, size) {
+                    let art = art_bounds(w, h, &rgba);
+                    let (cw, ch, cbuf) = crop_undersized_icon(w, h, rgba, false);
+                    icon_diag_log(path, size, w, h, art, cw != w || ch != h);
+                    return Ok((cw, ch, cbuf));
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+/// 直接向 Shell 要缩略图（`IShellItemImageFactory::GetImage`）。
+///
+/// `shortcut` 为真时按**缩略图**请求：Shell 会解析 `.lnk` 的目标，把目标自己的
+/// 缩略图返回（指向文件夹 → 文件夹内容合成图，指向图片 → 图片缩略图）。
+/// `BIGGERSIZEOK` 允许它给更大的缓存图，缩到显示尺寸后细节更好。
+/// 这类请求拿不到就返回错误，由调用方退回图列表的图标。
+fn shell_thumbnail_image(
+    path: &Path,
+    size: u32,
+    shortcut: bool,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    use windows::core::{PCWSTR, Interface};
+    use windows::Win32::UI::Shell::{
+        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK,
+        SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        DeleteObject, GetDC, GetDIBits, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
+    };
+    // 快捷方式按段位要图：Shell 的文件夹合成图只有在大尺寸下才带真实内容，
+    // 小尺寸给的是「打开的空文件夹 + 白纸」。这里取不少于 96 的段位。
+    let size = if shortcut {
+        shell_bucket(size).max(96)
+    } else {
+        size
+    };
     let wide: Vec<u16> = path
         .as_os_str()
         .to_string_lossy()
@@ -225,8 +263,15 @@ fn get_thumbnail_impl(path: &Path, size: u32) -> Result<(u32, u32, Vec<u8>), Str
             cx: size as i32,
             cy: size as i32,
         };
+        // 快捷方式：只接受**缩略图**（Shell 会先解析 `.lnk` 的目标），并允许它拿
+        // 更大的缓存图再缩；普通文件沿用原来的 RESIZETOFIT。
+        let flags = if shortcut {
+            SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK
+        } else {
+            SIIGBF_RESIZETOFIT
+        };
         let hbitmap = factory
-            .GetImage(size_h, SIIGBF_RESIZETOFIT)
+            .GetImage(size_h, flags)
             .map_err(|e| format!("GetImage: {e}"))?;
 
         // 查询位图实际尺寸（SIIGBF 可能返回不同于请求的尺寸）。
@@ -275,11 +320,22 @@ fn get_thumbnail_impl(path: &Path, size: u32) -> Result<(u32, u32, Vec<u8>), Str
         }
         drop(item);
         let art = art_bounds(bw, bh, &buf);
-        let matte = is_icon_like(path);
+        let matte = is_icon_like(path) && !shortcut;
         let (cw, ch, cbuf) = crop_undersized_icon(bw, bh, buf, matte);
         icon_diag_log(path, size, bw, bh, art, cw != bw || ch != bh);
         Ok((cw, ch, cbuf))
+        }
     }
+
+/// Shell 缩略图缓存段位：请求尺寸向上取整到这一档。
+///
+/// 取中间值（如 132）时 Shell 会拿最近的段位图再缩，结果比直接要段位糊一点；
+/// 重点是**够得着 256**，文件夹合成图 / 大图缩略图才会带真实内容。
+fn shell_bucket(size: u32) -> u32 {
+    [48, 64, 96, 128, 192, 256]
+        .into_iter()
+        .find(|n| *n >= size)
+        .unwrap_or(256)
 }
 
 /// 裁掉「小图塞在大透明画布」多出来的空白。
@@ -698,6 +754,16 @@ fn icon_from_image_list(path: &Path, want_px: u32) -> Option<(u32, u32, Vec<u8>)
         }
         None
     }
+}
+
+/// 值得按「缩略图」去问 Shell 的快捷方式：`.lnk`。
+///
+/// 不含 `.url`（Internet 快捷方式）：它没有缩略图，Shell 只会回一张通用网页图标，
+/// 真正的图标来自 `IconFile=`，走图列表更对。
+fn is_shortcut_preview(path: &Path) -> bool {
+    path.extension()
+        .map(|e| e.eq_ignore_ascii_case("lnk"))
+        .unwrap_or(false)
 }
 
 /// 图标类扩展名：只有这些文件允许用「主色衬底」裁切。
