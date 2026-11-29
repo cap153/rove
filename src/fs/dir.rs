@@ -118,6 +118,15 @@ pub fn is_network_path_text(text: &str) -> bool {
 ///
 /// `GetDriveTypeW` 只查本机设备表，不产生任何网络 I/O，因此在界面线程上调用
 /// 是安全的 —— 这里正是用它来判断「这个 stat 到底能不能做」。
+/// 是不是 Rove 自己的**虚拟根**（回收站 `recycle://`）。
+///
+/// 这种路径只存在于内存里：磁盘上没有它，`symlink_metadata` 会报 `NotFound`，
+/// 即使用 `NotFound` 判「目录被删了」也不能用在它身上 —— 否则回收站视图会被
+/// 当成「路径已不存在」一秒内踢回「此电脑」。轮询 / 信号 / 回退都要跳过它。
+pub fn is_virtual_path(path: &std::path::Path) -> bool {
+    path == crate::fs::drives::recycle_virtual_path()
+}
+
 pub fn is_remote_path(path: &std::path::Path) -> bool {
     if is_network_path_text(&path.to_string_lossy()) {
         return true;
@@ -569,6 +578,16 @@ mod network_path_tests {
 
 #[cfg(test)]
 mod tests {
+    /// 回收站这类虚拟根要被认出来：它 stat 会报 `NotFound`，不能当「目录被删了」。
+    #[test]
+    fn virtual_roots_are_recognised() {
+        assert!(super::is_virtual_path(
+            crate::fs::drives::recycle_virtual_path().as_path()
+        ));
+        assert!(!super::is_virtual_path(std::path::Path::new("C:\\Windows")));
+        assert!(!super::is_virtual_path(std::path::Path::new("\\\\nas\\share")));
+    }
+
     use super::*;
     use std::time::SystemTime;
 

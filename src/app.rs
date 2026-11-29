@@ -1916,7 +1916,10 @@ impl App {
                     continue;
                 };
                 // 网络路径不轮询 mtime：掉线共享上的 stat 会无限超时。
-                if crate::fs::dir::is_remote_path(&path) {
+                // 虚拟根（回收站 `recycle://`）也不能 stat：它在磁盘上不存在，
+                // `NotFound` 会被判成「目录被删了」，把视图踢回「此电脑」。
+                if crate::fs::dir::is_remote_path(&path) || crate::fs::dir::is_virtual_path(&path)
+                {
                     continue;
                 }
                 // 有内核信号的目录不需要靠 mtime 判断「变了没」（信号更准更快），
@@ -2159,7 +2162,8 @@ impl App {
             for pane in &tab.panes {
                 let Some(path) = pane.path.as_ref() else { continue };
                 // 网络路径连句柄都不建：掉线的共享上建句柄同样会阻塞。
-                if crate::fs::dir::is_remote_path(path) {
+                // 虚拟根（回收站）也没有内核对象可监听。
+                if crate::fs::dir::is_remote_path(path) || crate::fs::dir::is_virtual_path(path) {
                     continue;
                 }
                 wanted.insert(path.clone());
@@ -6551,10 +6555,11 @@ impl App {
             }
             for (pi, pane) in tab.panes.iter_mut().enumerate() {
                 let Some(path) = pane.path.clone() else { continue };
-                if !missing
-                    .iter()
-                    .any(|g| path == *g || path.starts_with(g))
-                {
+                if !missing.iter().any(|g| path == *g || path.starts_with(g)) {
+                    continue;
+                }
+                // 虚拟根（回收站）只存在于内存里，永远不该被「不存在」判掉。
+                if crate::fs::dir::is_virtual_path(&path) {
                     continue;
                 }
                 logln!("[{why}] 路径已不存在，回退到此电脑：{:?}", path);
