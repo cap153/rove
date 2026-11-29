@@ -316,6 +316,156 @@ mod imp {
         Err(describe_shell_error(code))
     }
 
+    /// 拖拽时认作「程序」的扩展名：`.exe .com .bat .cmd`。
+    ///
+    /// `.lnk` 不在这里：它是壳，得先解出目标再看（见 [`shortcut_launch_info`]）。
+    /// `.ps1 / .py / .vbs / .msi` 也不认 —— 它们靠文件关联，拖上去的语义含糊。
+    pub fn is_launch_program(path: &Path) -> bool {
+        matches!(
+            path.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .as_deref(),
+            Some("exe") | Some("com") | Some("bat") | Some("cmd")
+        )
+    }
+
+    /// 是不是快捷方式（`.lnk`）。
+    pub fn is_shortcut(path: &Path) -> bool {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+    }
+
+    /// 按 `CommandLineToArgvW` 的规则给一个参数加引号。
+    ///
+    /// 不只是「两头加引号」：反斜杠只有在引号前面才是转义字符，所以
+    /// 引号前的反斜杠要翻倍，而结尾的 `\` 会把收尾引号吃掉、也必须翻倍
+    /// （`C:\` 这种根目录传给脚本时要写成 `"C:\\"`）。不做这一步，
+    /// 带空格或反斜杠的路径会被程序当成好几个参数。
+    pub fn quote_launch_arg(text: &str) -> String {
+        let needs_quotes = text.is_empty()
+            || text
+                .chars()
+                .any(|c| c == ' ' || c == '\t' || c == '"');
+        if !needs_quotes {
+            return text.to_string();
+        }
+        let mut out = String::with_capacity(text.len() + 2);
+        out.push('"');
+        let mut backslashes = 0usize;
+        for c in text.chars() {
+            match c {
+                '\\' => backslashes += 1,
+                '"' => {
+                    out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                    out.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    out.extend(std::iter::repeat_n('\\', backslashes));
+                    out.push(c);
+                    backslashes = 0;
+                }
+            }
+        }
+        out.extend(std::iter::repeat_n('\\', backslashes * 2));
+        out.push('"');
+        out
+    }
+
+    /// 拼出「程序 + 拖过来的文件」的命令行参数。
+    ///
+    /// `extra` 是快捷方式自带的参数（放在前面，和被拖文件保持「先自带、后追加」
+    /// 的资源管理器行为一致）。
+    pub fn build_launch_args(paths: &[PathBuf], extra: &str) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        let extra = extra.trim();
+        if !extra.is_empty() {
+            parts.push(extra.to_string());
+        }
+        for p in paths {
+            parts.push(quote_launch_arg(&p.to_string_lossy()));
+        }
+        parts.join(" ")
+    }
+
+    /// 用指定程序打开一批文件（把路径当参数传过去）。
+    ///
+    /// 走 `ShellExecuteExW` 而不是 `CreateProcessW`：`.bat / .cmd` 靠关联
+    /// 由 `cmd.exe` 起一个**新控制台窗口**，脚本里的 `echo` / `pause` 才有地方
+    /// 显示；自己拼 `cmd /c` 很容易顺手带上无窗口标志，脚本就跑成静默的了。
+    ///
+    /// 会碰磁盘、可能弹 UAC，调用方必须在后台线程上跑。
+    pub fn shell_launch_with(program: &Path, args: &str, workdir: Option<&Path>) -> Result<(), String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::{
+            ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let mut file: Vec<u16> = program.as_os_str().encode_wide().collect();
+        file.push(0);
+        let mut params: Vec<u16> = args.encode_utf16().collect();
+        params.push(0);
+        // 工作目录：快捷方式自己的「起始位置」优先，否则用程序所在目录。
+        // 脚本里的相对路径（`call .\activate.bat`、`auto-editor` 找同目录工具）
+        // 全靠它；留空会继承 Rove 的当前目录。
+        let dir = workdir
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(|| program.parent().map(Path::to_path_buf));
+        let mut workdir_w: Vec<u16> = dir
+            .as_ref()
+            .map(|d| d.as_os_str().encode_wide().chain([0]).collect())
+            .unwrap_or_default();
+
+        let mut run = |verb: &str| -> u32 {
+            let verb_w: Vec<u16> = verb.encode_utf16().chain([0]).collect();
+            let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+            info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+            info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+            info.hwnd = owner_hwnd(0);
+            info.lpVerb = verb_w.as_ptr();
+            info.lpFile = file.as_ptr();
+            info.lpParameters = params.as_ptr();
+            if !workdir_w.is_empty() {
+                info.lpDirectory = workdir_w.as_mut_ptr();
+            }
+            info.nShow = SW_SHOWNORMAL;
+            let ok = unsafe { ShellExecuteExW(&mut info) };
+            if ok != 0 {
+                return 0;
+            }
+            unsafe { windows_sys::Win32::Foundation::GetLastError() }
+        };
+
+        let code = run("open");
+        if code == 0 {
+            return Ok(());
+        }
+        // 需要提权的程序（要求管理员清单）会回 740；资源管理器这时弹 UAC。
+        const ERROR_ELEVATION_REQUIRED: u32 = 740;
+        if code == ERROR_ELEVATION_REQUIRED {
+            let code = run("runas");
+            if code == 0 {
+                return Ok(());
+            }
+            return Err(describe_shell_error(code));
+        }
+        Err(describe_shell_error(code))
+    }
+
+    /// 快捷方式的「目标 + 自带参数 + 起始位置」。
+    ///
+    /// `shortcut_target` 只要目标路径；拖到 `.lnk` 上要用它打开时，自带的参数
+    /// 和起始位置也得一起带过去（否则 `code.exe --new-window` 这类链接会走样）。
+    pub fn shortcut_launch_info(link_path: &Path) -> Result<(PathBuf, String, Option<PathBuf>), String> {
+        let bits = read_shortcut(link_path)?;
+        let workdir = bits.workdir.filter(|d| !d.as_os_str().is_empty());
+        Ok((bits.target, bits.args, workdir))
+    }
+
     /// 显示 Shell 条目的「属性」对话框。
     ///
     /// 回收站条目传入的是 `SIGDN_DESKTOPABSOLUTEPARSING`（Shell parsing name），
@@ -343,6 +493,18 @@ mod imp {
     /// 「到底还在不在」，这样坏快捷方式也能给用户一句「目标已不存在」而不是
     /// 一个 COM 错误码。
     pub fn shortcut_target(link_path: &Path) -> Result<PathBuf, String> {
+        Ok(read_shortcut(link_path)?.target)
+    }
+
+    /// 快捷方式里记的三样东西：目标、自带参数、起始位置。
+    struct ShortcutBits {
+        target: PathBuf,
+        args: String,
+        workdir: Option<PathBuf>,
+    }
+
+    /// 读 `.lnk`（COM + 磁盘，后台线程专用）。
+    fn read_shortcut(link_path: &Path) -> Result<ShortcutBits, String> {
         use std::os::windows::ffi::OsStrExt;
         use windows::core::Interface as _;
         use windows::core::PCWSTR;
@@ -352,8 +514,14 @@ mod imp {
         };
         use windows::Win32::UI::Shell::{IShellLinkW, ShellLink, SLGP_RAWPATH};
 
+        /// 读一段以 NUL 结尾的字符串（`GetArguments` 之类没有长度返回值）。
+        fn wide_to_string(buf: &[u16]) -> String {
+            let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+            String::from_utf16_lossy(&buf[..len])
+        }
+
         let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-        let result = (|| -> Result<PathBuf, String> {
+        let result = (|| -> Result<ShortcutBits, String> {
             let link: IShellLinkW =
                 unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }
                     .map_err(|e| format!("创建 Shell 链接失败（0x{:08X}）", e.code().0 as u32))?;
@@ -370,14 +538,25 @@ mod imp {
             // 参数是 u32（SLGP_FLAGS 只是指定位掩码的枚举）。
             unsafe { link.GetPath(&mut buf, &mut find, SLGP_RAWPATH.0 as u32) }
                 .map_err(|e| format!("解析快捷方式目标失败（0x{:08X}）", e.code().0 as u32))?;
-            let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
-            if len == 0 {
+            let text = wide_to_string(&buf);
+            if text.is_empty() {
                 return Err("这个快捷方式没有记录目标".to_string());
             }
-            let text = String::from_utf16_lossy(&buf[..len]);
             // 有些 .lnk 存的是带环境变量的形式（%SystemRoot%\…），这里展开它。
             let expanded = expand_env(&text);
-            Ok(PathBuf::from(expanded.unwrap_or(text)))
+            let target = PathBuf::from(expanded.unwrap_or(text));
+            // 参数和起始位置是「可选」的：读失败就当没有，不影响用目标打开。
+            let mut args_buf = [0u16; 1024];
+            let args = unsafe { link.GetArguments(&mut args_buf) }
+                .map(|_| wide_to_string(&args_buf))
+                .unwrap_or_default();
+            let mut dir_buf = [0u16; 1024];
+            let workdir = unsafe { link.GetWorkingDirectory(&mut dir_buf) }
+                .ok()
+                .map(|_| wide_to_string(&dir_buf))
+                .filter(|d| !d.is_empty())
+                .map(PathBuf::from);
+            Ok(ShortcutBits { target, args, workdir })
         })();
         if initialized {
             unsafe { CoUninitialize() };
@@ -717,6 +896,13 @@ mod imp {
     pub fn shortcut_target(_link_path: &Path) -> Result<PathBuf, String> {
         Err("解析快捷方式仅在 Windows 支持".into())
     }
+    /// 非 Windows 没有「拖到程序上用程序打开」这套，一律不认。
+    pub fn is_launch_program(_path: &Path) -> bool {
+        false
+    }
+    pub fn is_shortcut(_path: &Path) -> bool {
+        false
+    }
 }
 
 #[cfg(not(windows))]
@@ -725,6 +911,7 @@ pub use imp::*;
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
 
     /// 真建一个 `.lnk` 再解回目标路径：验证 COM 那条链是通的。
     #[test]
@@ -758,5 +945,50 @@ mod tests {
             target.to_string_lossy().to_lowercase()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 参数引号必须按 `CommandLineToArgvW` 的规则来，不然带空格 / 反斜杠的
+    /// 路径到了脚本里会被拆成好几个参数（`%~1` 只剩半截路径）。
+    #[test]
+    fn launch_args_are_quoted_for_command_line_to_argv() {
+        // 没有特殊字符就不加引号。
+        assert_eq!(quote_launch_arg(r"C:\a\b.mp4"), r"C:\a\b.mp4");
+        // 有空格：整段加引号。
+        assert_eq!(quote_launch_arg(r"C:\my file.mp4"), "\"C:\\my file.mp4\"");
+        // 结尾反斜杠会把收尾引号转义掉，必须翻倍。
+        assert_eq!(
+            quote_launch_arg("C:\\dir with space\\"),
+            "\"C:\\dir with space\\\\\""
+        );
+        // 内嵌引号前面垫一个反斜杠。
+        assert_eq!(quote_launch_arg("a\"b c"), "\"a\\\"b c\"");
+        // 空串要写成一对引号，否则这个参数会整个消失。
+        assert_eq!(quote_launch_arg(""), "\"\"");
+    }
+
+    #[test]
+    fn build_launch_args_puts_shortcut_args_first() {
+        let paths = vec![
+            PathBuf::from(r"C:\a b\one.mp4"),
+            PathBuf::from(r"D:\two.mp4"),
+        ];
+        assert_eq!(
+            build_launch_args(&paths, " --new-window "),
+            "--new-window \"C:\\a b\\one.mp4\" D:\\two.mp4"
+        );
+        // 没有自带参数时不留前导空格。
+        assert_eq!(build_launch_args(&paths[1..], "   "), r"D:\two.mp4");
+    }
+
+    #[test]
+    fn launch_program_whitelist() {
+        for name in ["a.exe", "a.EXE", "a.bat", "a.CMD", "a.com"] {
+            assert!(is_launch_program(Path::new(name)), "{name} 应该认作程序");
+        }
+        for name in ["a.lnk", "a.txt", "a.ps1", "a.msi", "a"] {
+            assert!(!is_launch_program(Path::new(name)), "{name} 不该认作程序");
+        }
+        assert!(is_shortcut(Path::new("x.LNK")));
+        assert!(!is_shortcut(Path::new("x.exe")));
     }
 }

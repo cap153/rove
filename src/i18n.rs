@@ -404,6 +404,9 @@ pub const ZH: &[&str] = &[
     "没有可放置的位置", // 389
     "到", // 390
     "{} 已不存在，已打开此电脑", // 391
+    "打开", // 392
+    "禁止移动自己", // 393
+    "禁止删除自己", // 394
 ];
 
 pub const EN: &[&str] = &[
@@ -799,6 +802,9 @@ pub const EN: &[&str] = &[
     "Nowhere to drop",
     " to ",
     "{} no longer exists - opened This PC",
+    "Open",
+    "Can't move Rove itself",
+    "Can't delete Rove itself",
 ];
 
 /// 把设置里的语言选项解析成实际使用的字典。
@@ -884,6 +890,9 @@ mod tests {
             "回收站",
             "到",
             "没有可放置的位置",
+            "打开",
+            "禁止移动自己",
+            "禁止删除自己",
         ] {
             assert!(
                 text_index().contains_key(key),
@@ -893,6 +902,8 @@ mod tests {
         assert_eq!(text("en", "到").as_str(), " to ");
         assert_eq!(text("en", "复制").as_str(), "Copy");
         assert_eq!(text("en", "移动").as_str(), "Move");
+        assert_eq!(text("en", "打开").as_str(), "Open");
+        assert_eq!(text("en", "禁止删除自己").as_str(), "Can't delete Rove itself");
     }
 
     #[test]

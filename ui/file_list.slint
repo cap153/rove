@@ -1377,7 +1377,7 @@ export component FileList inherits Rectangle {
                 // （以前整行铺满视口，右侧一点空白都没有，根本没法框选）。
                 width: min(flick.content-width, root.row-end);
                 height: root.row-h;
-                background: (row.index == root.drop-hover-index && row.is-dir) || row.selected
+                background: (row.index == root.drop-hover-index && row.can-drop) || row.selected
                     ? Theme.bg-selected
                     : (row.index == root.drop-hover-index ? Theme.bg-hover : (ta.has-hover ? Theme.bg-hover : transparent));
                 // 拖拽悬停：不再用边框（Slint 没有虚线边框），改成下面那个虚线 Path。
@@ -1388,7 +1388,7 @@ export component FileList inherits Rectangle {
 
                 // 拖拽悬停到目录行：虚线框（DropFocusRect）。以前这是 GDI 画在窗口
                 // DC 上的，Skia/Direct3D 12 下会被交换链盖掉，所以搬进 Slint。
-                if (row.index == root.drop-hover-index && row.is-dir) : drop-focus := Path {
+                if (row.index == root.drop-hover-index && row.can-drop) : drop-focus := Path {
                     x: 1px;
                     y: 1px;
                     width: parent.width - 2px;
@@ -1881,7 +1881,7 @@ export component FileList inherits Rectangle {
 
                 border-radius: 8px;
                 // 悬停与选中采用通透微光底色 + 细腻描边（深色主题下尤其需要这层边界）
-                background: (row.index == root.drop-hover-index && row.is-dir) || row.selected
+                background: (row.index == root.drop-hover-index && row.can-drop) || row.selected
                     ? Theme.bg-selected
                     : (row.index == root.drop-hover-index || ta-icons.has-hover ? Theme.bg-hover : transparent);
                 border-width: (row.index == root.drop-hover-index && !row.is-dir) ? 1px : 0px;
@@ -1889,7 +1889,7 @@ export component FileList inherits Rectangle {
                 animate background { duration: 100ms; easing: ease-out; }
 
                 // 拖拽悬停到文件夹格子：虚线框（Slint 内部绘制，三种渲染器都可见）。
-                if (row.index == root.drop-hover-index && row.is-dir) : drop-focus-icons := Path {
+                if (row.index == root.drop-hover-index && row.can-drop) : drop-focus-icons := Path {
                     x: 1px;
                     y: 1px;
                     width: parent.width - 2px;

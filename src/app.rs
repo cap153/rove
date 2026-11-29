@@ -1102,7 +1102,6 @@ pub struct App {
     /// `sync_breadcrumbs` 在 `&mut self` 里重建模型后布局求值），直接写字段
     /// 会 RefCell panic。独立容器只借用自己，任何触发时机都安全，也不会丢几何。
     #[cfg(windows)]
-    crumb_rects: std::rc::Rc<std::cell::RefCell<Vec<(f32, f32, f32, f32)>>>,
     /// 侧边栏条目行的窗口逻辑矩形（key = `SidebarItem.id`）。
     /// 用 id 而不是下标：分区顺序可配置重排、展开态会改变条目数量，索引不稳定。
     #[cfg(windows)]
@@ -1241,6 +1240,8 @@ pub struct App {
     /// 恢复会话时发现「已经不存在的标签页路径」，等 UI 轮询统一处理。
     restore_missing: std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
     restore_missing_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// `.lnk` 解析缓存（见 [`LnkCache`]）。
+    lnk_targets: LnkCache,
     /// 那次「按下」的时刻：拖放要据此判断是点击还是按住拖拽。
     drag_armed_at: Option<std::time::Instant>,
     /// 这一次按下时光标还在滑（高 DPI 鼠标的常态）：拖拽门槛抬高，但不禁止
@@ -1525,7 +1526,6 @@ impl App {
             rows_sig_right: None,
             expand_sig: None,
             #[cfg(windows)]
-            crumb_rects: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             #[cfg(windows)]
             sidebar_rects: std::rc::Rc::new(std::cell::RefCell::new(
                 std::collections::HashMap::new(),
@@ -1585,6 +1585,9 @@ impl App {
             quick_probe_at: None,
             restore_missing: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             restore_missing_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            lnk_targets: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             drag_armed_at: None,
             drag_glide: false,
             cursor_prev_pos: None,
@@ -8385,6 +8388,12 @@ impl App {
                     dir_path: dir_path_text(&p.path_text).into(),
                     path: p.path_text,
                     is_dir: p.is_dir,
+                    // 虚线框 / 整行高亮按「能不能放」判断：目录之外，拖到程序上
+                    // 也是合法落点（用它打开这些文件），所以 exe / 脚本也要亮。
+                    // `thumb_path` 是真实路径（`path_text` 是显示用的字符串）。
+                    can_drop: p.is_dir
+                        || crate::sys::shell::is_launch_program(&p.thumb_path)
+                        || crate::sys::shell::is_shortcut(&p.thumb_path),
                     is_hidden: p.is_hidden,
                     size_text: p.size_text,
                     modified_text,
@@ -9348,9 +9357,12 @@ fn is_unc_host(path: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && !rest.contains('\\'))
 }
 
-/// 命中的可落点面包屑段索引（-1 = 没命中或不可落点）。
+/// 按矩形命中落点（返回下标，-1 = 没命中）。
+///
+/// 只服务侧栏条目：面包屑的命中在 Slint 里按实时光标算（见 `crumb_hit_live`），
+/// 它那份 `rect` 是空的。
 #[cfg(windows)]
-fn crumb_hit(list: &[CrumbDrop], x: f32, y: f32) -> i32 {
+fn zone_hit(list: &[CrumbDrop], x: f32, y: f32) -> i32 {
     list.iter()
         .position(|c| {
             // 回收站没有路径（`target` 是 None），但它是合法落点。
@@ -9363,6 +9375,18 @@ fn crumb_hit(list: &[CrumbDrop], x: f32, y: f32) -> i32 {
         .map_or(-1, |i| i as i32)
 }
 
+/// 面包屑命中：把光标写进窗口属性，各段自己算，再取结果。
+///
+/// Slint 的属性写入是同步派发的，所以写完马上读就是这一帧的结果。相比「各段
+/// 上报矩形、拖拽开始时快照查表」，它不会因为布局 / 横滚刚变而落后一帧
+/// （那次真机上的表现就是高亮落在光标右边一个胶囊上）。
+#[cfg(windows)]
+fn crumb_hit_live(ui: &MainWindow, x: f32, y: f32) -> i32 {
+    ui.set_drop_cursor_x(x);
+    ui.set_drop_cursor_y(y);
+    ui.get_crumb_drop_hit()
+}
+
 /// 面包屑各段 + 可落点判定。拖动前快照：模态循环里不能再读 Slint。
 #[cfg(windows)]
 fn drag_crumbs(app: &App) -> Vec<CrumbDrop> {
@@ -9373,12 +9397,9 @@ fn drag_crumbs(app: &App) -> Vec<CrumbDrop> {
     for i in 0..n {
         let Some(seg) = crumbs.row_data(i) else { continue };
         let path = seg.path.to_string();
-        let rect = app
-            .crumb_rects
-            .borrow()
-            .get(i)
-            .copied()
-            .unwrap_or((0.0, 0.0, 0.0, 0.0));
+        // 面包屑的命中有「实时光标 + 各段自己的几何」，这里不再需要矩形；
+        // 侧栏条目仍然自带矩形（见 `drag_sidebar_zones`）。
+        let rect = (0.0, 0.0, 0.0, 0.0);
         // 排除：此电脑（path 为空）、当前目录（最后一段）、UNC 主机段。
         let eligible = !path.is_empty()
             && i + 1 != n
@@ -9503,7 +9524,10 @@ fn crumb_child_of(segments: &[String], target: Option<&std::path::Path>) -> Opti
 }
 
 /// 拖到面包屑 / 侧栏条目松手：复用与内部拖放一致的传输管线。
-/// 同盘用移动，跨盘（含网络路径）用复制。
+///
+/// 动作判定和落到文件行时完全一致（卡片上写什么就做什么）：`Ctrl` 复制、
+/// `Shift` 移动、都不按则同盘移动 / 跨盘复制。以前这里只按盘符判，按住 `Ctrl`
+/// 落到面包屑上照样移动，和卡片承诺的「复制」对不上。
 #[cfg(windows)]
 fn drop_into_crumb(app: &mut App, paths: &[std::path::PathBuf], target: &std::path::Path) {
     if paths.iter().all(|p| p.parent() == Some(target)) {
@@ -9513,11 +9537,24 @@ fn drop_into_crumb(app: &mut App, paths: &[std::path::PathBuf], target: &std::pa
         app.set_status_job(app.tr("无法将文件夹移动到自身或其子文件夹中"));
         return;
     }
+    let is_move = if key_down(VK_CONTROL) {
+        false
+    } else if key_down(VK_SHIFT) {
+        true
+    } else {
+        paths.iter().all(|p| same_volume(p, target))
+    };
+    // 把 Rove 自己（可执行文件 / 它所在目录）搬走会让 `current_exe()` 失效，
+    // 托盘、接管、自启动全跟着断；复制出去则随便。
+    if is_move && paths.iter().any(|p| is_self_path(p)) {
+        app.set_status_job(app.tr("禁止移动自己"));
+        return;
+    }
     let pane = app.state.active().active_pane;
     app.expect_new_entries(paths, target, pane);
     let sources = paths.to_vec();
     let dest_dir = target.to_path_buf();
-    let kind = if paths.iter().all(|p| same_volume(p, target)) {
+    let kind = if is_move {
         JobKind::Move { sources, dest_dir }
     } else {
         JobKind::Copy { sources, dest_dir }
@@ -12660,6 +12697,17 @@ impl App {
             == Some(crate::fs::drives::recycle_virtual_path().as_path())
     }
 
+    /// 指定栏是不是回收站（拖放落点判定要看的是**命中栏**，不是活动栏）。
+    #[cfg(windows)]
+    fn pane_at_is_recycle(&self, pane: usize) -> bool {
+        self.state
+            .active()
+            .panes
+            .get(pane)
+            .and_then(|p| p.path.as_deref())
+            == Some(crate::fs::drives::recycle_virtual_path().as_path())
+    }
+
     fn start_rename(&mut self) {
         // 核心修复：强行清空拖拽上膛锁，防止在行上按下时残留 drag-armed，
         // 导致重命名弹出输入框接管鼠标后 TouchArea 收不到 up 事件，锁永久残留、滚轮冻结。
@@ -12904,7 +12952,7 @@ impl App {
         }
         if !paths.is_empty() {
             if paths.iter().any(|p| is_self_path(p)) {
-                self.set_status_job(self.tr("不能移动、改名或删除 Rove 自己"));
+                self.set_status_job(self.tr("禁止删除自己"));
                 return;
             }
             // 低频、关键时刻：Shell 确认框会在此期间拦截打开/删除类按键。
@@ -13619,7 +13667,7 @@ impl App {
         }
         // 剪切 = 之后某次粘贴会把它移走，同样会废掉 current_exe()。
         if is_move && paths.iter().any(|p| is_self_path(p)) {
-            self.set_status_job(self.tr("不能移动、改名或删除 Rove 自己"));
+            self.set_status_job(self.tr("禁止移动自己"));
             return;
         }
 
@@ -15041,6 +15089,123 @@ impl App {
         }
     }
 
+    /// 后台解析一批 `.lnk` 的目标，结果写进共享缓存。
+    ///
+    /// 拖拽悬停要在**不碰磁盘**的前提下判断「快捷方式指向的是不是程序」，
+    /// COM + 磁盘的解析只能放这儿；拖拽循环每帧查缓存，通常第一次鼠标移动
+    /// 时解析已经完成。
+    #[cfg(windows)]
+    fn spawn_lnk_probe(&self, links: Vec<PathBuf>) {
+        if links.is_empty() {
+            return;
+        }
+        let cache = self.lnk_targets.clone();
+        let spawned = std::thread::Builder::new()
+            .name("rove-lnk-probe".into())
+            .spawn(move || {
+                for link in links {
+                    let key = link.to_string_lossy().to_lowercase();
+                    // 修改时间没变就不用重新解（改了指向 → 时间变了 → 重新解）。
+                    let mtime = std::fs::metadata(&link).and_then(|m| m.modified()).ok();
+                    if let Ok(map) = cache.lock() {
+                        if map.get(&key).is_some_and(|(seen, _)| *seen == mtime && mtime.is_some())
+                        {
+                            continue;
+                        }
+                    }
+                    let program = crate::sys::shell::shortcut_launch_info(&link)
+                        .ok()
+                        .map(|(target, _, _)| target)
+                        .filter(|target| crate::sys::shell::is_launch_program(target));
+                    crate::logv!("[drag] 快捷方式解析 {:?} → {:?}", link, program);
+                    if let Ok(mut map) = cache.lock() {
+                        if map.len() > 2048 {
+                            map.clear();
+                        }
+                        map.insert(key, (mtime, program));
+                    }
+                }
+            });
+        if spawned.is_err() {
+            crate::logln!("!! [drag] 快捷方式解析线程创建失败");
+        }
+    }
+
+    /// 拖到程序上松手：用它打开这批文件。
+    ///
+    /// 不搬文件、不记撤销、不进任务队列 —— 和执行程序是一回事，只是参数由拖拽
+    /// 提供。真正的启动放后台线程（`ShellExecuteExW` 可能弹 UAC / 碰网络盘）。
+    #[cfg(windows)]
+    fn launch_dropped(&mut self, onto: &std::path::Path, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        logln!(
+            "[launch] 用 {} 打开 {} 项",
+            onto.display(),
+            paths.len()
+        );
+        let onto = onto.to_path_buf();
+        let files = paths.to_vec();
+        let cache = self.lnk_targets.clone();
+        let spawned = std::thread::Builder::new()
+            .name("rove-launch".into())
+            .spawn(move || {
+                let (program, extra_args, workdir) = if crate::sys::shell::is_shortcut(&onto) {
+                    match crate::sys::shell::shortcut_launch_info(&onto) {
+                        Ok((target, args, dir)) => {
+                            let launchable = crate::sys::shell::is_launch_program(&target);
+                            if let Ok(mut map) = cache.lock() {
+                                let key = onto.to_string_lossy().to_lowercase();
+                                let mtime =
+                                    std::fs::metadata(&onto).and_then(|m| m.modified()).ok();
+                                if map.len() > 2048 {
+                                    map.clear();
+                                }
+                                map.insert(key, (mtime, launchable.then(|| target.clone())));
+                            }
+                            if !launchable {
+                                // 指向文件夹 / 文档的快捷方式不做「搬进去」也不做
+                                // 「用文档打开」：直接说清楚，别猜。
+                                crate::ops::report_launch_error(format!(
+                                    "{} 指向的不是可执行程序：{}",
+                                    onto.display(),
+                                    target.display()
+                                ));
+                                return;
+                            }
+                            (target, args, dir)
+                        }
+                        Err(e) => {
+                            crate::ops::report_launch_error(format!("{}：{}", onto.display(), e));
+                            return;
+                        }
+                    }
+                } else {
+                    (onto.clone(), String::new(), None)
+                };
+                let args = crate::sys::shell::build_launch_args(&files, &extra_args);
+                logv!(
+                    "[launch] 程序={:?} 参数={:?} 工作目录={:?}",
+                    program,
+                    args,
+                    workdir
+                );
+                if let Err(e) =
+                    crate::sys::shell::shell_launch_with(&program, &args, workdir.as_deref())
+                {
+                    crate::ops::report_launch_error(format!(
+                        "用 {} 打开失败：{}",
+                        program.display(),
+                        e
+                    ));
+                }
+            });
+        if spawned.is_err() {
+            crate::ops::report_launch_error("启动线程创建失败".to_string());
+        }
+    }
+
     /// 任务 2.3：发起 OLE 拖放循环（阻塞至释放）。
     fn begin_drag_out(&mut self, paths: Vec<PathBuf>) {
         #[cfg(windows)]
@@ -15055,16 +15220,13 @@ impl App {
             if paths.is_empty() {
                 return;
             }
-            // 自己（或自己所在目录）不能被拖走：拖出去落下就是一次移动。
-            let wanted = paths.len();
-            let paths: Vec<PathBuf> = paths.into_iter().filter(|p| !is_self_path(p)).collect();
-            if paths.len() != wanted {
-                logln!("!! [drag] 已排除 Rove 自己的镜像文件/目录");
-                self.set_status_job(self.tr("不能移动、改名或删除 Rove 自己"));
-            }
-            if paths.is_empty() {
-                self.set_status_job(self.tr("不能移动、改名或删除 Rove 自己"));
-                return;
+            // 拖的是 Rove 自己（可执行文件或它所在目录）时**不禁拖**：复制出去、
+            // 拖到压缩软件 / Git 客户端里打开都是正常需求。只有「移动」和「删除」
+            // 会废掉 `current_exe()`，拦在落点判定那一步（卡片直接写「禁止移动
+            // 自己」/「禁止删除自己」，松手也不会执行）。
+            let drag_self = paths.iter().any(|p| is_self_path(p));
+            if drag_self {
+                logln!("[drag] 拖拽包含 Rove 自己（只允许复制 / 用它打开）");
             }
             let (Some(app_weak), Some(hwnd)) = (self.self_weak.clone(), get_window_hwnd(&self.ui))
             else {
@@ -15100,6 +15262,17 @@ impl App {
             // 落点优先级：面包屑 → 侧栏条目 → 文件行。前两者的几何只能在这里快照。
             let mut crumbs = drag_crumbs(self);
             let crumb_count = crumbs.len();
+            logv!(
+                "[drag] 面包屑落点 n={} scale={} 可落点={:?}",
+                crumb_count,
+                self.ui.window().scale_factor(),
+                crumbs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.target.is_some() || c.recycle)
+                    .map(|(i, c)| (i, c.target.as_ref().map(|p| p.display().to_string())))
+                    .collect::<Vec<_>>()
+            );
             crumbs.extend(drag_sidebar_zones(self));
 
             let pending = PendingDrag {
@@ -15117,10 +15290,35 @@ impl App {
                 verb_copy: self.tr("复制").to_string(),
                 verb_move: self.tr("移动").to_string(),
                 verb_delete: self.tr("删除").to_string(),
+                verb_open: self.tr("打开").to_string(),
+                drag_self,
+                verb_no_move: self.tr("禁止移动自己").to_string(),
+                verb_no_delete: self.tr("禁止删除自己").to_string(),
                 fmt_to: self.tr("到").to_string(),
                 recycle_name: self.tr("回收站").to_string(),
                 fmt_none: self.tr("没有可放置的位置").to_string(),
+                lnk_targets: self.lnk_targets.clone(),
             };
+            // 拖拽期间落点要在**不碰磁盘**的前提下判断「这一行的快捷方式指向
+            // 是不是程序」：先把列表里的 .lnk 全丢给后台解析，结果进共享缓存。
+            // 拖拽循环里每帧查缓存，所以通常第一次鼠标移动时就已经有了。
+            let cached_links = self.lnk_targets.clone();
+            let links: Vec<PathBuf> = pending
+                .pane_rows
+                .iter()
+                .flatten()
+                .filter(|(is_dir, p)| !*is_dir && crate::sys::shell::is_shortcut(p))
+                .map(|(_, p)| p.clone())
+                .filter(|p| {
+                    let key = p.to_string_lossy().to_lowercase();
+                    cached_links
+                        .lock()
+                        .map(|m| !m.contains_key(&key))
+                        .unwrap_or(false)
+                })
+                .take(200)
+                .collect();
+            self.spawn_lnk_probe(links);
             // 关键：拖拽循环**不能在 winit 的事件回调里启动**。
             // winit 的窗口过程对 WM_PAINT 的处理是「正在派发用户回调就先缓冲」，
             // OLE 模态循环里再刷新就永远等不到；投递一条自定义消息，等它被派发时
@@ -15142,12 +15340,22 @@ impl App {
         paths: &[PathBuf],
         crumbs: &[CrumbDrop],
         last_crumb: i32,
+        launch: Option<&std::path::Path>,
     ) {
         // 「松开左键」那条消息被 OLE 的模态循环吃掉了（DoDragDrop 自己捕获鼠标直到
         // 松手），Slint 收不到 up，按下状态就一直卡着：拖完之后点哪儿，那一次点击都
         // 被当成「上一下的释放」——焦点切不过去，拖出前的多选也会塌缩成拖的那一行。
         reset_pointer_press(&self.ui);
         logv!("[drag] 合成 up 复位按下状态");
+
+        // 拖到程序上松手：用它打开这批文件（不搬、不复制，也不进任务队列）。
+        // 落到文件行是**有** IDropTarget 的，正常会先走 `process_external_drop`；
+        // 这里的 `claim_zone_drop` 和那边共用，同一次放下只会启动一次。
+        if let Some(program) = launch {
+            if crate::sys::dnd::drag_released() && self.claim_zone_drop(paths) {
+                self.launch_dropped(program, paths);
+            }
+        }
 
         // 拖到面包屑 / 侧栏条目松手：无 IDropTarget 的区域只会返回 CANCEL，用
         // 「松手结束」标志 + 拖动前快照的几何判断落点，命中就直接搬。
@@ -15202,7 +15410,7 @@ impl App {
                 // 回收站里的条目是虚拟路径，再「删除到回收站」没有意义。
                 logv!("[drag] 当前就在回收站，忽略退回回收站");
             } else if paths.iter().any(|p| is_self_path(p)) {
-                self.set_status_job(self.tr("不能移动、改名或删除 Rove 自己"));
+                self.set_status_job(self.tr("禁止删除自己"));
             } else if !paths.is_empty() {
                 logln!("[drag] 落到回收站 → 删除 {} 项", paths.len());
                 self.submit_job(JobKind::Delete {
@@ -15213,13 +15421,6 @@ impl App {
         } else if let Some(dir) = target {
             drop_into_crumb(self, paths, &dir);
         }
-    }
-
-    /// 指定窗口坐标落在哪个面包屑 / 侧栏落点上。
-    #[cfg(windows)]
-    fn zone_at(zones: &[CrumbDrop], x: f32, y: f32) -> Option<&CrumbDrop> {
-        let hit = crumb_hit(zones, x, y);
-        (hit >= 0).then(|| &zones[hit as usize])
     }
 
     fn process_external_drop(&mut self) {
@@ -15246,9 +15447,31 @@ impl App {
             let q = self.ui.get_drop_geom_query();
             self.ui.set_drop_geom_query(q.wrapping_add(1));
             let mut zones = drag_crumbs(self);
+            let crumb_count = zones.len();
             zones.extend(drag_sidebar_zones(self));
-            let hit_zone = drop_at.and_then(|(x, y)| Self::zone_at(&zones, x, y));
-            if let Some(zone) = hit_zone {
+            // 面包屑用实时光标判定（各段自己算，见 `crumb_hit_live`）；侧栏条目
+            // 没有这个问题，仍按矩形快照查。
+            let live = drop_at.map(|(x, y)| crumb_hit_live(&self.ui, x, y)).unwrap_or(-1);
+            // 只认「能落」的段：此电脑段、当前目录段既不高亮也不落点。
+            let live_ok = live >= 0
+                && (live as usize) < crumb_count
+                && zones
+                    .get(live as usize)
+                    .is_some_and(|c| c.target.is_some() || c.recycle);
+            let hit_index = if live_ok {
+                live
+            } else {
+                let side = drop_at
+                    .map(|(x, y)| zone_hit(&zones[crumb_count..], x, y))
+                    .unwrap_or(-1);
+                if side >= 0 {
+                    crumb_count as i32 + side
+                } else {
+                    -1
+                }
+            };
+            if hit_index >= 0 {
+                let zone = &zones[hit_index as usize];
                 let recycle = zone.recycle;
                 let target = zone.target.clone();
                 if self.claim_zone_drop(&paths) {
@@ -15277,6 +15500,37 @@ impl App {
         };
         #[cfg(not(windows))]
         let (target_pane, target_row) = (self.state.active().active_pane, -1);
+
+        // 1b. 落到程序上（exe / 脚本 / 指向程序的快捷方式）：用它打开这批文件。
+        //     外部拖入和内部拖拽都会走到这里；内部那条在 `finish_posted_drag`
+        //     也有一份兜底，共用 `claim_zone_drop`，同一批文件只启动一次。
+        #[cfg(windows)]
+        if target_row >= 0 && !self.pane_at_is_recycle(target_pane) {
+            let hit = self
+                .state
+                .active()
+                .panes
+                .get(target_pane)
+                .and_then(|pane| pane.display_entry(target_row as usize))
+                .filter(|e| !e.is_dir)
+                .map(|e| e.path.clone());
+            if let Some(path) = hit {
+                // 拖的是它自己（或选中集里含它）：不启动，后面按普通行处理，
+                // 同一目录会被「原地放下」判掉。
+                let onto_itself = paths
+                    .iter()
+                    .any(|src| crate::fs::dir::same_path_loose(src, &path));
+                if !onto_itself
+                    && (crate::sys::shell::is_launch_program(&path)
+                        || crate::sys::shell::is_shortcut(&path))
+                {
+                    if self.claim_zone_drop(&paths) {
+                        self.launch_dropped(&path, &paths);
+                    }
+                    return;
+                }
+            }
+        }
 
         // 2. 确定目标目录（先取出 owned 值，避免持有 self.state 借用时再调 &mut self）
         let target_dir_opt = self
@@ -15350,6 +15604,11 @@ impl App {
         } else {
             same_volume(&paths[0], &target_dir)
         };
+        // 同盘放下 = 移动；Rove 自己被搬走就没法运行了（复制不受影响）。
+        if is_move && paths.iter().any(|p| is_self_path(p)) {
+            self.set_status_job(self.tr("禁止移动自己"));
+            return;
+        }
         // 预测粘贴后的新路径，供列举就位后滚进可视区（预测不准也不会误滚）。
         // 拖放的目标栏由光标位置决定（见上面的 target_pane），揭示必须跟着它。
         self.expect_new_entries(&paths, &target_dir, target_pane);
@@ -17167,23 +17426,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         #[cfg(windows)]
         if let Some(app_rc) = app.upgrade() {
-            // 只把几何容器 clone 进回调：回调不再触碰 App 的 RefCell，因此即使
-            // 触发点落在「App 正被可变借用」的路径上也不会 panic。
-            let crumb_rects = app_rc.borrow().crumb_rects.clone();
-            // 面包屑各段自己上报窗口几何（Slint 函数访问不到 for 里的 id）。
-            upgrade().on_crumb_rect(move |index, x, y, w, h| {
-                let i = index.max(0) as usize;
-                let mut store = crumb_rects.borrow_mut();
-                if store.len() <= i {
-                    store.resize(i + 1, (0.0, 0.0, 0.0, 0.0));
-                }
-                store[i] = (x, y, w, h);
-            });
-        }
-
-        #[cfg(windows)]
-        if let Some(app_rc) = app.upgrade() {
-            // 同理：侧栏几何只借用独立容器，不碰 App 的 RefCell。
+            // 侧栏几何只借用独立容器，不碰 App 的 RefCell。
             let sidebar_rects = app_rc.borrow().sidebar_rects.clone();
             upgrade().on_sidebar_rect(move |id, x, y, w, h| {
                 sidebar_rects
@@ -18447,9 +18690,29 @@ struct PendingDrag {
     /// 连接词（中文「到」/ 英文「 to 」），后面紧接目标名。
     fmt_to: String,
     fmt_none: String,
+    /// 落到程序上时用的动词（中文「打开」/ 英文「Open」）。
+    verb_open: String,
+    /// 拖的东西里有 Rove 自己：移动 / 删除要拦，卡片直接写禁止原因。
+    drag_self: bool,
+    /// 被拦时卡片上的话（「禁止移动自己」/「禁止删除自己」）。
+    verb_no_move: String,
+    verb_no_delete: String,
     /// 本地化的「回收站」。
     recycle_name: String,
+    /// `.lnk` 解析缓存（后台线程填，这里只读）。
+    lnk_targets: LnkCache,
 }
+
+/// `.lnk` 解析缓存：小写路径 → (快捷方式自己的修改时间, 目标程序)。
+///
+/// 值里的 `program`：`Some` = 目标是可执行程序；`None` = 解不出来 / 不是程序。
+/// 修改时间用来发现「快捷方式被重新指向了」—— 只按路径缓存的话，用户改完
+/// 指向还得重启 Rove 才生效。读写都只在后台线程（`rove-lnk-probe` /
+/// `rove-launch`），UI 线程只查表。
+type LnkCache = std::sync::Arc<LnkCacheInner>;
+type LnkCacheInner = std::sync::Mutex<
+    std::collections::HashMap<String, (Option<std::time::SystemTime>, Option<PathBuf>)>,
+>;
 
 /// 消费 [`PendingDrag`]：跑完整个拖拽循环，然后收尾。
 #[cfg(windows)]
@@ -18469,6 +18732,9 @@ fn run_pending_drag() {
     let last_hover = std::rc::Rc::new(std::cell::Cell::new(-1i32));
     let last_target: std::rc::Rc<std::cell::RefCell<Option<PathBuf>>> =
         std::rc::Rc::new(std::cell::RefCell::new(None));
+    // 停在哪个程序上（exe / 脚本 / 指向程序的快捷方式）：松手就启动它。
+    let last_launch: std::rc::Rc<std::cell::RefCell<Option<PathBuf>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
     let outcome = {
         let ui_weak = pending.ui.clone();
         let crumbs = pending.crumbs.clone();
@@ -18486,12 +18752,18 @@ fn run_pending_drag() {
         );
         // 回收站没有路径，名字直接取本地化的「回收站」。
         let recycle_name = pending.recycle_name.clone();
+        let drag_self = pending.drag_self;
+        let verb_no_move = pending.verb_no_move.clone();
+        let verb_no_delete = pending.verb_no_delete.clone();
         let scale = pending.scale;
         let hwnd = pending.hwnd;
         let last_crumb = last_crumb.clone();
         let fb_count = fb_count.clone();
         let last_hover = last_hover.clone();
         let last_target = last_target.clone();
+        let last_launch = last_launch.clone();
+        let lnk_targets = pending.lnk_targets.clone();
+        let verb_open = pending.verb_open.clone();
         crate::sys::dnd::begin_drag_out(&pending.paths, pending.icon_px, hwnd, move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             let Some((lx, ly)) = cursor_window_logical(&ui, scale) else {
@@ -18505,12 +18777,16 @@ fn run_pending_drag() {
             let win_h = ui.window().size().height as f32 / scale;
             if lx < 0.0 || ly < 0.0 || lx > win_w || ly > win_h {
                 ui.set_file_drop_hover_index(-1);
+                ui.set_file_drop_hover_index_right(-1);
                 ui.set_crumb_drop_index(-1);
+                ui.set_drop_cursor_x(-99999.0);
+                ui.set_drop_cursor_y(-99999.0);
                 ui.set_sidebar_drop_id("".into());
                 ui.set_drop_card_visible(false);
                 last_crumb.set(-1);
                 last_hover.set(-1);
                 *last_target.borrow_mut() = None;
+                *last_launch.borrow_mut() = None;
                 if hwnd != 0 {
                     unsafe {
                         use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
@@ -18522,7 +18798,39 @@ fn run_pending_drag() {
             }
 
             // 0. 面包屑 / 侧栏条目优先：命中就不高亮文件行。
-            let crumb = crumb_hit(&crumbs, lx, ly);
+            //    面包屑用实时光标判定（各段自己算），侧栏仍用矩形快照。
+            let live = crumb_hit_live(&ui, lx, ly);
+            let live_ok = live >= 0
+                && (live as usize) < crumb_count
+                && crumbs
+                    .get(live as usize)
+                    .is_some_and(|c| c.target.is_some() || c.recycle);
+            let crumb = if live_ok {
+                live
+            } else {
+                let side = zone_hit(&crumbs[crumb_count..], lx, ly);
+                if side >= 0 {
+                    crumb_count as i32 + side
+                } else {
+                    -1
+                }
+            };
+            if crumb != last_crumb.get() {
+                logv!(
+                    "[dragfb] 落点命中 i={} lx={:.0} ly={:.0}{}",
+                    crumb,
+                    lx,
+                    ly,
+                    crumbs
+                        .get(crumb.max(0) as usize)
+                        .filter(|c| crumb >= 0 && (c.target.is_some() || c.recycle))
+                        .map(|c| match &c.target {
+                            Some(p) => format!(" → {}", p.display()),
+                            None => " → 回收站".to_string(),
+                        })
+                        .unwrap_or_default()
+                );
+            }
             last_crumb.set(crumb);
 
             // 面包屑段与侧栏条目各自有自己的高亮属性。
@@ -18537,8 +18845,31 @@ fn run_pending_drag() {
                 String::new()
             };
 
+            // 这一行能不能当「程序」落点：可执行文件直接认，`.lnk` 看后台
+            // 解析结果（缓存里没解出来之前一律不认，避免误判成搬文件）。
+            let launch_of = |path: &PathBuf| -> Option<PathBuf> {
+                if crate::sys::shell::is_launch_program(path) {
+                    return Some(path.clone());
+                }
+                if crate::sys::shell::is_shortcut(path) {
+                    let key = path.to_string_lossy().to_lowercase();
+                    let cached = lnk_targets
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&key).cloned())
+                        .and_then(|(_, program)| program);
+                    // 还没解出来 / 目标不是程序：卡片仍写「打开 快捷方式名」——
+                    // 落下时确实会尝试打开，失败会明确报一句，而不是悄悄搬文件。
+                    return Some(cached.unwrap_or_else(|| path.clone()));
+                }
+                None
+            };
             let mut hover_index: i32 = -1;
+            // 右键分屏各有一份悬停下标（左右两栏是两个独立的 FileList）。
+            let mut hover_index_right: i32 = -1;
             let mut target: Option<PathBuf> = None;
+            let mut launch_row: Option<PathBuf> = None;
+            let mut launch_program: Option<PathBuf> = None;
             let mut to_recycle = false;
             if crumb >= 0 {
                 target = crumbs[crumb as usize].target.clone();
@@ -18554,12 +18885,33 @@ fn run_pending_drag() {
                     match pane_rows[pane].get(idx.max(0) as usize) {
                         Some((true, path)) if idx >= 0 => {
                             target = Some(path.clone());
-                            // 只有左栏列表绑定了悬停下标。
                             if pane == 0 {
                                 hover_index = idx;
+                            } else {
+                                hover_index_right = idx;
                             }
                         }
-                        Some((false, _)) if idx >= 0 => target = pane_dirs[pane].clone(),
+                        // 拖的就是这个程序本身：用它打开它自己没有意义，当成没有落点。
+                        Some((false, path))
+                            if idx >= 0
+                                && drag_srcs
+                                    .iter()
+                                    .any(|src| crate::fs::dir::same_path_loose(src, path)) =>
+                        {
+                            target = None;
+                        }
+                        Some((false, path)) if idx >= 0 => match launch_of(path) {
+                            Some(program) => {
+                                launch_row = Some(path.clone());
+                                launch_program = Some(program);
+                                if pane == 0 {
+                                    hover_index = idx;
+                                } else {
+                                    hover_index_right = idx;
+                                }
+                            }
+                            None => target = pane_dirs[pane].clone(),
+                        },
                         _ => target = pane_dirs[pane].clone(),
                     }
                 }
@@ -18582,20 +18934,44 @@ fn run_pending_drag() {
 
             // 文案：Ctrl = 复制，跨卷 = 复制，否则移动；回收站是删除。
             // 三段分开交给 Slint：动词按动作上色，路径按主题强调色。
-            let (verb, rest, path, kind) = match &target {
-                None if to_recycle => (verb_delete.clone(), fmt_to.clone(), recycle_name.clone(), 3),
-                None => (String::new(), fmt_none.clone(), String::new(), 0),
-                Some(dir) => {
+            let (verb, rest, path, kind) = match (&launch_program, &target) {
+                // 落到程序上：「打开 <程序名>」。
+                (Some(program), _) => (
+                    verb_open.clone(),
+                    String::new(),
+                    program
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| program.display().to_string()),
+                    4,
+                ),
+                // 拖的是 Rove 自己：删到回收站会把运行中的可执行文件废掉。
+                (None, None) if to_recycle && drag_self => {
+                    (verb_no_delete.clone(), String::new(), String::new(), 3)
+                }
+                (None, None) if to_recycle => {
+                    (verb_delete.clone(), fmt_to.clone(), recycle_name.clone(), 3)
+                }
+                (None, None) => (String::new(), fmt_none.clone(), String::new(), 0),
+                (None, Some(dir)) => {
                     let name = dir
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| dir.display().to_string());
                     let (verb, kind) = if key_down(VK_CONTROL) || !same_volume(&first_path, dir) {
+                        // 复制出去不改变原位置，允许。
                         (verb_copy.clone(), 1)
+                    } else if drag_self {
+                        // 同盘拖动 = 移动：把 Rove 自己搬走，路径就废了。
+                        (verb_no_move.clone(), 3)
                     } else {
                         (verb_move.clone(), 2)
                     };
-                    (verb, fmt_to.clone(), name, kind)
+                    if kind == 3 {
+                        (verb, String::new(), String::new(), kind)
+                    } else {
+                        (verb, fmt_to.clone(), name, kind)
+                    }
                 }
             };
             // 诊断：反馈回调真的被调到了吗、算出来的落点对不对（每条拖拽前 10 次）。
@@ -18617,7 +18993,9 @@ fn run_pending_drag() {
             }
             last_hover.set(hover_index);
             *last_target.borrow_mut() = target.clone();
+            *last_launch.borrow_mut() = launch_row.clone();
             ui.set_file_drop_hover_index(hover_index);
+            ui.set_file_drop_hover_index_right(hover_index_right);
             ui.set_drop_card_verb(verb.as_str().into());
             ui.set_drop_card_rest(rest.as_str().into());
             ui.set_drop_card_path(path.as_str().into());
@@ -18646,10 +19024,12 @@ fn run_pending_drag() {
     };
 
     logv!(
-        "[drag] 拖拽循环结束，反馈回调 {} 次；最后一次 hover={} target={:?}",
+        "[drag] 拖拽循环结束，反馈回调 {} 次；最后一次 crumb={} hover={} target={:?} 程序={:?}",
         fb_count.get(),
+        last_crumb.get(),
         last_hover.get(),
-        last_target.borrow()
+        last_target.borrow(),
+        last_launch.borrow()
     );
     let Some(app) = pending.app.upgrade() else {
         // 会话已经销毁（拖拽途中关窗 / 退出）：窗口没了，但界面属性还在，
@@ -18663,7 +19043,14 @@ fn run_pending_drag() {
     // 这里绝不能 `borrow_mut` 硬上 —— 一 panic 整个进程就没了。借不到就把界面
     // 上的拖拽痕迹先擦掉（那只需要 Slint），落点处理留日志跳过。
     if let Ok(mut app) = app.try_borrow_mut() {
-        app.finish_posted_drag(outcome, &pending.paths, &pending.crumbs, last_crumb.get());
+        let launch = last_launch.borrow_mut().take();
+        app.finish_posted_drag(
+            outcome,
+            &pending.paths,
+            &pending.crumbs,
+            last_crumb.get(),
+            launch.as_deref(),
+        );
         return;
     }
     crate::logln!("!! [drag] 收尾时 App 正被借用，跳过落点处理");
@@ -18676,7 +19063,10 @@ fn run_pending_drag() {
 #[cfg(windows)]
 fn clear_drag_visuals(ui: &MainWindow) {
     ui.set_file_drop_hover_index(-1);
+    ui.set_file_drop_hover_index_right(-1);
     ui.set_crumb_drop_index(-1);
+    ui.set_drop_cursor_x(-99999.0);
+    ui.set_drop_cursor_y(-99999.0);
     ui.set_sidebar_drop_id("".into());
     ui.set_drop_card_visible(false);
     ui.window().request_redraw();

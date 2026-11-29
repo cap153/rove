@@ -320,18 +320,24 @@ export component MainWindow inherits Window {
     in property <string> drop-card-rest: "";
     /// 目标名：用主题强调色（暗色主题是紫，亮色主题是绿）。
     in property <string> drop-card-path: "";
-    /// 0 = 没有落点，1 = 复制，2 = 移动，3 = 删除（决定动词颜色）。
+    /// 0 = 没有落点，1 = 复制，2 = 移动，3 = 删除，4 = 用程序打开（决定动词颜色）。
     in property <int> drop-card-kind: 0;
-    /// 光标位置（窗口逻辑坐标）。卡片自己在它左上方，放不下就翻到另一侧。
+    /// 卡片左上角（窗口逻辑坐标，Rust 按「拖拽幽灵底部左侧」算好再夹进窗口）。
     in property <length> drop-card-x: 0px;
     in property <length> drop-card-y: 0px;
-    /// 拖拽几何查询令牌：Rust 每次开始拖拽前自增一次，面包屑各段 / 侧栏各行
-    /// 收到变化就立刻重新上报自己的窗口几何。
+    /// 拖拽时的实时光标（窗口逻辑坐标）。
     ///
-    /// 为什么需要它：几何是靠 `changed seg-geom` 被动上报的，而面包屑条会
-    /// 自己横滚到最右（`content-x` 由 0ms 定时器补滚），新建 / 关闭标签后
-    /// 滚动位置和段数都变过一轮；被动上报可能停留在「滚动之前」的坐标，
-    /// 于是可落点区域整体偏移。主动问一次，拿到的就是当下这一刻的坐标。
+    /// 面包屑每段拿它和自己的 `absolute-position` 比，命中**在 Slint 里算**：
+    /// 以前是各段把矩形上报给 Rust、拖拽开始时快照下来查表，那套受「上报滞后
+    /// 一帧 / 布局刚变、横滚刚变」影响 —— 表现为高亮落在光标右边一个胶囊上。
+    /// 现在判定和几何在同一个坐标系、同一帧里，不存在滞后。
+    in-out property <length> drop-cursor-x: -99999px;
+    in-out property <length> drop-cursor-y: -99999px;
+    /// 命中的面包屑段下标（-1 = 没有）。由各段自己写。
+    in-out property <int> crumb-drop-hit: -1;
+    /// 拖拽几何查询令牌：Rust 每次开始拖拽前自增一次，侧栏各行收到变化就
+    /// 立刻重新上报自己的窗口几何（侧栏条目高度会随展开态变化，被动上报
+    /// 可能停在上一次布局的坐标）。面包屑不需要它：命中在 Slint 里按实时光标算。
     in-out property <int> drop-geom-query: 0;
     /// 拖拽悬停命中的面包屑段下标（-1 = 没有）与侧栏条目 id（空 = 没有）。
     in-out property <int> crumb-drop-index: -1;
@@ -514,9 +520,6 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
     callback path_edit_committed(path: string);
     /// 诊断：地址栏面包屑流量几何（视口 / 内容 / 偏移 / 段数）。
     callback crumb_dbg(view_w: length, content_w: length, content_x: length, n: int, pref_w: length);
-    /// 面包屑每段的窗口逻辑几何（拖动落点判定用）。
-    /// Slint 的 public function 访问不到 `for` 循环里的元素 id，只能由段自己上报。
-    callback crumb_rect(index: int, x: length, y: length, w: length, h: length);
     /// 诊断：地址栏空白处被点到（进入编辑态）。
     callback crumb_edit_clicked(x: length, content_x: length);
 
@@ -697,7 +700,9 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
     }
 
     /// 拖拽悬停高亮：把命中的目标行索引暴露给 Rust（拖入/拖出悬停时设置）。
+    /// 左右两栏各一份：两个 FileList 是独立实例，共用一个属性的话右分屏永远不亮。
     in-out property <int> file-drop-hover-index <=> file-list.drop-hover-index;
+    in-out property <int> file-drop-hover-index-right <=> file-list-right.drop-hover-index;
 
     /// 窗口是否处于最大化（Rust 经 IsZoomed 实时同步）。
     ///
@@ -982,24 +987,22 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                                 height: parent.height;
                                 width: crumb-text.preferred-width + (i == 0 ? 12px : 24px);
 
-                                // 拖动落点需要每段的窗口几何。`absolute-position` 已含 Flickable 的滚动
-                                // 偏移，导航 / 窗口 resize / 地址栏横滚都会改变它，从而触发上报。
-                                // Slint 的 public function 访问不到 for 里的 id，只能由元素自己上报。
-                                private property <string> seg-geom:
-                                    "\{round(crumb-ta.absolute-position.x / 1px)},\{round(crumb-ta.absolute-position.y / 1px)},"
-                                    + "\{round(crumb-ta.width / 1px)},\{round(crumb-ta.height / 1px)}";
-                                changed seg-geom => {
-                                    root.crumb_rect(i, crumb-ta.absolute-position.x, crumb-ta.absolute-position.y,
-                                                    crumb-ta.width, crumb-ta.height);
+                                // 光标是否落在这一段上（全部在 Slint 侧算：单位、
+                                // 横滚、布局滞后都不再是问题）。判定就是落点判定本身，
+                                // 不再上报矩形给 Rust 查表。
+                                private property <bool> cursor-inside:
+                                    root.drop-cursor-x >= crumb-ta.absolute-position.x
+                                    && root.drop-cursor-x <= crumb-ta.absolute-position.x + crumb-ta.width
+                                    && root.drop-cursor-y >= crumb-ta.absolute-position.y
+                                    && root.drop-cursor-y <= crumb-ta.absolute-position.y + crumb-ta.height;
+                                changed cursor-inside => {
+                                    if (cursor-inside) {
+                                        root.crumb-drop-hit = i;
+                                    } else if (root.crumb-drop-hit == i) {
+                                        // 光标离开这一段：只在「当前记录的确实是它」时清。
+                                        root.crumb-drop-hit = -1;
+                                    }
                                 }
-                                // 拖拽开始前 Rust 自增这个令牌：无条件重报一次，
-                                // 不管 seg-geom 字符串有没有变过。
-                                private property <int> query-seen: root.drop-geom-query;
-                                changed query-seen => {
-                                    root.crumb_rect(i, crumb-ta.absolute-position.x, crumb-ta.absolute-position.y,
-                                                    crumb-ta.width, crumb-ta.height);
-                                }
-
                                 // 分隔箭头 "›"
                                 if (i > 0) : Text {
                                     x: 0px;
@@ -1966,7 +1969,8 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
         drop-shadow-color: Theme.dark ? #00000060 : #00000022;
         drop-shadow-offset-y: 2px;
 
-        // 动词单独上色：复制=蓝、移动=琥珀、删除=红（深色主题各调亮一档）。
+        // 动词单独上色：复制=蓝、移动=琥珀、删除=红、打开=青/紫，
+        // 被拦下的「禁止移动自己 / 禁止删除自己」也走红（kind 3）。
         // 不用 HorizontalLayout：它的高度在自适应卡片里会撑开，文字被压到下面，
         // 上面留一大块空白（真机上量到的就是那个）。两段直接按 preferred-width
         // 排开，高度取两段里高的那个，上下 padding 都是 12px。
@@ -1978,7 +1982,10 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                 ? (Theme.dark ? #F17A6E : Theme.danger)
                 : (root.drop-card-kind == 2
                     ? (Theme.dark ? #E8A33D : #B45309)
-                    : (Theme.dark ? #6BA8F0 : #1D6FD0));
+                    : (root.drop-card-kind == 4
+                        // 「打开」：暗色主题青（配紫色路径），亮色主题紫（配绿色路径）。
+                        ? (Theme.dark ? #4AC7B7 : #7C3AED)
+                        : (Theme.dark ? #6BA8F0 : #1D6FD0)));
             font-size: 12px;
             font-weight: 600;
             vertical-alignment: center;
