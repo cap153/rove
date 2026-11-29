@@ -6805,7 +6805,10 @@ impl App {
             "icons-medium" => 60.0,
             _ => crate::ops::thumbs::THUMB_SIZE as f32, // icons-small
         };
-        (logical * scale).ceil() as u32
+        // 封顶 48 逻辑像素：大图标视图（88 / 132）按原尺寸做成拖拽幽灵会有
+        // 一两百物理像素，把落点卡片整个盖住（真机截图里幽灵 250×265）。
+        // 资源管理器的幽灵也一直是图标大小，跟视图缩放无关。
+        (logical.min(48.0) * scale).ceil() as u32
     }
 
     #[cfg(windows)]
@@ -18619,8 +18622,15 @@ fn run_pending_drag() {
             ui.set_drop_card_rest(rest.as_str().into());
             ui.set_drop_card_path(path.as_str().into());
             ui.set_drop_card_kind(kind);
-            ui.set_drop_card_x(lx + 14.0);
-            ui.set_drop_card_y(ly + 18.0);
+            // 锚到光标下方一点点：系统画拖拽幽灵时把光标放在图标靠下的位置
+            // （实测光标在图标下方三分之一处），所以「光标 + 幽灵高度」会离
+            // 图标一大截（真机上差了 50 多逻辑像素）。这里按幽灵高度的一小部分
+            // 估图标下沿，贴着放。
+            let ghost = pending.icon_px as f32 / scale.max(0.01);
+            // 横向同理：光标落在图标偏右下的位置，图标左边缘大约在光标左边
+            // 半个图标宽处，卡片左对齐那里。
+            ui.set_drop_card_x(lx - ghost * 0.5);
+            ui.set_drop_card_y(ly + ghost * 0.35 + 8.0);
             ui.set_drop_card_visible(true);
 
             // OLE 模态循环不跑 winit 的事件循环，只有 WM_PAINT 会被派发：

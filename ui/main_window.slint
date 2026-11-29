@@ -322,6 +322,7 @@ export component MainWindow inherits Window {
     in property <string> drop-card-path: "";
     /// 0 = 没有落点，1 = 复制，2 = 移动，3 = 删除（决定动词颜色）。
     in property <int> drop-card-kind: 0;
+    /// 光标位置（窗口逻辑坐标）。卡片自己在它左上方，放不下就翻到另一侧。
     in property <length> drop-card-x: 0px;
     in property <length> drop-card-y: 0px;
     /// 拖拽几何查询令牌：Rust 每次开始拖拽前自增一次，面包屑各段 / 侧栏各行
@@ -1950,6 +1951,9 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
     // 拖拽落点卡片：跟着光标，告诉用户"松手会发生什么"。
     // 声明在最末尾 = 画在所有内容之上（Slint 后声明者在上）。
     if (root.drop-card-visible) : drop-card := Rectangle {
+        // Rust 给的是「拖拽幽灵的底部左侧」：卡片左边缘和图标对齐、贴在图标
+        // 下面（和 rust-explorer 一致）。这里只做夹取、**不做换边** —— 换边会
+        // 在拖到侧栏边缘时突然跳到另一边，很难受。
         x: max(8px, min(root.drop-card-x, root.width - self.width - 8px));
         y: max(8px, min(root.drop-card-y, root.height - self.height - 8px));
         width: card-verb.preferred-width + card-rest.preferred-width + card-path.preferred-width + 22px;
