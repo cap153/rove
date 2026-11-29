@@ -196,6 +196,13 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// 日志文件所在目录（exe 同目录）。用来识别「这个目录的变更可能是我们自己写的」。
+pub(crate) fn log_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+}
+
 /// 把一条诊断日志追加写入 exe 同目录的 `rove.log`（自动带本地时间戳）。
 /// GUI 子系统进程的 stderr 不可见，文件日志是 WSL 下排查的唯一渠道；
 /// 写在 exe 同目录（WSL 文件系统上 Windows 进程可写），避免依赖 %TEMP% 解析。
@@ -949,10 +956,67 @@ fn parse_sort_key(id: &str, fallback: SortKey) -> SortKey {
     }
 }
 
+/// 外部变更引起的「重列」请求，来自哪条通道。
+///
+/// 只用来写日志和排查（真机上「谁在刷列表」一眼能看出来），不参与逻辑判断。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RefreshReason {
+    /// 目录变化信号（`DirSignal`）。
+    Signal,
+    /// mtime 轮询兜底。
+    Mtime,
+    /// 盘符 / 介质 / 网络位置变化（`SHChangeNotifyRegister`）。
+    ShellDrives,
+    /// 窗口重新获得焦点：只用来补刷网络路径（见 `refresh_remote_panes_on_focus`）。
+    Focus,
+}
+
+impl RefreshReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Signal => "信号",
+            Self::Mtime => "mtime",
+            Self::ShellDrives => "盘符",
+            Self::Focus => "激活",
+        }
+    }
+}
+
+/// 集合里如果有 `old`，换成 `new`；返回是否换过。
+///
+/// 宽松比较：Shell 给的路径大小写和磁盘上的不一定一致（`C:\Users` vs `c:\users`）。
+fn follow_rename_in_set(
+    set: &mut std::collections::HashSet<PathBuf>,
+    old: &std::path::Path,
+    new: &std::path::Path,
+) -> bool {
+    let Some(hit) = set
+        .iter()
+        .find(|p| p.as_path() == old || crate::fs::dir::same_path_loose(p, old))
+        .cloned()
+    else {
+        return false;
+    };
+    set.remove(&hit);
+    set.insert(new.to_path_buf());
+    true
+}
+
+/// 是不是盘符根（`E:\`、`\\server\share` 不算）。
+///
+/// 盘符根读不到几乎只有一个原因：盘刚被弹出 / 拔出，和「目录读失败」不是一类事，
+/// 不该按故障报 L0。
+fn is_drive_root(path: &std::path::Path) -> bool {
+    path.parent().is_none() && path.as_os_str().to_string_lossy().len() <= 3
+}
+
 /// 目录 mtime 探测结果（后台 `symlink_metadata` 的产物）。
 struct DirMtimeProbe {
     path: PathBuf,
     mtime: Option<SystemTime>,
+    /// 目录**确实不存在**（`NotFound`）。权限不足 / 盘掉线之类不算：那种情况
+    /// 目录可能只是暂时读不到，回退到此电脑反而是误伤。
+    missing: bool,
 }
 
 /// 启动目录 mtime 探测线程：每次收到一批路径就跑一遍并回传结果。
@@ -966,14 +1030,46 @@ fn spawn_mtime_probe(
             while let Ok(paths) = req_rx.recv() {
                 let results: Vec<DirMtimeProbe> = paths
                     .into_iter()
-                    .map(|path| {
-                        let mtime = std::fs::symlink_metadata(&path)
-                            .and_then(|m| m.modified())
-                            .ok();
-                        DirMtimeProbe { path, mtime }
+                    .map(|path| match std::fs::symlink_metadata(&path) {
+                        Ok(meta) => DirMtimeProbe {
+                            path,
+                            mtime: meta.modified().ok(),
+                            missing: false,
+                        },
+                        Err(e) => DirMtimeProbe {
+                            path,
+                            mtime: None,
+                            missing: e.kind() == std::io::ErrorKind::NotFound,
+                        },
                     })
                     .collect();
                 if out_tx.send(results).is_err() {
+                    break;
+                }
+            }
+        });
+}
+
+/// 后台创建目录变化信号（`DirSignal`）。
+///
+/// 建句柄要碰磁盘：掉线的网络位置、睡眠刚醒的机械盘上 `FindFirstChangeNotificationW`
+/// 都能卡住，所以一律在这里建，建好了连同路径回传给 UI。
+fn spawn_dir_signal_factory(
+    req_rx: std::sync::mpsc::Receiver<Vec<PathBuf>>,
+    out_tx: std::sync::mpsc::Sender<Vec<(PathBuf, Option<crate::fs::DirSignal>)>>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("rove-signal".into())
+        .spawn(move || {
+            while let Ok(paths) = req_rx.recv() {
+                let made: Vec<(PathBuf, Option<crate::fs::DirSignal>)> = paths
+                    .into_iter()
+                    .map(|path| {
+                        let signal = crate::fs::DirSignal::new(&path);
+                        (path, signal)
+                    })
+                    .collect();
+                if out_tx.send(made).is_err() {
                     break;
                 }
             }
@@ -1041,6 +1137,38 @@ pub struct App {
     mtime_probe_rx: std::sync::mpsc::Receiver<Vec<DirMtimeProbe>>,
     /// 已有一轮探测在跑：1 秒定时器到点时直接跳过，不排队。
     mtime_probe_busy: bool,
+    /// 每个打开的面板一个「有没有变化」的内核信号（见 `DirSignal`）。
+    ///
+    /// 有信号的目录不再走 mtime 轮询：信号是内核替我们比对的，零 stat、
+    /// 延迟只有一次检查周期。句柄在后台线程创建（慢盘 / 掉线路径会阻塞）。
+    dir_signals: std::collections::HashMap<PathBuf, crate::fs::DirSignal>,
+    signal_req_tx: std::sync::mpsc::Sender<Vec<PathBuf>>,
+    signal_rx: std::sync::mpsc::Receiver<Vec<(PathBuf, Option<crate::fs::DirSignal>)>>,
+    /// 上一次核对「该有哪些信号」的时刻（3 秒节流）。
+    signal_check_at: Option<std::time::Instant>,
+    /// 收到信号后攒一会儿再重列（爆发合并）：进程解压一个目录会连着来几十条。
+    signal_due: Option<std::time::Instant>,
+    /// 等着重列的目录。
+    signal_dirty: std::collections::HashSet<PathBuf>,
+    /// 每个目录上一次因信号重列的时刻：持续写入（下载、日志）时最多一秒重列一次。
+    signal_reload_at: std::collections::HashMap<PathBuf, std::time::Instant>,
+    /// 外部变更引起的重列请求：key = 目录（`None` = 此电脑），value = 原因。
+    ///
+    /// 不在收到变更的当场重列，而是排队等「用户手上没有交互」再执行：重命名
+    /// 输入框开着、拖拽中、框选、右键菜单、系统对话框、缩放窗口期间都不动列表，
+    /// 否则正在做的操作会被后台换掉。同一个目录只留一条（后到的原因覆盖前面的）。
+    refresh_queue: std::collections::HashMap<Option<PathBuf>, RefreshReason>,
+    /// 上一次因「交互中」推迟的日志时刻（节流，避免每 250ms 刷一行）。
+    refresh_defer_at: Option<std::time::Instant>,
+    /// 上一次「窗口激活 → 补刷网络路径」的时刻（切来切去时别每次都重列）。
+    remote_focus_at: Option<std::time::Instant>,
+    /// mtime 兜底轮询的节拍计数（有信号的目录每 3 拍 stat 一次，只用来发现「目录没了」）。
+    mtime_tick: u32,
+    /// 日志目录（exe 同目录）用「带文件名」的监听：我们自己写 `rove.log` 也会
+    /// 让该目录发生变化，信号式监听分不出是谁，会重列→写日志→再重列滚雪球。
+    log_dir_watch: Option<crate::fs::DirWatcher>,
+    log_dir_tx: std::sync::mpsc::Sender<PathBuf>,
+    log_dir_rx: std::sync::mpsc::Receiver<PathBuf>,
     /// 每个文件夹自己的视图/排序记忆（「独立视图和排序」打开时才用）。
     view_mem: crate::views::ViewMemory,
     /// 修改时间文本的记忆表（`SystemTime` → "yyyy-MM-dd HH:mm"）。
@@ -1419,6 +1547,11 @@ pub struct App {
     /// 侧栏周期刷新（驱动器容量/回收站统计/网络位置）。
     /// 必须挂在 App 字段上：局部 Timer 会在函数返回时停止。
     refresh_timer: Timer,
+    /// 250ms：查目录变化信号（`DirSignal`），有变化才重列。
+    signal_timer: Timer,
+    /// 驱动器 / 网络位置变更通知的注册句柄（Drop 时注销）。
+    #[cfg(windows)]
+    shell_watch: Option<crate::sys::shell::ShellChangeWatch>,
     /// 侧栏与空闲重扫的周期定时器（15s）。
     /// 不能与 `refresh_timer`（1s 目录轮询）共用：Slint Timer 重复 start
     /// 会以后一次为准，共用会把 1s 轮询错降为 15s。
@@ -1489,6 +1622,11 @@ impl App {
         let (sidebar_probe_tx, sidebar_probe_req_rx) = mpsc::channel::<()>();
         let (sidebar_probe_out_tx, sidebar_probe_rx) = mpsc::channel::<SidebarProbe>();
         spawn_sidebar_probe(sidebar_probe_req_rx, sidebar_probe_out_tx);
+        let (log_dir_tx, log_dir_rx) = mpsc::channel::<PathBuf>();
+        let (signal_req_tx, signal_req_rx) = mpsc::channel::<Vec<PathBuf>>();
+        let (signal_out_tx, signal_rx) =
+            mpsc::channel::<Vec<(PathBuf, Option<crate::fs::DirSignal>)>>();
+        spawn_dir_signal_factory(signal_req_rx, signal_out_tx);
         let (mtime_probe_tx, mtime_probe_req_rx) = mpsc::channel::<Vec<PathBuf>>();
         let (mtime_probe_out_tx, mtime_probe_rx) = mpsc::channel::<Vec<DirMtimeProbe>>();
         spawn_mtime_probe(mtime_probe_req_rx, mtime_probe_out_tx);
@@ -1513,6 +1651,20 @@ impl App {
             mtime_probe_tx,
             mtime_probe_rx,
             mtime_probe_busy: false,
+            dir_signals: std::collections::HashMap::new(),
+            signal_req_tx,
+            signal_rx,
+            signal_check_at: None,
+            signal_due: None,
+            signal_dirty: std::collections::HashSet::new(),
+            signal_reload_at: std::collections::HashMap::new(),
+            refresh_queue: std::collections::HashMap::new(),
+            refresh_defer_at: None,
+            remote_focus_at: None,
+            mtime_tick: 0,
+            log_dir_watch: None,
+            log_dir_tx,
+            log_dir_rx,
             view_mem: crate::views::ViewMemory::load(),
             time_text_memo: std::collections::HashMap::new(),
             pending_search: None,
@@ -1656,6 +1808,9 @@ impl App {
             poll_timer: Timer::default(),
             sidebar_timer: Timer::default(),
             refresh_timer: Timer::default(),
+            signal_timer: Timer::default(),
+            #[cfg(windows)]
+            shell_watch: None,
             sidebar_periodic_timer: Timer::default(),
             rename_defer_timer: Timer::default(),
             shell_open_timer: Timer::default(),
@@ -1745,6 +1900,7 @@ impl App {
         if self.ui.get_settings_open() || self.mtime_probe_busy {
             return;
         }
+        self.mtime_tick = self.mtime_tick.wrapping_add(1);
         let mut paths: Vec<PathBuf> = Vec::new();
         for tab in &self.state.tabs {
             // 分屏的每个面板都要看：非聚焦面板以前完全不轮询，它的目录变了
@@ -1755,6 +1911,12 @@ impl App {
                 };
                 // 网络路径不轮询 mtime：掉线共享上的 stat 会无限超时。
                 if crate::fs::dir::is_remote_path(&path) {
+                    continue;
+                }
+                // 有内核信号的目录不需要靠 mtime 判断「变了没」（信号更准更快），
+                // 但**目录被删掉**时信号是报到父目录上的，自己这个句柄不会响 ——
+                // 所以每 3 拍仍 stat 一次，只为了发现「不存在了」。
+                if self.dir_signals.contains_key(&path) && self.mtime_tick % 3 != 0 {
                     continue;
                 }
                 if !paths.contains(&path) {
@@ -1770,6 +1932,354 @@ impl App {
         }
     }
 
+    /// 排队一次外部变更引起的重列（`None` = 此电脑）。
+    ///
+    /// 只登记不执行：真正的重列在 `poll_refresh_queue` 里，等用户手上没有交互。
+    fn queue_refresh(&mut self, path: Option<PathBuf>, reason: RefreshReason) {
+        if let Some(prev) = self.refresh_queue.insert(path.clone(), reason) {
+            if prev == reason {
+                return;
+            }
+        }
+        logv!("[refresh] 排队 {} {:?}", reason.label(), path);
+    }
+
+    /// 现在是不是「不该动列表」：交互进行中就把刷新往后压。
+    fn refresh_blocked_by(&self) -> Option<&'static str> {
+        // 自己发起的 OLE 拖拽：拖拽期间列表被换掉会让快照和实际脱节。
+        if crate::sys::dnd::IS_DRAGGING.load(std::sync::atomic::Ordering::SeqCst) {
+            return Some("拖拽中");
+        }
+        #[cfg(windows)]
+        if drag_hittest::sizing() {
+            return Some("缩放窗口");
+        }
+        // 重命名输入框开着：换掉列表会让正在编辑的那一行消失。
+        if !self.ui.get_rename_path().is_empty() {
+            return Some("重命名中");
+        }
+        // 框选进行中：重列会把刚框出来的选中集换掉。
+        if self.ui.get_file_selecting() {
+            return Some("框选中");
+        }
+        // 原生菜单开着：菜单里的动作作用于弹出那一刻的条目。
+        if crate::sys::menu::busy_for_ms().is_some() {
+            return Some("菜单打开");
+        }
+        // 系统确认框 / 进度框（复制、删除到回收站）：它们占着 UI 线程。
+        if crate::sys::shell::modal_active() {
+            return Some("系统对话框");
+        }
+        None
+    }
+
+    /// 窗口重新获得焦点时，给正看着网络路径的面板补刷一次。
+    ///
+    /// UNC / 映射网络驱动器既没有目录信号（`FindFirstChangeNotificationW` 在 SMB 上
+    /// 不可靠，而且失败是静默的），也不进 mtime 轮询，所以以前在别处改了文件，
+    /// Rove 里得按 F5 才看得见。这里的做法和 Arke 一样：**不轮询，只在激活时查一次**。
+    /// 1 秒节流，反复切换窗口不会把网络目录刷成筛子。
+    fn refresh_remote_panes_on_focus(&mut self) {
+        let due = self
+            .remote_focus_at
+            .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1));
+        if !due {
+            return;
+        }
+        let mut remote: Vec<PathBuf> = Vec::new();
+        for tab in self.state.tabs.iter() {
+            if tab.kind != crate::state::TabKind::Explorer {
+                continue;
+            }
+            for pane in tab.panes.iter() {
+                let Some(path) = pane.path.as_ref() else { continue };
+                if crate::fs::dir::is_remote_path(path)
+                    && !remote.iter().any(|p| crate::fs::dir::same_path_loose(p, path))
+                {
+                    remote.push(path.clone());
+                }
+            }
+        }
+        if remote.is_empty() {
+            return;
+        }
+        self.remote_focus_at = Some(std::time::Instant::now());
+        for path in remote {
+            self.queue_refresh(Some(path), RefreshReason::Focus);
+        }
+    }
+
+    /// 执行排队的重列（250ms 定时器调用）。交互中则原样留着，等下一拍。
+    fn poll_refresh_queue(&mut self) {
+        if self.refresh_queue.is_empty() {
+            return;
+        }
+        if let Some(why) = self.refresh_blocked_by() {
+            let due = self
+                .refresh_defer_at
+                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(2));
+            if due {
+                self.refresh_defer_at = Some(std::time::Instant::now());
+                logv!(
+                    "[refresh] 推迟（{}），排队 {} 个目录",
+                    why,
+                    self.refresh_queue.len()
+                );
+            }
+            return;
+        }
+        self.refresh_defer_at = None;
+        let queued = std::mem::take(&mut self.refresh_queue);
+        logv!("[refresh] 执行队列");
+        for (path, reason) in queued {
+            match path {
+                Some(dir) => {
+                    logv!("[refresh] 重列 {} {:?}", reason.label(), dir);
+                    self.reload_panes_viewing(&dir);
+                }
+                // 此电脑：盘符列表变了，所有看着此电脑的面板都要重列。
+                None => {
+                    logv!("[refresh] 重列 {} 此电脑", reason.label());
+                    self.reload_this_pc_panes();
+                }
+            }
+        }
+    }
+
+    /// 外部程序把文件 / 文件夹改了名：选中集、剪切集、内部剪贴板里的旧路径跟到新名字上。
+    ///
+    /// 新旧对应关系只来自一条通道 —— Shell 的 `SHCNE_RENAMEITEM / SHCNE_RENAMEFOLDER`
+    /// （桌面根递归注册，载荷成对给出旧、新 PIDL）。目录信号只说「变了」，mtime 更是
+    /// 什么都不知道，靠它们只能猜「消失一个、出现一个，多半是同一条」，会把用户的选择
+    /// 挪到无关的文件上，所以不用。
+    ///
+    /// 跨目录（等于移动）不跟：那是另一条路径的事，目标目录自己会重列。
+    fn follow_external_rename(&mut self, old: &std::path::Path, new: &std::path::Path) {
+        let (Some(old_dir), Some(new_dir)) = (old.parent(), new.parent()) else {
+            return;
+        };
+        if !crate::fs::dir::same_path_loose(old_dir, new_dir) {
+            return;
+        }
+        let mut hits = 0usize;
+        // 跟着新名字滚动的那一栏（只取第一处，多个面板同时看这个目录时够用）。
+        let mut reveal: Option<(usize, usize)> = None;
+        for (ti, tab) in self.state.tabs.iter_mut().enumerate() {
+            for (pi, pane) in tab.panes.iter_mut().enumerate() {
+                let viewing = pane
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| crate::fs::dir::same_path_loose(p, old_dir));
+                if !viewing {
+                    continue;
+                }
+                if follow_rename_in_set(&mut pane.selection, old, new) {
+                    hits += 1;
+                    reveal = Some((ti, pi));
+                }
+            }
+        }
+        if follow_rename_in_set(&mut self.state.cut_paths, old, new) {
+            hits += 1;
+        }
+        for p in self.state.clipboard_paths.iter_mut() {
+            if p.as_path() == old || crate::fs::dir::same_path_loose(p, old) {
+                *p = new.to_path_buf();
+                hits += 1;
+            }
+        }
+        if hits == 0 {
+            return;
+        }
+        logv!(
+            "[follow] 改名跟上 {:?} → {:?}（{} 处）",
+            old,
+            new,
+            hits
+        );
+        // 新名字可能排到别处（`zzz` → `aaa` 会跳到最前）：让下一次列举把它滚进可视区，
+        // 否则选中是保住了，人却看不见它。
+        if let Some((ti, pi)) = reveal {
+            if ti == self.state.active_tab {
+                self.scroll_to_paths = vec![new.to_path_buf()];
+                self.reveal_pane = Some(pi);
+            }
+        }
+    }
+
+    /// 重列所有停在「此电脑」的面板（盘符增删后）。
+    fn reload_this_pc_panes(&mut self) {
+        let mut refresh: Vec<(usize, usize)> = Vec::new();
+        for (ti, tab) in self.state.tabs.iter().enumerate() {
+            if tab.kind != crate::state::TabKind::Explorer {
+                continue;
+            }
+            for (pi, pane) in tab.panes.iter().enumerate() {
+                if pane.path.is_none() {
+                    refresh.push((ti, pi));
+                }
+            }
+        }
+        for (ti, pi) in refresh {
+            self.reload_pane(ti, pi);
+        }
+    }
+
+    /// 盘符增删 / 介质插拔 / 网络位置变化之后：侧栏重新探测 + 「此电脑」重列。
+    ///
+    /// 也从目录信号里间接兜住了「正在看的 U 盘被拔掉」——那种情况信号会报 `Lost`，
+    /// pane 回退到此电脑；这里再把那条已经不在的盘从「此电脑」里摘掉。
+    #[cfg(windows)]
+    fn on_shell_drives_changed(&mut self) {
+        logln!("[shell] 驱动器 / 网络位置变化 → 刷新侧栏与此电脑");
+        // 侧栏（盘符 / 回收站 / 网络位置）立刻重新探测：那只是侧栏数据。
+        self.request_sidebar_probe();
+        // 列表（「此电脑」里的盘符行）走排队：用户可能正开着菜单或重命名。
+        self.queue_refresh(None, RefreshReason::ShellDrives);
+    }
+
+    /// 让「打开着的目录」和手上的内核信号对齐：缺的让后台线程去建，关掉的丢掉。
+    ///
+    /// 3 秒节流：句柄创建本身在后台线程，这里只是算集合，没必要每秒都算一遍。
+    fn reconcile_dir_signals(&mut self) {
+        if let Some(at) = self.signal_check_at {
+            if at.elapsed() < std::time::Duration::from_secs(3) {
+                return;
+            }
+        }
+        self.signal_check_at = Some(std::time::Instant::now());
+        let mut wanted: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        for tab in &self.state.tabs {
+            for pane in &tab.panes {
+                let Some(path) = pane.path.as_ref() else { continue };
+                // 网络路径连句柄都不建：掉线的共享上建句柄同样会阻塞。
+                if crate::fs::dir::is_remote_path(path) {
+                    continue;
+                }
+                wanted.insert(path.clone());
+            }
+        }
+        // 日志目录（exe 同目录）：我们自己每写一行日志都会让它「有变化」，信号式
+        // 监听分不清是自己还是别人，重列→写日志→再重列会滚成雪球。这里换成
+        // 带文件名的 `DirWatcher`，把 `rove.log*` 的写入直接滤掉。
+        let log_dir = log_dir();
+        let log_dir_open = log_dir
+            .as_ref()
+            .is_some_and(|d| wanted.iter().any(|p| crate::fs::dir::same_path_loose(p, d)));
+        if let Some(dir) = log_dir.as_ref() {
+            wanted.retain(|p| !crate::fs::dir::same_path_loose(p, dir));
+        }
+        let watching_log_dir = self
+            .log_dir_watch
+            .as_ref()
+            .is_some_and(|w| log_dir.as_ref().is_some_and(|d| *w.path == *d) && w.is_alive());
+        if log_dir_open && !watching_log_dir {
+            self.log_dir_watch = log_dir
+                .as_ref()
+                .and_then(|d| crate::fs::DirWatcher::start(d, self.log_dir_tx.clone()));
+        } else if !log_dir_open && self.log_dir_watch.is_some() {
+            self.log_dir_watch = None;
+        }
+        // 已经关掉的目录：句柄跟着丢（Drop 里关掉内核句柄）。
+        self.dir_signals.retain(|path, _| wanted.contains(path));
+        // 同一个表里的「上次重列时刻」也要跟着清：长会话里开着又关掉的目录会
+        // 一直留在里面，没有任何东西会回收它。
+        self.signal_reload_at.retain(|path, _| {
+            wanted.contains(path)
+                || log_dir
+                    .as_ref()
+                    .is_some_and(|d| crate::fs::dir::same_path_loose(path, d))
+        });
+        let missing: Vec<PathBuf> = wanted
+            .into_iter()
+            .filter(|p| !self.dir_signals.contains_key(p))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        logv!("[signal] 请求后台创建目录信号 n={}", missing.len());
+        let _ = self.signal_req_tx.send(missing);
+    }
+
+    /// 查一遍目录信号：有变化就攒起来，**爆发停下来再统一重列**。
+    ///
+    /// 进程解压 / 拷贝一个目录时会连着来几十条变更，收到就重列会把列表刷成筛子，
+    /// 所以信号只负责「标记这里变过」，300ms 内没有新信号才真正重列一次。
+    fn poll_dir_signals(&mut self) {
+        // 日志目录：只认真正的外部变更，`rove.log*` 的写入直接丢掉。
+        while let Ok(changed) = self.log_dir_rx.try_recv() {
+            let name = changed
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if name.starts_with("rove.log") {
+                continue;
+            }
+            if let Some(dir) = log_dir() {
+                // `DirWatcher` 是递归的：只有直接子项才影响这个目录的列表。
+                if changed.parent().is_some_and(|p| crate::fs::dir::same_path_loose(p, &dir)) {
+                    self.signal_dirty.insert(dir);
+                    self.signal_due = Some(std::time::Instant::now());
+                }
+            }
+        }
+        while let Ok(list) = self.signal_rx.try_recv() {
+            for (path, signal) in list {
+                match signal {
+                    Some(signal) => {
+                        logv!("[signal] 已建立 {:?}", path);
+                        self.dir_signals.insert(path, signal);
+                    }
+                    None => {
+                        // 建不出来（权限 / 路径刚被删）：这个目录继续走 mtime 兜底。
+                        logv!("[signal] 建不出信号，继续用 mtime 兜底：{:?}", path);
+                    }
+                }
+            }
+        }
+        let mut lost: Vec<PathBuf> = Vec::new();
+        let mut hit = false;
+        for (path, signal) in &self.dir_signals {
+            match signal.poll() {
+                crate::fs::SignalState::Quiet => {}
+                crate::fs::SignalState::Changed => {
+                    self.signal_dirty.insert(path.clone());
+                    hit = true;
+                }
+                crate::fs::SignalState::Lost => lost.push(path.clone()),
+            }
+        }
+        // 目录没了（外部删掉 / 盘拔出）：信号自己会报失效，不用等 mtime 轮询。
+        for path in lost {
+            logln!("[signal] 目录已不可用，回退：{:?}", path);
+            self.dir_signals.remove(&path);
+            self.fall_back_missing_panes(&[path], "external");
+        }
+        if hit {
+            self.signal_due = Some(std::time::Instant::now());
+        }
+        if let Some(at) = self.signal_due {
+            if at.elapsed() >= std::time::Duration::from_millis(300) {
+                self.signal_due = None;
+                let dirs: Vec<PathBuf> = self.signal_dirty.drain().collect();
+                let now = std::time::Instant::now();
+                for dir in dirs {
+                    // 持续写入（下载中的文件、日志）会一直命中：单目录最多一秒重列一次，
+                    // 没到点的留回待办，下一轮再来。
+                    if let Some(last) = self.signal_reload_at.get(&dir) {
+                        if now.duration_since(*last) < std::time::Duration::from_secs(1) {
+                            self.signal_dirty.insert(dir);
+                            continue;
+                        }
+                    }
+                    self.signal_reload_at.insert(dir.clone(), now);
+                    logv!("[signal] 变更已静默，排队重列 {:?}", dir);
+                    self.queue_refresh(Some(dir), RefreshReason::Signal);
+                }
+            }
+        }
+    }
+
     /// 消费后台 mtime 探测结果：只有「仍被某个标签打开 + mtime 真的变了」才重载。
     fn apply_dir_mtime_probe(&mut self, probed: Vec<DirMtimeProbe>) {
         self.mtime_probe_busy = false;
@@ -1780,26 +2290,47 @@ impl App {
             .flat_map(|t| t.panes.iter().filter_map(|p| p.path.clone()))
             .collect();
         let mut to_reload: Vec<PathBuf> = Vec::new();
+        // 被外部（资源管理器 / 其它程序）删掉的目录：列表停在死路径上没人管，
+        // 这里收集起来统一回退。只有 `NotFound` 才算，权限 / 掉线继续等。
+        let mut gone: Vec<PathBuf> = Vec::new();
         for item in probed {
+            if item.missing {
+                gone.push(item.path.clone());
+                self.dir_mtimes.remove(&item.path);
+                continue;
+            }
             let Some(mtime) = item.mtime else {
-                // 读不到（已删除 / 无权限 / 盘已拔出）：下一轮再看，别在这里重载。
+                // 读不到但不是「不存在」（无权限 / 盘已拔出）：下一轮再看。
                 continue;
             };
             if !open.contains(&item.path) {
                 self.dir_mtimes.remove(&item.path);
                 continue;
             }
+            let signalled = self.dir_signals.contains_key(&item.path);
+            // 最近 3 秒内这个目录已经被「信号」重列过 → 这次的 mtime 变化就是那次，
+            // 不再重列第二遍。否则**必须**重列：有信号不代表没漏 —— 句柄是在
+            // 目录打开后一两秒才建好的，这期间发生的变化信号根本没看到
+            //（真机上「刚进目录就粘贴 31 个文件」，结果一直不刷新就是这么来的）。
+            let covered = self.signal_reload_at.get(&item.path).is_some_and(|at| {
+                at.elapsed() < std::time::Duration::from_secs(3)
+            });
             match self.dir_mtimes.get(&item.path) {
                 Some(prev) if *prev == mtime => {}
                 _ => {
                     self.dir_mtimes.insert(item.path.clone(), mtime);
-                    to_reload.push(item.path);
+                    if !signalled || !covered {
+                        to_reload.push(item.path);
+                    }
                 }
             }
         }
         for path in to_reload {
-            // 同一个目录可能被多个标签、以及分屏的两个面板看着：全部重载。
-            self.reload_panes_viewing(&path);
+            // 同一个目录可能被多个标签、以及分屏的两个面板看着：排队后统一重载。
+            self.queue_refresh(Some(path), RefreshReason::Mtime);
+        }
+        if !gone.is_empty() {
+            self.fall_back_missing_panes(&gone, "external");
         }
     }
 
@@ -1899,6 +2430,15 @@ impl App {
             if restore_pending {
                 logv!(
                     "[list] 恢复的路径读不到（稍后回退此电脑）：tab={} pane={} path={:?}",
+                    result.tab_id,
+                    result.pane,
+                    pane.path
+                );
+            } else if pane.path.as_deref().is_some_and(is_drive_root) {
+                // 盘符根读不到：盘刚被弹出 / 拔出（事件和点击赛跑）。这不算故障，
+                // 上层马上会回退到此电脑，不需要 L0 报警。
+                logv!(
+                    "[list] 盘符已不可用（多半刚弹出）：tab={} pane={} path={:?}",
                     result.tab_id,
                     result.pane,
                     pane.path
@@ -2037,21 +2577,17 @@ impl App {
             pane.list_failed = false;
             // 列举成功：清掉自动重试的登记，下一次失败重新计数。
             self.list_retry = None;
-            // 「读成功但一条都没有」也要留证据：如果下次出现的空白不属于读失败，
-            // 这一行就能证明它是一份空结果，指向另一条 bug 路径。
-            //
-            // 回收站除外：清空之后它就是空的，这是**正常结果**，不是异常。
-            // 以前不分视图一律按异常记，每清空一次回收站就多一条 `!!`，
-            // 把真正的异常淹掉了。
-            let is_recycle = pane.path.as_deref()
-                == Some(crate::fs::drives::recycle_virtual_path().as_path());
-            if raw_count == 0 && pane.path.is_some() && !is_recycle {
-                logal!(
-                    "!! [list] empty result: tab={} pane={} path={:?} raw={}",
+            // 「读成功但一条都没有」留一条证据即可，**不算异常**：
+            // `raw_count` 是列举本身返回的条数，0 就代表这个目录确实是空的
+            //（新建的空文件夹、清空的回收站、刚删完的目录都是这种情况），
+            // 用 L0 + `!!` 报只会在正常使用里刷屏，把真正的异常淹掉。
+            // 需要排查「目录非空却列出 0 项」时，这条 L1 就是时间线锚点。
+            if raw_count == 0 && pane.path.is_some() {
+                logln!(
+                    "[list] 目录为空（raw=0）tab={} pane={} path={:?}",
                     result.tab_id,
                     result.pane,
-                    pane.path,
-                    raw_count
+                    pane.path
                 );
             }
             pane.rebuild_display();
@@ -2386,12 +2922,18 @@ impl App {
                 if let Some(path) = self.state.tabs[tab_index].active().path.clone() {
                     let is_net = crate::fs::dir::is_remote_path(&path);
                     if tab_index == self.state.active_tab && !is_net {
-                        // 若当前已有监听器且监听的正是该路径，直接复用，不重复重建
+                        // 若当前已有监听器、监听的正是该路径、**而且线程还活着**，
+                        // 直接复用。线程可能在盘被弹出 / 目录被删 / 网络断开时悄悄
+                        // 退出，那时结构体还在，不查存活就会一直以为「在监听」，
+                        // 结果是目录体积再也不更新。
                         let already_watching = self
                             .active_watcher
                             .as_ref()
-                            .map(|w| w.path == path)
+                            .map(|w| w.path == path && w.is_alive())
                             .unwrap_or(false);
+                        if !already_watching && self.active_watcher.is_some() {
+                            crate::logv!("[watch] 监听线程已退出，重建：{:?}", path);
+                        }
 
                         if !already_watching {
                             // 重建监听器：旧 watcher 在 drop 时自动关闭句柄，杀掉旧线程
@@ -2405,6 +2947,11 @@ impl App {
                 }
             }
         }
+
+        // 列举落地了：马上核对一次目录信号，别让「刚打开目录」的空窗（还没有
+        // 信号句柄）拖到 3 秒节流之后 —— 那个空窗里发生的变更信号看不到。
+        self.signal_check_at = None;
+        self.reconcile_dir_signals();
 
         // 非聚焦面板的列举结果：条目已经换新，但这里从来没重建行模型
         // （以前只有滚动/选中才会刷），于是分屏的另一半「始终不刷新」。
@@ -3362,7 +3909,10 @@ fn restore_pending_contains(path: &Path) -> bool {
 fn push_scroll(ui: &MainWindow, pane: usize, scroll_y: f32) {
     // 排查：重命名期间的任何程序推值都记下来（正常路径不会推，除非 clamp/导航）。
     if !ui.get_rename_path().is_empty() {
-        crate::logv!("[push] !! pane={} -> {:.1}", pane, scroll_y.max(0.0));
+        // 新建文件夹 / 新建文件「立刻进入重命名」时会走到这里：把新条目滚进可视区是
+        // 正事（不滚就见不到那个输入框）。所以这是普通诊断，不能用 `!!` ——
+        // `!!` 只留给真异常，否则每次新建都往 grep 结果里塞噪音。
+        crate::logv!("[push] 重命名期间推滚动 pane={} -> {:.1}", pane, scroll_y.max(0.0));
     }
     ui.invoke_set_file_scroll_y(pane as i32, scroll_y.max(0.0));
 }
@@ -3398,6 +3948,13 @@ fn spawn_list_worker(rx: Receiver<ListRequest>, tx: Sender<ListResult>) {
                                     if restore_pending_contains(path) {
                                         logv!(
                                             "[list] 恢复的路径暂时读不到（稍后回退此电脑）：{:?} err={}",
+                                            path,
+                                            err
+                                        );
+                                    } else if is_drive_root(&path) {
+                                        // 同上：盘符根读不到是「盘刚被弹出」，不是 bug。
+                                        logv!(
+                                            "[list] 盘符已不可用（多半刚弹出）：{:?} err={}",
                                             path,
                                             err
                                         );
@@ -16349,6 +16906,25 @@ fn setup_timers(app: &Rc<RefCell<App>>) {
                 }
             });
     }
+    // 目录变化信号（250ms）：`WaitForSingleObject(handle, 0)` × 打开的面板数，
+    // 开销只有几次系统调用；有变化才在 300ms 静默后重列（见 `poll_dir_signals`）。
+    {
+        let timer_app = Rc::downgrade(app);
+        app.borrow()
+            .signal_timer
+            .start(TimerMode::Repeated, Duration::from_millis(250), move || {
+                let Some(app) = timer_app.upgrade() else { return };
+                let Ok(mut app) = app.try_borrow_mut() else { return };
+                if app.ui.get_settings_open() {
+                    return;
+                }
+                app.poll_dir_signals();
+                for (old, new) in crate::sys::shell::take_renames() {
+                    app.follow_external_rename(&old, &new);
+                }
+                app.poll_refresh_queue();
+            });
+    }
     // 任务 3：目录变更轮询（1s），检测文件被移动/重命名等后实时刷新。
     {
         let timer_app = Rc::downgrade(app);
@@ -16358,6 +16934,10 @@ fn setup_timers(app: &Rc<RefCell<App>>) {
                 let Some(app) = timer_app.upgrade() else { return };
                 let mut app = app.borrow_mut();
                 app.poll_dir_changes();
+                app.reconcile_dir_signals();
+                if shell_notify::take() {
+                    app.on_shell_drives_changed();
+                }
                 // 后台核对完「固定到快速访问的目录还在不在」后在这里收口：
                 // 有变化就重建侧栏，把死掉的项摘掉。
                 if app
@@ -16510,6 +17090,8 @@ fn setup_keyboard(app: &Rc<RefCell<App>>) {
                     app.keys_block_until =
                         Some(std::time::Instant::now() + std::time::Duration::from_millis(ms));
                     app.keys_block_logged = false;
+                    // 网络路径没有信号、也不进 mtime 轮询：回到窗口时补查一次。
+                    app.refresh_remote_panes_on_focus();
                     if !held.is_empty() {
                         logln!(
                             "[keys] focused with commit key held (vk={:?}), block keys until release",
@@ -19143,6 +19725,51 @@ fn resync_follow_system_theme() {
     });
 }
 
+
+/// Shell 命名空间级的变更通知（`SHChangeNotifyRegister`）。
+///
+/// 驱动器增删、U 盘插拔、网络位置 / 共享增删、服务器断连都只在这条通道上，
+/// 目录级的 `FindFirstChangeNotification` 看不到它们。窗口过程收到消息后只把
+/// 脏标记置上（那里借不到 `App`），真正的刷新在定时器里做。
+#[cfg(windows)]
+mod shell_notify {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_sys::Win32::UI::Shell::{
+        SHCNE_DRIVEADD, SHCNE_DRIVEREMOVED, SHCNE_MEDIAINSERTED, SHCNE_MEDIAREMOVED,
+        SHCNE_NETSHARE, SHCNE_NETUNSHARE, SHCNE_SERVERDISCONNECT,
+    };
+
+    /// `WM_APP` 段：Shell 变更通知投递到这条消息上。
+    pub const WM_APP_SHELL_CHANGE: u32 = 0x8000 + 0x7D1;
+
+    static DIRTY: AtomicBool = AtomicBool::new(false);
+
+    /// 窗口过程里调用：解出事件码，只有「盘符 / 介质 / 网络」才置脏。
+    pub fn note(wparam: usize, lparam: isize) {
+        let event = crate::sys::shell::read_shell_change(wparam, lparam) as u32;
+        if event == 0 {
+            return;
+        }
+        let interesting = SHCNE_DRIVEADD
+            | SHCNE_DRIVEREMOVED
+            | SHCNE_MEDIAINSERTED
+            | SHCNE_MEDIAREMOVED
+            | SHCNE_NETSHARE
+            | SHCNE_NETUNSHARE
+            | SHCNE_SERVERDISCONNECT;
+        if event & interesting != 0 {
+            crate::logv!("[shell] 变更通知 event=0x{event:X}");
+            DIRTY.store(true, Ordering::Release);
+        }
+    }
+
+    /// 定时器里取走标记：true = 有驱动器 / 网络位置变化要处理。
+    pub fn take() -> bool {
+        DIRTY.swap(false, Ordering::AcqRel)
+    }
+}
+
+#[cfg(windows)]
 /// 无边框窗口的 `WM_NCHITTEST` 子类化。
 ///
 /// **这里不再判定标题栏拖拽区**。历史做法是把标签栏右侧的空白算成
@@ -19191,6 +19818,18 @@ mod drag_hittest {
         PENDING_DRAG.with(|slot| slot.borrow_mut().take())
     }
 
+    /// 用户正在拖窗口边框 / 拖标题栏移动窗口（`WM_ENTERSIZEMOVE` 期间）。
+    ///
+    /// 这段是 Windows 的模态尺寸循环：画面照常重绘、日志照常打，但看门狗走的
+    /// 心跳路径不转，会误报「UI 线程无响应」。只用于给看门狗豁免，不参与焦点
+    /// / 重命名那套逻辑（拉窗口边**不该**提交重命名）。
+    static SIZING: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    pub fn sizing() -> bool {
+        SIZING.load(Ordering::Relaxed)
+    }
+
     /// 前一窗口过程（`SetWindowLongPtrW` 的返回值）。
     static PREV_WNDPROC: AtomicI64 = AtomicI64::new(0);
     /// 钩子已安装到的 HWND（0 = 未安装）。
@@ -19220,7 +19859,8 @@ mod drag_hittest {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             CallWindowProcW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT,
             HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, SC_MOVE, WNDPROC, WM_GETMINMAXINFO,
-            WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN, WM_SETTINGCHANGE, WM_SYSCOMMAND,
+            WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+            WM_NCRBUTTONDOWN, WM_SETTINGCHANGE, WM_SYSCOMMAND,
         };
 
         // 非客户区点击 / 系统发起的移动：编辑态与重命名必须先退出。
@@ -19243,10 +19883,23 @@ mod drag_hittest {
             super::resync_follow_system_theme();
         }
 
+        // 窗口尺寸 / 移动的模态循环：只给看门狗打标记。
+        if msg == WM_ENTERSIZEMOVE {
+            SIZING.store(true, Ordering::Relaxed);
+        } else if msg == WM_EXITSIZEMOVE {
+            SIZING.store(false, Ordering::Relaxed);
+        }
+
         // 拖出：必须在这里跑（不是 winit 的事件回调里），否则 OLE 模态循环里的
         // 重绘会被 winit 缓冲掉，悬停高亮与落点卡片一帧都出不来。
         if msg == WM_APP_DRAG_START {
             super::run_pending_drag();
+            return 0;
+        }
+
+        // 驱动器 / 介质 / 网络位置变化：这里只置脏标记，刷新交给定时器。
+        if msg == super::shell_notify::WM_APP_SHELL_CHANGE {
+            super::shell_notify::note(wparam, lparam);
             return 0;
         }
 
@@ -19766,6 +20419,12 @@ pub fn start_ui_watchdog() {
                 // 拖多久就卡多久，这是设计使然而不是卡死。复用模态对话框那套
                 // 「跳过本轮 + 结束后再跳过一拍」，避免拖拽时刷 L0 日志。
                 if crate::sys::dnd::IS_DRAGGING.load(std::sync::atomic::Ordering::SeqCst) {
+                    modal_seen = true;
+                    continue;
+                }
+                // 正在拖窗口边框 / 拖标题栏移动窗口：Windows 的模态尺寸循环占着
+                // UI 线程，画面和日志都照常，只有心跳那条路不转 —— 不是卡死。
+                if drag_hittest::sizing() {
                     modal_seen = true;
                     continue;
                 }
@@ -20782,6 +21441,16 @@ fn apply_deferred_geometry(app: &Rc<RefCell<App>>) {
     // 与无边框钩子安装一并仅在首次（未安装时）执行，避免每帧空转。
     if !drag_hittest::is_installed(hwnd) {
         crate::sys::shell::set_owner_hwnd(hwnd);
+        // 驱动器增删 / U 盘插拔 / 网络位置变化：注册到窗口消息上（见 `shell_notify`）。
+        {
+            let mut a = app.borrow_mut();
+            if a.shell_watch.is_none() {
+                a.shell_watch = crate::sys::shell::watch_drive_changes(
+                    hwnd,
+                    shell_notify::WM_APP_SHELL_CHANGE,
+                );
+            }
+        }
         drag_hittest::install(hwnd);
         // 鼠标侧键 → 后退/前进：同样要真实 HWND（钩子里要拿它比对光标下的窗口）。
         crate::sys::mouse_nav::init(hwnd);
@@ -21024,6 +21693,52 @@ mod renderer_fallback_tests {
             Some(v) => std::env::set_var("APPDATA", v),
             None => std::env::remove_var("APPDATA"),
         }
+    }
+}
+
+#[cfg(test)]
+mod rename_follow_tests {
+    use super::follow_rename_in_set;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    /// 选中集里的旧路径要跟着换成新名字。
+    #[test]
+    fn selection_follows_the_new_name() {
+        let old = PathBuf::from("C:\\dir\\old.txt");
+        let new = PathBuf::from("C:\\dir\\new.txt");
+        let mut sel: HashSet<PathBuf> = [old.clone(), PathBuf::from("C:\\dir\\other.txt")]
+            .into_iter()
+            .collect();
+        assert!(follow_rename_in_set(&mut sel, &old, &new));
+        assert!(sel.contains(&new));
+        assert!(!sel.contains(&old));
+        // 其它条目不受影响。
+        assert_eq!(sel.len(), 2);
+    }
+
+    /// Shell 给的路径大小写不保证一致：宽松比较也要能换上，且换完只留一条。
+    #[test]
+    fn case_difference_still_matches_without_duplicating() {
+        let old = PathBuf::from("C:\\Dir\\Old.TXT");
+        let new = PathBuf::from("C:\\Dir\\Old.TXT.bak");
+        let mut sel: HashSet<PathBuf> = [old.clone()].into_iter().collect();
+        assert!(follow_rename_in_set(&mut sel, &old, &new));
+        assert_eq!(sel.len(), 1);
+        assert!(sel.contains(&new));
+    }
+
+    /// 没选中被改名的条目时什么都不该动。
+    #[test]
+    fn unrelated_rename_leaves_selection_alone() {
+        let mut sel: HashSet<PathBuf> = [PathBuf::from("C:\\dir\\a.txt")].into_iter().collect();
+        let before = sel.clone();
+        assert!(!follow_rename_in_set(
+            &mut sel,
+            &PathBuf::from("C:\\dir\\b.txt"),
+            &PathBuf::from("C:\\dir\\c.txt")
+        ));
+        assert_eq!(sel, before);
     }
 }
 

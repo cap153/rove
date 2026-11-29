@@ -754,6 +754,13 @@ export component FileList inherits Rectangle {
     private property <length> min-list-width: root.view-mode == "list"
         ? 8px + root.w-icon + 140px
         : root.col-end + 8px;
+    /// 横向滚到最右时**右侧保留的空白**（逻辑像素）。
+    ///
+    /// 不给这段空白的话，滚到最右时最后一列直接贴到视口右边缘：那一条正好落在
+    /// 无边框窗口的「边缘缩放」判定带里，想框选却变成双箭头。只在本就需要横向
+    /// 滚动的目录里补，列宽刚好放得下时不补（否则会平白多出滚动条）。
+    private property <length> h-end-slack:
+        root.min-list-width > flick.width ? 40px : 0px;
     private property <length> min-content-x: min(0px, flick.width - flick.content-width);
     private property <length> max-content-x: 0px;
     /// 路径列宽度（可拖拽，会话内有效，不落盘 —— 与其他列一致）。
@@ -1248,7 +1255,9 @@ export component FileList inherits Rectangle {
             interactive: !root.drag-armed;
             content-height: max(root.total-rows * root.row-h, self.height);
             // 横向：图标网格视图宽度严格等于视口自身（自动向下换行），只有详细/列表视图才使用 min-list-width
-            content-width: root.is-icons-view ? self.width : max(root.min-list-width, self.width);
+            content-width: root.is-icons-view
+                ? self.width
+                : max(root.min-list-width + root.h-end-slack, self.width);
 
             // 空白处点击 / 右键 / 框选。
             TouchArea {

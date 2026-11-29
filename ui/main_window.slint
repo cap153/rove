@@ -699,6 +699,10 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
         root.path-editing = true;
     }
 
+    /// 是否有面板正在框选（拖动选择框）。自动刷新要避开这个状态，
+    /// 否则后台一重列，用户刚框出来的选中集就被换掉了。
+    out property <bool> file-selecting: file-list.is-selecting || file-list-right.is-selecting;
+
     /// 拖拽悬停高亮：把命中的目标行索引暴露给 Rust（拖入/拖出悬停时设置）。
     /// 左右两栏各一份：两个 FileList 是独立实例，共用一个属性的话右分屏永远不亮。
     in-out property <int> file-drop-hover-index <=> file-list.drop-hover-index;

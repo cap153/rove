@@ -270,6 +270,177 @@ mod imp {
         run_shell_op(FO_DELETE, from, None, flags, hwnd)
     }
 
+    /// Shell 变更通知的注册句柄（`SHChangeNotifyRegister`）。
+    ///
+    /// 和目录级的 `FindFirstChangeNotification` 互补：那个只看「某个目录里面」，
+    /// 而盘符增删、U 盘插拔、网络位置增删是 **Shell 命名空间**级事件，只有
+    /// `SHChangeNotifyRegister` 会告诉你。注销必须在 `Drop` 里做，否则窗口
+    /// 销毁后 Shell 还会往已失效的 HWND 发消息。
+    pub struct ShellChangeWatch(Vec<u32>);
+
+    impl Drop for ShellChangeWatch {
+        fn drop(&mut self) {
+            for id in self.0.drain(..) {
+                unsafe {
+                    windows_sys::Win32::UI::Shell::SHChangeNotifyDeregister(id);
+                }
+            }
+        }
+    }
+
+    /// 把「驱动器增删 / 介质插拔 / 网络位置变化 / 服务器断连」注册到窗口消息上。
+    ///
+    /// 以桌面为注册根（`fRecursive = TRUE`）：这些事件都发生在命名空间顶层，
+    /// 不需要逐个盘符注册。注册成功后 Shell 会以 `WM_APP + n` 的形式投递，
+    /// 载荷要用 [`read_shell_change`] 解（`SHCNRF_NewDelivery` 模式）。
+    pub fn watch_drive_changes(hwnd: isize, message: u32) -> Option<ShellChangeWatch> {
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::UI::Shell::{
+            SHChangeNotifyEntry, SHChangeNotifyRegister, SHGetSpecialFolderLocation,
+            CSIDL_DESKTOP, SHCNE_DRIVEADD, SHCNE_DRIVEREMOVED, SHCNE_MEDIAINSERTED,
+            SHCNE_MEDIAREMOVED, SHCNE_NETSHARE, SHCNE_NETUNSHARE, SHCNE_RENAMEFOLDER,
+            SHCNE_RENAMEITEM, SHCNE_SERVERDISCONNECT, SHCNE_UPDATEDIR, SHCNE_UPDATEIMAGE,
+            SHCNE_UPDATEITEM, SHCNRF_InterruptLevel, SHCNRF_NewDelivery, SHCNRF_ShellLevel,
+        };
+
+        let mut pidl: *mut windows_sys::Win32::UI::Shell::Common::ITEMIDLIST =
+            std::ptr::null_mut();
+        // CSIDL_DESKTOP（0x0010）：命名空间根。
+        let hr = unsafe { SHGetSpecialFolderLocation(hwnd as _, CSIDL_DESKTOP as i32, &mut pidl) };
+        if hr < 0 || pidl.is_null() {
+            crate::logv!("[shell] 取桌面 PIDL 失败（0x{hr:08X}），盘符变化改由定时探测兜底");
+            return None;
+        }
+        // SHChangeNotifyRegister 会自己复制一份 PIDL，所以这里可以立刻释放。
+        let entries = [SHChangeNotifyEntry { pidl, fRecursive: 1 }];
+        let events = SHCNE_DRIVEADD
+            | SHCNE_DRIVEREMOVED
+            | SHCNE_MEDIAINSERTED
+            | SHCNE_MEDIAREMOVED
+            | SHCNE_NETSHARE
+            | SHCNE_NETUNSHARE
+            | SHCNE_SERVERDISCONNECT
+            | SHCNE_UPDATEDIR
+            | SHCNE_UPDATEITEM
+            | SHCNE_UPDATEIMAGE
+            // 重命名：桌面根 + 递归，收到的是「旧 PIDL + 新 PIDL」成对载荷，
+            // 唯一能**确定**「这个旧路径变成了哪个新路径」的来源（别的通道都只能猜）。
+            | SHCNE_RENAMEITEM
+            | SHCNE_RENAMEFOLDER;
+        let sources = SHCNRF_ShellLevel | SHCNRF_InterruptLevel | SHCNRF_NewDelivery;
+        let id = unsafe {
+            SHChangeNotifyRegister(
+                hwnd as _,
+                sources,
+                events as i32,
+                message,
+                entries.len() as i32,
+                entries.as_ptr(),
+            )
+        };
+        unsafe { CoTaskMemFree(Some(pidl as *const core::ffi::c_void)) };
+        if id == 0 {
+            crate::logv!("[shell] SHChangeNotifyRegister 失败，盘符变化改由定时探测兜底");
+            return None;
+        }
+        crate::logln!("[shell] 已注册驱动器 / 网络位置变更通知 id={id} msg=0x{message:X}");
+        Some(ShellChangeWatch(vec![id]))
+    }
+
+    /// 待处理的「改名」对（旧路径 → 新路径），由 [`take_renames`] 取走。
+    ///
+    /// 上限 64 条：一次选中多文件批量改名也就几十条，超出说明没人消费，
+    /// 与其无限涨不如丢掉最旧的（丢的后果只是那次改名没跟上选中，不影响正确性）。
+    static RENAMES: std::sync::Mutex<Vec<(std::path::PathBuf, std::path::PathBuf)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// 取走并清空待处理的改名对。
+    pub fn take_renames() -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
+        let mut guard = match RENAMES.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        std::mem::take(&mut *guard)
+    }
+
+    /// PIDL → 路径（`SHGetPathFromIDListW`）。失败（虚拟项 / 网络位置）返回 None。
+    ///
+    /// 缓冲给不够时它返回 0，和「这个 PIDL 没有文件系统路径」分不开 —— 所以
+    /// 失败就加长重试一次，直到 `MAX_LONG_PATH` 级别再放弃。
+    unsafe fn pidl_path(
+        pidl: *const windows_sys::Win32::UI::Shell::Common::ITEMIDLIST,
+    ) -> Option<std::path::PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        if pidl.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 260];
+        loop {
+            if windows_sys::Win32::UI::Shell::SHGetPathFromIDListW(pidl, buf.as_mut_ptr()) == 0 {
+                if buf.len() >= 32768 {
+                    return None;
+                }
+                buf.resize(buf.len() * 4, 0);
+                continue;
+            }
+            let len = buf.iter().position(|&c| c == 0)?;
+            return Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
+                &buf[..len],
+            )));
+        }
+    }
+
+    /// 解一条 Shell 变更通知，返回事件码（`SHCNE_*`）。0 = 无法解出。
+    ///
+    /// 重命名事件顺手把「旧路径 → 新路径」放进 [`RENAMES`]：这条通道是唯一
+    /// 能确定新旧对应关系的地方（目录信号只说「变了」，mtime 更是什么都不知道）。
+    ///
+    /// `SHCNRF_NewDelivery` 模式下必须先 `SHChangeNotification_Lock` 取载荷、
+    /// 再 `Unlock`，否则 Shell 的这条通知不会被回收（会一直堆着）。
+    pub fn read_shell_change(wparam: usize, lparam: isize) -> i32 {
+        use windows_sys::Win32::UI::Shell::{
+            SHChangeNotification_Lock, SHChangeNotification_Unlock,
+        };
+        let mut pidls: *mut *mut windows_sys::Win32::UI::Shell::Common::ITEMIDLIST =
+            std::ptr::null_mut();
+        let mut event: i32 = 0;
+        let lock = unsafe {
+            SHChangeNotification_Lock(
+                wparam as *mut core::ffi::c_void,
+                lparam as u32,
+                &mut pidls,
+                &mut event,
+            )
+        };
+        if lock.is_null() {
+            return 0;
+        }
+        // 重命名：载荷是成对的两个 PIDL（旧、新）。
+        if event == windows_sys::Win32::UI::Shell::SHCNE_RENAMEITEM as i32
+            || event == windows_sys::Win32::UI::Shell::SHCNE_RENAMEFOLDER as i32
+        {
+            let pair = unsafe {
+                if pidls.is_null() || (*pidls).is_null() {
+                    None
+                } else {
+                    let old = pidl_path(*pidls);
+                    let new = pidl_path(*pidls.add(1));
+                    old.zip(new)
+                }
+            };
+            if let Some(pair) = pair {
+                if let Ok(mut guard) = RENAMES.lock() {
+                    if guard.len() >= 64 {
+                        guard.remove(0);
+                    }
+                    guard.push(pair);
+                }
+            }
+        }
+        unsafe { SHChangeNotification_Unlock(lock) };
+        event
+    }
+
     /// 用默认程序打开一个文件 / 文件夹 / 脚本。
     ///
     /// 不用 `open` crate：它只检查「powershell 子进程有没有创建成功」，

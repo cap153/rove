@@ -6,7 +6,7 @@ pub mod entry;
 pub mod time;
 pub mod watcher;
 
-pub use watcher::DirWatcher;
+pub use watcher::{DirSignal, DirWatcher, SignalState};
 
 pub use dir::{SortKey, SortState, entry_cmp, sort_entries};
 pub use drives::{
