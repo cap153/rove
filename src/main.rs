@@ -6,6 +6,7 @@
 // 字段一多就会撞上宏展开的默认递归深度上限（默认 128）。
 #![recursion_limit = "512"]
 
+mod about;
 mod app;
 mod config;
 mod daemon;
@@ -13,6 +14,8 @@ mod fs;
 mod ops;
 mod search;
 mod state;
+// 检查新版本（只查 GitHub 正式版，后台静默）。
+mod update;
 // 每个文件夹自己的视图/排序记忆（独立视图和排序开关）。
 mod views;
 // 系统级辅助（原生对话框 / 拖放）。

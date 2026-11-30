@@ -413,6 +413,28 @@ pub const ZH: &[&str] = &[
     "恢复",                 // 397
     // 398 设置页「编辑」动作的说明
     "名称固定；执行路径留空 = 系统默认编辑器；扩展名填了会追加在内置列表之后",
+    // ---- 关于页（399 起）----
+    "关于",               // 399
+    "版本、构建信息、更新日志与开源许可。更新日志由提交历史生成。", // 400
+    "版本",               // 401
+    "构建",               // 402
+    "更新日志",           // 403
+    "当前版本",           // 404
+    "复制",               // 405
+    "已复制到剪贴板",     // 406
+    "开源许可",           // 407
+    "第三方组件",         // 408
+    "新功能",             // 409
+    "新设置",             // 410
+    "改进",               // 411
+    "修复",               // 412
+    "检查更新",           // 413
+    "检查中…",            // 414
+    "已是最新版本",       // 415
+    "发现新版本 {}",      // 416
+    "打开发布页",         // 417
+    "自动检查更新",       // 418
+    "启动后查一次 GitHub 上的正式版；失败不重试，也可以手动检查", // 419
 ];
 
 pub const EN: &[&str] = &[
@@ -815,6 +837,28 @@ pub const EN: &[&str] = &[
     "Couldn't start the editor: {}",
     "Restore",
     "Name is fixed; leave the program empty to use the system default editor; extensions you add are appended to the built-in list",
+    // ---- About page ----
+    "About",              // 399
+    "Version, build, release notes and open-source licenses. Release notes are generated from the commit history.", // 400
+    "Version",            // 401
+    "Build",              // 402
+    "Release notes",      // 403
+    "Current",            // 404
+    "Copy",               // 405
+    "Copied to clipboard", // 406
+    "Licenses",           // 407
+    "Third-party components", // 408
+    "New",                // 409
+    "Setting",            // 410
+    "Improved",           // 411
+    "Fixed",              // 412
+    "Check for updates",  // 413
+    "Checking…",          // 414
+    "You're up to date",  // 415
+    "Version {} is available", // 416
+    "Open release page",  // 417
+    "Check for updates automatically", // 418
+    "Checks GitHub once per launch; no retry on failure, and you can always check manually", // 419
 ];
 
 /// 把设置里的语言选项解析成实际使用的字典。

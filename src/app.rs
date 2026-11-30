@@ -36,7 +36,7 @@ use crate::views::ViewPref;
 
 slint::include_modules!();
 #[path = "i18n.rs"]
-mod i18n;
+pub(crate) mod i18n;
 
 /// 日志等级判定：`ROVE_LOG` 存在即启用普通级；`ROVE_LOG=2|verbose|debug` 才启用详细级。
 pub(crate) fn log_enabled(level: u8) -> bool {
@@ -11687,6 +11687,94 @@ impl App {
         }
     }
 
+    /// 后台查一次 GitHub 上有没有新版本（`manual` = 用户点了「检查更新」）。
+    ///
+    /// 只查一次、不重试、不排队：失败就什么都不说（日志一行）。查到新版本时
+    /// 把地址写进界面的 `update-url`，「打开发布页」按钮直接用它。
+    fn spawn_update_check(&mut self, manual: bool) {
+        use std::sync::atomic::Ordering;
+        if !manual && !self.config.check_updates {
+            return;
+        }
+        // 已有检查在跑就忽略这次点击。
+        if UPDATE_CHECKING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if manual {
+            self.ui.set_update_status(self.tr("检查中…").into());
+        }
+        let ui = self.ui.as_weak();
+        let tr = |key: &str| self.tr(key).to_string();
+        let checking = tr("检查中…");
+        let up_to_date = tr("已是最新版本");
+        let found = tr("发现新版本 {}");
+        std::thread::spawn(move || {
+            let result = crate::update::check();
+            let _ = slint::invoke_from_event_loop(move || {
+                // 无论成败都要放掉「检查中」标记，否则这一会话再也不能手动查。
+                UPDATE_CHECKING.store(false, std::sync::atomic::Ordering::Release);
+                let Some(ui) = ui.upgrade() else { return };
+                match result {
+                    Ok(Some(release)) => {
+                        crate::logln!("[update] 发现新版本 {}", release.version);
+                        ui.set_update_url(release.url.as_str().into());
+                        ui.set_update_available(true);
+                        ui.set_update_status(found.replace("{}", &release.version).into());
+                    }
+                    Ok(None) => {
+                        ui.set_update_url(SharedString::default());
+                        ui.set_update_available(false);
+                        ui.set_update_status(up_to_date.as_str().into());
+                    }
+                    Err(err) => {
+                        // 静默失败：不弹窗，只把「检查中…」擦掉让按钮可再点。
+                        // 上一轮查到的「有新版本」状态保持不动 —— 网络抖一下
+                        // 不该把已经算出来的结果抹掉。
+                        crate::logln!("[update] 检查失败：{err}");
+                        if ui.get_update_status() == checking.as_str() {
+                            ui.set_update_status(SharedString::default());
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    /// 关于页：版本 / 构建号 / 更新日志 / 第三方组件 / 许可全文。
+    fn sync_about_page(&self) {
+        use crate::about;
+        self.ui.set_about_version(about::VERSION.into());
+        self.ui.set_about_build(about::build_id().into());
+        let lang = self.config.language.as_str();
+        let notes: Vec<crate::app::AboutNote> = about::notes()
+            .into_iter()
+            .map(|note| crate::app::AboutNote {
+                version: note.version.into(),
+                current: note.current,
+                items: ModelRc::new(VecModel::from(
+                    note.items
+                        .into_iter()
+                        .map(|item| crate::app::AboutItem {
+                            badge: item.badge(lang).into(),
+                            text: item.text.into(),
+                        })
+                        .collect::<Vec<_>>(),
+                )),
+            })
+            .collect();
+        self.ui.set_about_notes(ModelRc::new(VecModel::from(notes)));
+        let components: Vec<crate::app::AboutComponent> = about::components(lang)
+            .into_iter()
+            .map(|(name, license)| crate::app::AboutComponent {
+                name: name.into(),
+                license: license.into(),
+            })
+            .collect();
+        self.ui
+            .set_about_components(ModelRc::new(VecModel::from(components)));
+        self.ui.set_about_license(about::license_text().into());
+    }
+
     /// 同步设置页数据到 UI。
     fn sync_settings(&self) {
         use crate::state::{SettingsSubpage, TabKind};
@@ -11719,6 +11807,11 @@ impl App {
                 label: tr("快捷键"),
                 selected: current == SettingsSubpage::Shortcuts,
             },
+            SettingsNavItem {
+                id: "about".into(),
+                label: tr("关于"),
+                selected: current == SettingsSubpage::About,
+            },
         ];
         self.ui.set_settings_nav_items(ModelRc::new(VecModel::from(nav_items)));
         // 向设置页「通用」开关灌入当前状态。
@@ -11726,6 +11819,7 @@ impl App {
         self.ui.set_auto_edit_path_on_new_tab(self.config.auto_edit_path_on_new_tab);
         // 「低内存模式」：关到托盘时是否释放索引 / 清空工作集。
         self.ui.set_low_memory_mode(self.config.low_memory_mode);
+        self.ui.set_check_updates(self.config.check_updates);
         self.ui.set_explorer_takeover(self.config.explorer_takeover);
         self.ui.set_system_menu(self.config.system_menu);
         self.ui.set_archive_tool_index(self.archive_tool_index());
@@ -11750,11 +11844,20 @@ impl App {
                 "点击按键芯片即可录制新快捷键；修改会自动保存，支持单项或全部恢复默认。",
                 false,
             ),
+            SettingsSubpage::About => (
+                "关于",
+                "版本、更新日志与开源许可。",
+                false,
+            ),
         };
         // 标题与导航文案走同一份字典，保证与 Slint 里 I18n.strings 的比较一致。
         self.ui.set_settings_page_title(tr(title));
         self.ui.set_settings_page_desc(tr(desc));
         self.ui.set_settings_show_add(show_add);
+        // 关于页内容：只在这一页才灌（更新日志要解析，进了别的页不白算）。
+        if current == SettingsSubpage::About {
+            self.sync_about_page();
+        }
 
         // 隐藏的系统右键菜单项关键词。
         // 注意：不能放进 sync_search_stats —— 那个函数只在「搜索与索引」子页才跑，
@@ -18810,6 +18913,62 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
                 .open_settings_tab(crate::state::SettingsSubpage::General, false);
         });
     }
+    // 「自动检查更新」开关：关掉后启动时不再查，「检查更新」按钮仍可用。
+    {
+        let app = Rc::downgrade(app);
+        upgrade().on_check_updates_toggled(move |enabled| {
+            let Some(app) = app.upgrade() else { return };
+            let mut app = app.borrow_mut();
+            app.config.check_updates = enabled;
+            app.config.save();
+            logln!("[update] 自动检查更新 = {enabled}");
+        });
+    }
+
+    // 「检查更新」按钮：手动查一次（后台线程，UI 不等）。
+    {
+        let app = Rc::downgrade(app);
+        upgrade().on_check_update_clicked(move || {
+            let Some(app) = app.upgrade() else { return };
+            app.borrow_mut().spawn_update_check(true);
+        });
+    }
+
+    // 「打开发布页」：系统浏览器打开 Release 页面。
+    {
+        let app = Rc::downgrade(app);
+        upgrade().on_open_release_clicked(move || {
+            let Some(app) = app.upgrade() else { return };
+            let url = app.borrow().ui.get_update_url().to_string();
+            if url.is_empty() {
+                return;
+            }
+            if let Err(err) = crate::sys::shell::open_url(&url) {
+                logln!("[update] 打开发布页失败：{err}");
+            }
+        });
+    }
+
+    // 关于页「复制」：把版本 + 更新日志 + 许可全文写成纯文本塞剪贴板。
+    {
+        let app = Rc::downgrade(app);
+        upgrade().on_about_copy_clicked(move || {
+            let Some(app) = app.upgrade() else { return };
+            let text = {
+                let app = app.borrow();
+                crate::about::clipboard_text(&app.config.language)
+            };
+            match ops::clipboard::set_text(&text) {
+                Ok(()) => {
+                    let app = app.borrow();
+                    let message = app.tr("已复制到剪贴板").to_string();
+                    app.set_status_job(message);
+                }
+                Err(err) => logln!("[about] 复制失败：{err}"),
+            }
+        });
+    }
+
     {
         let app = Rc::downgrade(app);
         upgrade().on_settings_nav_changed(move |id| {
@@ -18819,6 +18978,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
                 "search" => crate::state::SettingsSubpage::SearchAndIndex,
                 "context" => crate::state::SettingsSubpage::ContextMenu,
                 "shortcuts" => crate::state::SettingsSubpage::Shortcuts,
+                "about" => crate::state::SettingsSubpage::About,
                 _ => crate::state::SettingsSubpage::General,
             };
             app.state.active_mut().settings_subpage = subpage;
@@ -20823,6 +20983,11 @@ static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 
 /// 会话是否存在。给看门狗用：`SESSION` 是 thread_local，从别的线程读永远是空。
 static SESSION_ALIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 更新检查是否在跑。用原子量而不是 App 字段：检查跑在后台线程，回收这个标记
+/// 又要回 UI 线程去碰 App —— 那会儿 App 正被借用就会静默丢标记，之后手动「检查
+/// 更新」再也点不动。原子量没有这个问题。
+static UPDATE_CHECKING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// 会话销毁从哪一刻开始的（毫秒时间戳，0 = 没在销毁）。卡住时看门狗靠它判死。
 static CLOSING_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -21839,6 +22004,30 @@ pub fn run() {
     // 菜单一弹就会冻住整个 Slint 事件循环（见 tray::spawn 的注释）。
     #[cfg(windows)]
     crate::tray::spawn();
+
+    // 启动 10 秒后查一次新版本（后台线程；失败静默、不重试）。
+    // 放在心跳之前只是为了就近，跟换页/布局无关。
+    {
+        let enabled = SESSION.with(|slot| {
+            let app = slot.borrow();
+            app.as_ref()
+                .and_then(|app| app.try_borrow().ok().map(|app| app.config.check_updates))
+                .unwrap_or(false)
+        });
+        if enabled {
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                let _ = slint::invoke_from_event_loop(|| {
+                    let session = SESSION.with(|slot| slot.borrow().clone());
+                    if let Some(app) = session {
+                        if let Ok(mut app) = app.try_borrow_mut() {
+                            app.spawn_update_check(false);
+                        }
+                    }
+                });
+            });
+        }
+    }
 
     // UI 卡死留证据：心跳 + 看门狗（先装定时器再装看门狗）。
     install_ui_heartbeat();

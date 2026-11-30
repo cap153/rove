@@ -13,6 +13,7 @@ pub enum SettingsSubpage {
     SearchAndIndex,
     ContextMenu,
     Shortcuts,
+    About,
 }
 
 impl Default for SettingsSubpage {
@@ -894,6 +895,7 @@ impl TabState {
                 SettingsSubpage::SearchAndIndex => "搜索与索引".to_string(),
                 SettingsSubpage::ContextMenu => "本地右键菜单".to_string(),
                 SettingsSubpage::Shortcuts => "快捷键".to_string(),
+                SettingsSubpage::About => "关于".to_string(),
             };
         }
         match &self.panes[self.active_pane].path {

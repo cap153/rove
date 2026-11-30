@@ -1,0 +1,280 @@
+//! 检查 GitHub 上有没有新版本（只查正式版，不看 RC / 预览版）。
+//!
+//! 只做「发现 → 提示 → 点开浏览器」这一档：不下载、不替换、不重试。
+//! 调用方负责放到后台线程里跑（这里的函数是阻塞的），失败静默。
+//!
+//! 网络走 WinHTTP（系统代理自动生效，不引第三方 HTTP 库），请求：
+//! `GET https://api.github.com/repos/cap153/rove/releases`。
+
+use std::ffi::c_void;
+
+use windows_sys::Win32::Foundation::BOOL;
+use windows_sys::Win32::Networking::WinHttp::{
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE,
+};
+
+/// 仓库坐标（改仓库名时只动这里）。
+const OWNER_REPO: &str = "cap153/rove";
+/// 超时（毫秒）：连上/发/收都用 5 秒，失败就算了 —— 后台静默，不值得等待。
+const TIMEOUT_MS: i32 = 5_000;
+
+/// 新版本信息。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Release {
+    /// 去掉 `v` 前缀的版本号，例如 `0.1.6`。
+    pub version: String,
+    /// Release 网页地址（点「打开发布页」用）。
+    pub url: String,
+}
+
+/// 查一次。`Ok(None)` = 已是最新（或没有正式版发布）；`Err` = 网络/解析失败。
+pub fn check() -> Result<Option<Release>, String> {
+    let body = get(&format!("/repos/{OWNER_REPO}/releases?per_page=20"))?;
+    newest_than(&body, crate::about::VERSION)
+}
+
+/// 从 GitHub 的 releases JSON 里挑出「比当前版本新的最新正式版」。
+///
+/// 单独拆出来是为了能脱离网络做单元测试。
+fn newest_than(json: &str, current: &str) -> Result<Option<Release>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|err| format!("解析 Release 列表失败：{err}"))?;
+    let list = value.as_array().ok_or("Release 列表不是数组")?;
+    let mut best: Option<Release> = None;
+    for item in list {
+        // 草稿和预览版一律跳过（用户只要正式版）。
+        if item["draft"].as_bool().unwrap_or(false) || item["prerelease"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let Some(tag) = item["tag_name"].as_str() else { continue };
+        let version = tag.trim().trim_start_matches(['v', 'V']).to_string();
+        if !is_version(&version) {
+            continue;
+        }
+        // 只有比当前版本新才考虑。
+        if compare_versions(&version, current) != std::cmp::Ordering::Greater {
+            continue;
+        }
+        let url = item["html_url"].as_str().unwrap_or_default().to_string();
+        match &best {
+            Some(existing) if compare_versions(&version, &existing.version) != std::cmp::Ordering::Greater => {}
+            _ => best = Some(Release { version, url }),
+        }
+    }
+    Ok(best)
+}
+
+/// 版本号 `X.Y.Z` 或 `X.Y.Z-预发布`（与 `build.rs` 的规则保持一致）。
+fn is_version(text: &str) -> bool {
+    let (core, pre) = match text.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (text, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    let core_ok = parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    let pre_ok = pre.is_none_or(|p| {
+        !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    });
+    core_ok && pre_ok
+}
+
+/// 版本比较：先比 `X.Y.Z`，正式版大于同号预览版，`rc.2` 大于 `rc.1`。
+fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    fn core(v: &str) -> Vec<u32> {
+        v.split('-')
+            .next()
+            .unwrap_or(v)
+            .split('.')
+            .map(|p| p.parse().unwrap_or(0))
+            .collect()
+    }
+    fn pre(v: &str) -> Option<String> {
+        v.split_once('-').map(|(_, pre)| pre.to_string())
+    }
+    match core(a).cmp(&core(b)) {
+        std::cmp::Ordering::Equal => {}
+        other => return other,
+    }
+    match (pre(a), pre(b)) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(a), Some(b)) => {
+            let segments = |v: &str| -> Vec<String> { v.split('.').map(str::to_string).collect() };
+            let (a, b) = (segments(&a), segments(&b));
+            for (x, y) in a.iter().zip(b.iter()) {
+                let ord = match (x.parse::<u32>(), y.parse::<u32>()) {
+                    (Ok(x), Ok(y)) => x.cmp(&y),
+                    _ => x.cmp(y),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            a.len().cmp(&b.len())
+        }
+    }
+}
+
+/// 一次 HTTPS GET，返回响应体。非 200 算失败（GitHub 限流是 403/429）。
+fn get(path: &str) -> Result<String, String> {
+    let agent = wide(&format!("Rove/{}", crate::about::VERSION));
+    let host = wide("api.github.com");
+    let object = wide(path);
+    let verb = wide("GET");
+    let headers = wide("Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n");
+
+    unsafe {
+        let session = WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        );
+        if session.is_null() {
+            return Err("WinHttpOpen 失败".into());
+        }
+        let _ = WinHttpSetTimeouts(session, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS);
+        let connect = WinHttpConnect(session, host.as_ptr(), 443, 0);
+        if connect.is_null() {
+            WinHttpCloseHandle(session);
+            return Err("WinHttpConnect 失败".into());
+        }
+        let request = WinHttpOpenRequest(
+            connect,
+            verb.as_ptr(),
+            object.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        if request.is_null() {
+            WinHttpCloseHandle(connect);
+            WinHttpCloseHandle(session);
+            return Err("WinHttpOpenRequest 失败".into());
+        }
+        let result = (|| -> Result<String, String> {
+            // GitHub 要求带 User-Agent（上面的 agent 已经带了），Accept 指定 v3 JSON。
+            if WinHttpSendRequest(
+                request,
+                headers.as_ptr(),
+                (headers.len() - 1) as u32,
+                std::ptr::null(),
+                0,
+                0,
+                0,
+            ) == 0
+            {
+                return Err("WinHttpSendRequest 失败".into());
+            }
+            if WinHttpReceiveResponse(request, std::ptr::null_mut()) == 0 {
+                return Err("WinHttpReceiveResponse 失败".into());
+            }
+            let mut status: u32 = 0;
+            let mut len = std::mem::size_of::<u32>() as u32;
+            let ok: BOOL = WinHttpQueryHeaders(
+                request,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                std::ptr::null(),
+                &mut status as *mut u32 as *mut c_void,
+                &mut len,
+                std::ptr::null_mut(),
+            );
+            if ok == 0 {
+                return Err("读不到 HTTP 状态码".into());
+            }
+            if status != 200 {
+                return Err(format!("GitHub 返回 HTTP {status}"));
+            }
+            let mut body: Vec<u8> = Vec::new();
+            loop {
+                let mut chunk = [0u8; 4096];
+                let mut read: u32 = 0;
+                if WinHttpReadData(
+                    request,
+                    chunk.as_mut_ptr() as *mut c_void,
+                    chunk.len() as u32,
+                    &mut read,
+                ) == 0
+                {
+                    return Err("WinHttpReadData 失败".into());
+                }
+                if read == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..read as usize]);
+                // 正常响应几十 KB，给个硬上限防止内存被灌爆。
+                if body.len() > 4 * 1024 * 1024 {
+                    return Err("响应过大".into());
+                }
+            }
+            String::from_utf8(body).map_err(|_| "响应不是 UTF-8".into())
+        })();
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connect);
+        WinHttpCloseHandle(session);
+        result
+    }
+}
+
+/// `&str` → UTF-16 + NUL（Win32 的 PCWSTR）。
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn json(entries: &str) -> String {
+        format!("[{entries}]")
+    }
+
+    #[test]
+    fn picks_newer_stable_release() {
+        let body = json(
+            r#"{"tag_name":"v0.1.7","prerelease":false,"draft":false,"html_url":"https://x/0.1.7"},
+               {"tag_name":"v0.1.6","prerelease":false,"draft":false,"html_url":"https://x/0.1.6"}"#,
+        );
+        let found = newest_than(&body, "0.1.5").unwrap().unwrap();
+        assert_eq!(found.version, "0.1.7");
+        assert_eq!(found.url, "https://x/0.1.7");
+    }
+
+    #[test]
+    fn ignores_prerelease_draft_and_older() {
+        let body = json(
+            r#"{"tag_name":"v0.2.0-rc.1","prerelease":true,"draft":false,"html_url":"u1"},
+               {"tag_name":"v0.1.9","prerelease":false,"draft":true,"html_url":"u2"},
+               {"tag_name":"v0.1.5","prerelease":false,"draft":false,"html_url":"u3"}"#,
+        );
+        assert_eq!(newest_than(&body, "0.1.5").unwrap(), None);
+    }
+
+    #[test]
+    fn release_beats_same_number_prerelease() {
+        // 当前是 0.1.6-rc.2，远端 0.1.6 正式版应该算更新。
+        let body = json(r#"{"tag_name":"v0.1.6","prerelease":false,"draft":false,"html_url":"u"}"#);
+        let found = newest_than(&body, "0.1.6-rc.2").unwrap().unwrap();
+        assert_eq!(found.version, "0.1.6");
+    }
+
+    #[test]
+    fn version_rules_match_build_script() {
+        assert!(is_version("0.1.6"));
+        assert!(is_version("0.1.6-rc.1"));
+        assert!(!is_version("0.1"));
+        assert!(!is_version("v0.1.6"));
+        assert_eq!(compare_versions("0.1.10", "0.1.9"), std::cmp::Ordering::Greater);
+        assert_eq!(compare_versions("0.1.6-rc.2", "0.1.6-rc.10"), std::cmp::Ordering::Less);
+        assert_eq!(compare_versions("0.1.6", "0.1.6-rc.1"), std::cmp::Ordering::Greater);
+    }
+}

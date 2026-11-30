@@ -2,7 +2,7 @@ import { I18n } from "i18n.slint";
 // 设置页面（独立标签页）。
 // 目前实现：左侧子导航 + 右侧「本地右键菜单」分组管理。
 
-import { Theme, SettingsNavItem, SettingsActionGroup, SettingsActionItem, SettingsShortcutGroup, SettingsShortcutItem, SettingsDriveItem, IconClose, MenuHideBlur } from "common.slint";
+import { Theme, SettingsNavItem, SettingsActionGroup, SettingsActionItem, SettingsShortcutGroup, SettingsShortcutItem, SettingsDriveItem, AboutNote, AboutComponent, IconClose, MenuHideBlur } from "common.slint";
 import { SingleLineEdit } from "single_line_edit.slint";
 
 component Toggle inherits Rectangle {
@@ -587,6 +587,23 @@ export component SettingsPage inherits Rectangle {
     callback shortcut_remove_alternate_clicked(string, int); // id, slot
     callback shortcut_reset_all_clicked();
     // 当前子页的标题 / 描述 / 是否显示「新增动作」入口。
+    /// 「自动检查更新」开关（config.check_updates，默认开）。
+    in-out property <bool> check-updates: true;
+    callback check_updates_toggled(bool);
+    /// 更新检查状态文案（空 = 还没查过）+ 是否发现新版本。
+    in property <string> update-status: "";
+    in property <bool> update-available: false;
+    callback check_update_clicked();
+    callback open_release_clicked();
+
+    /// ---- 关于页 ----
+    in property <string> about-version: "";
+    in property <string> about-build: "";
+    in property <[AboutNote]> about-notes: [];
+    in property <[AboutComponent]> about-components: [];
+    in property <string> about-license: "";
+    /// 「复制」按钮：把整页文本（版本 + 更新日志 + 许可）塞剪贴板。
+    callback about_copy_clicked();
     in property <string> page-title: I18n.strings[59];
     in property <string> page-desc: I18n.strings[44];
     in property <bool> show-add: true;
@@ -831,6 +848,8 @@ export component SettingsPage inherits Rectangle {
                         }
                     }
 
+                    // 关于页的「复制」按钮：把版本 + 更新日志 + 许可全文写进剪贴板
+                    // （报问题时直接粘给别人）。
                     // 快捷键页面的「全部恢复默认」按钮
                     if (root.page-title == I18n.strings[45]) : Rectangle {
                         width: 104px;
@@ -859,6 +878,8 @@ export component SettingsPage inherits Rectangle {
                 }
             }
 
+            // 注意 `horizontal-stretch: 1`：没有它，长描述按「不换行的首选宽度」
+            // 撑开整个内容布局，卡片会被一起推到窗口右边界外（右侧被裁掉）。
             HorizontalLayout {
                 padding-right: 24px;
                 Text {
@@ -866,6 +887,7 @@ export component SettingsPage inherits Rectangle {
                     color: Theme.text-secondary;
                     font-size: 12px;
                     wrap: word-wrap;
+                    horizontal-stretch: 1;
                 }
             }
 
@@ -1096,6 +1118,62 @@ export component SettingsPage inherits Rectangle {
                                 toggled => {
                                     root.show-hidden = !root.show-hidden;
                                     root.show_hidden_toggled(root.show-hidden);
+                                }
+                            }
+                        }
+                    }
+
+                    // 自动检查更新：启动后查一次 GitHub 正式版（失败不重试）。
+                    Rectangle {
+                        width: 100%;
+                        background: (!Theme.dark && gen-update-ta.has-hover) ? Theme.bg-hover : Theme.bg-popup;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: (Theme.dark && gen-update-ta.has-hover) ? Theme.accent.transparentize(0.45) : Theme.border;
+                        animate background, border-color { duration: 100ms; easing: ease-out; }
+                        height: 58px;
+
+                        gen-update-ta := TouchArea {
+                            width: 100%;
+                            height: 100%;
+                            clicked => {
+                                root.check-updates = !root.check-updates;
+                                root.check_updates_toggled(root.check-updates);
+                            }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            spacing: 12px;
+
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 2px;
+                                horizontal-stretch: 1;
+
+                                Text {
+                                    text: I18n.strings[418];
+                                    // 开启时标题走主题色（暗紫 / 亮绿），关闭时常规正文色。
+                                    color: root.check-updates ? Theme.accent : Theme.text-primary;
+                                    font-size: 13px;
+                                    font-weight: 500;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: I18n.strings[419];
+                                    color: Theme.text-secondary;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+
+                            Toggle {
+                                y: (parent.height - self.height) / 2;
+                                checked: root.check-updates;
+                                toggled => {
+                                    root.check-updates = !root.check-updates;
+                                    root.check_updates_toggled(root.check-updates);
                                 }
                             }
                         }
@@ -2542,6 +2620,203 @@ export component SettingsPage inherits Rectangle {
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            // ---- 子页：关于 ----
+            if (root.page-title == I18n.strings[399]) : SettingsScrollContainer {
+                content-height: about-layout.preferred-height + 28px;
+
+                about-layout := VerticalLayout {
+                    width: 100%;
+                    padding-top: 4px;
+                    padding-right: 24px;
+                    padding-bottom: 24px;
+                    spacing: 10px;
+                    alignment: start;
+
+                    // 版本行
+                    Text {
+                        text: I18n.strings[401] + " " + root.about-version + "    " + I18n.strings[402] + " " + root.about-build;
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
+
+                    // 按钮行：「检查更新」（查到新版本时变成「打开发布页」）在左，「复制」在右。
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        upd-btn := Rectangle {
+                            // 宽度跟着文案走：「Open release page」比「检查更新」长得多，
+                            // 写死宽度会把英文截断。
+                            width: max(84px, upd-txt.preferred-width + 22px);
+                            height: 26px;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: root.update-available ? Theme.accent.transparentize(0.45) : Theme.border;
+                            background: upd-ta.has-hover ? Theme.bg-hover : Theme.bg-input;
+
+                            upd-txt := Text {
+                                text: root.update-available ? I18n.strings[417] : I18n.strings[413];
+                                color: root.update-available ? Theme.accent : Theme.text-primary;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                width: 100%;
+                                height: 100%;
+                            }
+
+                            upd-ta := TouchArea {
+                                width: 100%;
+                                height: 100%;
+                                clicked => {
+                                    if (root.update-available) {
+                                        root.open_release_clicked();
+                                    } else {
+                                        root.check_update_clicked();
+                                    }
+                                }
+                            }
+                        }
+
+                        copy-btn := Rectangle {
+                            width: 72px;
+                            height: 26px;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: copy-ta.has-hover ? Theme.bg-hover : Theme.bg-input;
+
+                            Text {
+                                text: I18n.strings[405];
+                                color: Theme.text-primary;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                width: 100%;
+                                height: 100%;
+                            }
+
+                            copy-ta := TouchArea {
+                                width: 100%;
+                                height: 100%;
+                                clicked => { root.about_copy_clicked(); }
+                            }
+                        }
+                    }
+
+                    // 更新状态（查到新版本 / 已是最新 / 检查中）
+                    if (root.update-status != "") : Text {
+                        text: root.update-status;
+                        color: root.update-available ? Theme.accent : Theme.text-secondary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
+
+                    // 更新日志
+                    Text {
+                        text: I18n.strings[403];
+                        color: Theme.text-primary;
+                        font-size: 13px;
+                        font-weight: 600;
+                    }
+
+                    for note in root.about-notes : VerticalLayout {
+                        width: 100%;
+                        spacing: 4px;
+
+                        Text {
+                            text: "v" + note.version + (note.current ? "  ·  " + I18n.strings[404] : "");
+                            color: note.current ? Theme.accent : Theme.text-primary;
+                            font-size: 12.5px;
+                            font-weight: 600;
+                        }
+
+                        for item in note.items : HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+
+                            if (item.badge != "") : Rectangle {
+                                width: badge-txt.preferred-width + 12px;
+                                height: 17px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 4px;
+                                background: item.badge == I18n.strings[409]
+                                    ? Theme.accent.transparentize(0.84)
+                                    : (item.badge == I18n.strings[410]
+                                        ? #3E7BC4.transparentize(0.82)
+                                        : (item.badge == I18n.strings[412]
+                                            ? #D9694E.transparentize(0.84)
+                                            : Theme.text-secondary.transparentize(0.85)));
+                                badge-txt := Text {
+                                    text: item.badge;
+                                    color: item.badge == I18n.strings[409]
+                                        ? Theme.accent
+                                        : (item.badge == I18n.strings[410]
+                                            ? #3E7BC4
+                                            : (item.badge == I18n.strings[412] ? #D9694E : Theme.text-secondary));
+                                    font-size: 10px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    width: 100%;
+                                    height: 100%;
+                                }
+                            }
+
+                            item-text := Text {
+                                text: item.text;
+                                color: Theme.text-primary;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+
+                    // 第三方组件
+                    Text {
+                        text: I18n.strings[408];
+                        color: Theme.text-primary;
+                        font-size: 13px;
+                        font-weight: 600;
+                    }
+
+                    for comp in root.about-components : HorizontalLayout {
+                        spacing: 12px;
+                        Text {
+                            text: comp.name;
+                            width: 120px;
+                            color: Theme.text-primary;
+                            font-size: 12px;
+                        }
+                        Text {
+                            text: comp.license;
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                        }
+                    }
+
+                    // 开源许可
+                    Text {
+                        text: I18n.strings[407];
+                        color: Theme.text-primary;
+                        font-size: 13px;
+                        font-weight: 600;
+                    }
+
+                    Text {
+                        text: root.about-license;
+                        color: Theme.text-secondary;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
                     }
                 }
             }

@@ -178,7 +178,20 @@ To force the GPU instead, use `set SLINT_BACKEND=winit-femtovg`.
 
 ## License
 
-MIT
+GPL-3.0-only — the full text is in [LICENSE](LICENSE).
+
+Rove builds its interface with [Slint](https://slint.dev/), which is dual-licensed under
+`GPL-3.0-only` or a commercial license. This project takes the GPL-3.0 option, so
+**distributing a compiled Rove means shipping the source along with it** (also under
+GPL-3.0). If the GPL does not work for you, buy a commercial Slint license and relicense.
+
+Bundled third-party components:
+
+| Component | License |
+|---|---|
+| [Slint](https://slint.dev/) | GPL-3.0-only / commercial |
+| [Lucide](https://lucide.dev/) icons | ISC (partly derived from Feather, MIT), see `assets/menu-icons/LICENSE.txt` |
+| [windows-rs](https://github.com/microsoft/windows-rs) | MIT / Apache-2.0 |
 
 ## References & Credits
 

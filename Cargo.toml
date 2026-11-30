@@ -1,8 +1,9 @@
 [package]
 name = "rove"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 description = "Rove — 极速响应、极低内存的 Windows 文件管理器 (Rust + Slint)"
+license = "GPL-3.0-only"
 
 # 可选的 Skia 渲染器（Windows 上优先 Direct3D 12）。
 #
@@ -114,6 +115,8 @@ windows-sys = { version = "0.59", features = [
     # GetLocalTime：诊断日志本地时间戳。
     "Win32_System_SystemInformation",
     "Win32_System_Time",
+    # WinHTTP：检查 GitHub 上有没有新版本（设置页「关于 → 检查更新」）。
+    "Win32_Networking_WinHttp",
     "Win32_System_Pipes",
     "Win32_System_IO",
     "Win32_Storage_FileSystem",

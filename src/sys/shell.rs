@@ -617,6 +617,35 @@ mod imp {
         Err(describe_shell_error(code))
     }
 
+    /// 用系统默认浏览器打开一个 URL（更新提示的「打开发布页」）。
+    ///
+    /// 不能拿 [`shell_open`] 凑：那是按**文件路径**处理的，会去算所在目录当工作
+    /// 目录，`https://…` 的 parent 是 `https:/host`，Shell 直接报错。
+    pub fn open_url(url: &str) -> Result<(), String> {
+        use windows_sys::Win32::UI::Shell::{
+            ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return Err(format!("不是 http(s) 地址：{url}"));
+        }
+        let mut file: Vec<u16> = url.encode_utf16().chain([0]).collect();
+        let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
+        let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        info.hwnd = owner_hwnd(0);
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_mut_ptr();
+        info.nShow = SW_SHOWNORMAL;
+        if unsafe { ShellExecuteExW(&mut info) } != 0 {
+            return Ok(());
+        }
+        let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        Err(describe_shell_error(code))
+    }
+
     /// 拖拽时认作「程序」的扩展名：`.exe .com .bat .cmd`。
     ///
     /// `.lnk` 不在这里：它是壳，得先解出目标再看（见 [`shortcut_launch_info`]）。

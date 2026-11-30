@@ -1,7 +1,7 @@
 import { I18n } from "i18n.slint";
 // 让根组件把全局导出给 Rust（否则 include_modules! 不会生成公开类型）。
 export { I18n } from "i18n.slint";
-import { Theme, FileRow, GridLine, TabInfo, SidebarItem, StagingItem, BreadcrumbSegment, IconClose, SettingsNavItem, SettingsActionGroup, SettingsShortcutGroup, SettingsDriveItem, TypeFilterItem } from "common.slint";
+import { Theme, FileRow, GridLine, TabInfo, SidebarItem, StagingItem, BreadcrumbSegment, IconClose, SettingsNavItem, SettingsActionGroup, SettingsShortcutGroup, SettingsDriveItem, TypeFilterItem, AboutNote, AboutComponent } from "common.slint";
 import { TabBar } from "tab_bar.slint";
 import { Sidebar } from "sidebar.slint";
 import { FileList } from "file_list.slint";
@@ -114,6 +114,21 @@ export component MainWindow inherits Window {
     callback settings_shortcut_remove_alternate(string, int);
     callback settings_shortcut_reset_all();
     // 设置页子页标题 / 描述 / 新增入口 / 内容高度。
+    // 关于页的内容（版本 / 构建号 / 更新日志 / 第三方组件 / 许可全文）。
+    in-out property <bool> check-updates: true;
+    callback check_updates_toggled(bool);
+    in-out property <string> update-status: "";
+    in-out property <bool> update-available: false;
+    // 发现新版本时的 Release 页地址（「打开发布页」用，Rust 侧读回）。
+    in-out property <string> update-url: "";
+    callback check_update_clicked();
+    callback open_release_clicked();
+    in-out property <string> about-version: "";
+    in-out property <string> about-build: "";
+    in-out property <[AboutNote]> about-notes: [];
+    in-out property <[AboutComponent]> about-components: [];
+    in-out property <string> about-license: "";
+    callback about_copy_clicked();
     in-out property <string> settings-page-title: I18n.strings[59];
     in-out property <string> settings-page-desc: "";
     in-out property <bool> settings-show-add: true;
@@ -1744,6 +1759,18 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     shortcut_add_alternate_clicked(id) => { root.settings_shortcut_add_alternate(id); }
                     shortcut_remove_alternate_clicked(id, slot) => { root.settings_shortcut_remove_alternate(id, slot); }
                     shortcut_reset_all_clicked() => { root.settings_shortcut_reset_all(); }
+                    check-updates: root.check-updates;
+                    check_updates_toggled(v) => { root.check_updates_toggled(v); }
+                    update-status: root.update-status;
+                    update-available: root.update-available;
+                    check_update_clicked() => { root.check_update_clicked(); }
+                    open_release_clicked() => { root.open_release_clicked(); }
+                    about-version: root.about-version;
+                    about-build: root.about-build;
+                    about-notes: root.about-notes;
+                    about-components: root.about-components;
+                    about-license: root.about-license;
+                    about_copy_clicked => { root.about_copy_clicked(); }
                     page-title: root.settings-page-title;
                     page-desc: root.settings-page-desc;
                     show-add: root.settings-show-add;

@@ -217,6 +217,11 @@ pub struct Config {
     /// 关掉 = 旧行为：不清内存，首帧最快。
     pub low_memory_mode: bool,
 
+    /// 启动后是否自动检查 GitHub 上有没有新版本（默认 `true`）。
+    ///
+    /// 只查一次、失败不重试、不发任何本机信息；关掉后「关于」页的手动按钮仍可用。
+    pub check_updates: bool,
+
     /// 是否用 GPU（硬件）渲染。默认 `true`；关掉走软件渲染（CPU）。
     ///
     /// 改了要重启才生效（渲染后端在创建窗口之前就定下了）。
@@ -410,6 +415,7 @@ impl Default for Config {
             archive_tool: "winrar".into(),
             system_menu: false,
             low_memory_mode: true,
+            check_updates: true,
             hardware_renderer: true,
             independent_view: false,
         }
@@ -674,6 +680,9 @@ impl Config {
         // 硬件渲染：缺省开启（GPU）；关掉走软件渲染（CPU）。
         if let Some(lm) = json.get("low_memory_mode").and_then(|v| v.as_bool()) {
             config.low_memory_mode = lm;
+        }
+        if let Some(cu) = json.get("check_updates").and_then(|v| v.as_bool()) {
+            config.check_updates = cu;
         }
         if let Some(hr) = json.get("hardware_renderer").and_then(|v| v.as_bool()) {
             config.hardware_renderer = hr;
@@ -942,6 +951,7 @@ impl Config {
             "archive_tool": self.archive_tool,
             // 硬件渲染开关（关 = 软件渲染），下次启动才生效。
             "low_memory_mode": self.low_memory_mode,
+            "check_updates": self.check_updates,
             "hardware_renderer": self.hardware_renderer,
             "independent_view": self.independent_view,
         })
@@ -1021,6 +1031,16 @@ mod tests {
     /// 低内存模式默认开启（= 关窗时释放索引/工作集）。老配置里没有这个键时
     /// 也必须落到 `true`，否则升级上来的用户会莫名其妙回到「常驻 ~100 MB」。
     #[test]
+    /// 检查更新默认开，且关掉后能落盘。
+    #[test]
+    fn check_updates_defaults_on() {
+        assert!(Config::default().check_updates);
+        assert_eq!(Config::default().save_json()["check_updates"], true);
+        let mut c = Config::default();
+        c.check_updates = false;
+        assert_eq!(c.save_json()["check_updates"], false);
+    }
+
     fn low_memory_mode_defaults_on() {
         assert!(Config::default().low_memory_mode);
         assert_eq!(Config::default().save_json()["low_memory_mode"], true);

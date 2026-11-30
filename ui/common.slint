@@ -69,6 +69,25 @@ export struct TabInfo {
 }
 
 // 设置页左侧导航项。
+// 关于页：一条更新日志（badge 为空 = 不画类型徽章）。
+export struct AboutItem {
+    badge: string,
+    text: string,
+}
+
+// 关于页：一个版本的更新日志。
+export struct AboutNote {
+    version: string,
+    current: bool,
+    items: [AboutItem],
+}
+
+// 关于页：第三方组件（名称 + 许可）。
+export struct AboutComponent {
+    name: string,
+    license: string,
+}
+
 export struct SettingsNavItem {
     id: string,
     label: string,

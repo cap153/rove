@@ -178,7 +178,19 @@ rove.exe
 
 ## 许可
 
-MIT
+GPL-3.0-only，全文见 [LICENSE](LICENSE)。
+
+Rove 使用 [Slint](https://slint.dev/) 构建界面，Slint 以 `GPL-3.0-only` 或商业许可
+双授权发布；本项目采用其中的 GPL-3.0，因此**分发编译好的 Rove 时需要一并提供源码**
+（同样按 GPL-3.0）。不接受 GPL 的场合可以向 Slint 购买商业许可后再改用其他条款。
+
+其他随附组件：
+
+| 组件 | 许可 |
+|---|---|
+| [Slint](https://slint.dev/) | GPL-3.0-only / 商业许可 |
+| [Lucide](https://lucide.dev/) 图标 | ISC（部分源自 Feather，MIT），见 `assets/menu-icons/LICENSE.txt` |
+| [windows-rs](https://github.com/microsoft/windows-rs) | MIT / Apache-2.0 |
 
 ## 参考与致谢
 
