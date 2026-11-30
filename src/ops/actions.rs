@@ -317,8 +317,52 @@ pub const RETIRED_BUILTINS: &[&str] = &[
 ///
 /// 只列 Rove 自己追加的项：标准命令（打开 / 打开方式 / 发送到 / 重命名 /
 /// 删除 / 属性）由 Shell 菜单提供，要藏就用关键词，不在设置页留开关。
+/// 右键「编辑」这一项的动作 id。
+pub const EDIT_ACTION_ID: &str = "builtin.edit";
+
+/// 这一行是不是「编辑」（设置页要给它单独的按钮：编辑 + 恢复）。
+pub fn is_edit_action(id: &str) -> bool {
+    id == EDIT_ACTION_ID
+}
+
+/// 「编辑」认可的扩展名：文本 / 源码 / 脚本 / 配置。
+///
+/// 只按扩展名判断，不看内容、不碰磁盘 —— 右键菜单要即时出来，读文件头
+/// 会把网络路径卡在界面线程上。想增删直接改设置页里的该动作。
+pub const EDITABLE_EXTS: &[&str] = &[
+    // 文本 / 文档
+    "txt", "text", "md", "markdown", "mdx", "log", "nfo", "csv", "tsv", "srt", "vtt", "ass",
+    "ssa", // 配置
+    "ini", "cfg", "conf", "config", "properties", "inf", "reg", "toml", "yaml", "yml", "json",
+    "jsonc", "json5", "xml", "xaml", "xsd", // 标记 / 样式
+    "html", "htm", "xhtml", "css", "scss", "sass", "less", // 源码
+    "c", "h", "cc", "cpp", "cxx", "hpp", "hxx", "cs", "java", "kt", "kts", "go", "rs", "swift",
+    "m", "mm", "dart", "gradle", "groovy", "php", "py", "pyw", "rb", "pl", "pm", "lua", "sql", //
+    "js", "mjs", "cjs", "jsx", "ts", "tsx", "vue", "svelte", // 脚本 / 批处理
+    "bat", "cmd", "ps1", "psm1", "psd1", "vbs", "vbe", "wsf", "wsh", "ahk", "sh", "bash", "zsh",
+    "fish", // 其它
+    "tex", "bib", "diff", "patch", "lst",
+];
+
 pub fn builtin_actions() -> Vec<ActionEntry> {
     vec![
+        // 「编辑」摆在一级菜单最上面：它是「打开」旁边最常用的一项，而
+        // 复制 / 剪切 / 删除是同一族的批处理动作，放在它下面更顺。
+        ActionEntry {
+            id: "builtin.edit".into(),
+            label: "编辑".into(),
+            tool: "".into(),
+            program: "".into(),
+            args: "".into(),
+            working_dir: "".into(),
+            target: "file".into(),
+            // 这里只存**追加项**：内置那批（`EDITABLE_EXTS`）始终生效，
+            // 用户在设置页加的扩展名追加在它后面。「恢复」= 清空这一段。
+            extensions: vec![],
+            enabled: true,
+            group: "".into(),
+            builtin: true,
+        },
         ActionEntry {
             id: "builtin.copy".into(),
             label: "复制".into(),
@@ -555,6 +599,23 @@ impl ActionEntry {
         let Some(first) = paths.first() else {
             return false;
         };
+        // 「编辑」：内置扩展名 ∪ 用户在设置页追加的扩展名。
+        if self.id == EDIT_ACTION_ID {
+            if is_dir_of(first).unwrap_or_else(|| first.is_dir()) {
+                return false;
+            }
+            let ext = first
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if ext.is_empty() {
+                return false;
+            }
+            return EDITABLE_EXTS
+                .iter()
+                .any(|e| *e == ext)
+                || self.extensions.iter().any(|e| e.eq_ignore_ascii_case(&ext));
+        }
         // 压缩软件关联项：没探测到程序就不进菜单（设置页里仍可编辑/更新）。
         if is_archive_action(&self.id) && self.program.is_empty() {
             return false;
@@ -1034,6 +1095,14 @@ pub fn heal_full(entries: &[ActionEntry]) -> Vec<ActionEntry> {
         let mut e = builtin;
         if let Some(user) = by_id.remove(&e.id) {
             e.enabled = user.enabled;
+            // 「编辑」项的程序 / 参数 / 追加扩展名是用户配置，必须继承：
+            // 不继承的话，设置页保存写完文件、下一次重载就被代码里的默认值
+            // 覆盖，表现成「保存后没生效、再打开又是空的」。
+            if is_edit_action(&e.id) {
+                e.program = user.program;
+                e.args = user.args;
+                e.extensions = user.extensions;
+            }
             // 若是自定义把 builtin 设成 true 的条目，同样保留。
         }
         out.push(e);
@@ -1535,6 +1604,72 @@ tool = "winrar"
         }
     }
 
+    /// 「编辑」项的程序 / 参数 / 追加扩展名必须在重载后保留。
+    #[test]
+    fn heal_full_keeps_edit_overrides() {
+        let raw = vec![ActionEntry {
+            id: EDIT_ACTION_ID.into(),
+            label: "编辑".into(),
+            tool: "".into(),
+            program: r"D:\tools\code.exe".into(),
+            args: "-n \"{target_path}\"".into(),
+            working_dir: "".into(),
+            target: "file".into(),
+            extensions: vec!["foo".into()],
+            enabled: true,
+            group: "".into(),
+            builtin: true,
+        }];
+        let healed = heal_full(&raw);
+        let edit = healed
+            .iter()
+            .find(|a| a.id == EDIT_ACTION_ID)
+            .expect("编辑项不见了");
+        assert_eq!(edit.program, r"D:\tools\code.exe");
+        assert_eq!(edit.args, "-n \"{target_path}\"");
+        assert_eq!(edit.extensions, vec!["foo".to_string()]);
+        // 代码里的默认值不参与覆盖：目标 / 层级固定。
+        assert_eq!(edit.target, "file");
+        assert_eq!(edit.group, "");
+    }
+
+    /// 走一整圈：写盘 → 读回（`heal_and_load`）→ 「编辑」项的程序 / 参数还在。
+    /// 用户遇到的正是这一圈里漏了继承（保存后点开又是空的）。
+    #[test]
+    fn edit_overrides_survive_disk_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "rove-actions-rt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("actions.toml");
+        let entries = vec![ActionEntry {
+            id: EDIT_ACTION_ID.into(),
+            label: "编辑".into(),
+            tool: "".into(),
+            program: r"D:\tools\code.exe".into(),
+            args: "-n \"{target_path}\"".into(),
+            working_dir: "".into(),
+            target: "file".into(),
+            extensions: vec!["foo".into()],
+            enabled: true,
+            group: "".into(),
+            builtin: true,
+        }];
+        save_to(&path, &entries).expect("写盘失败");
+        let (loaded, _, _) = heal_and_load_ex(&path);
+        let edit = loaded
+            .iter()
+            .find(|a| a.id == EDIT_ACTION_ID)
+            .expect("编辑项不见了");
+        assert_eq!(edit.program, r"D:\tools\code.exe");
+        assert_eq!(edit.args, "-n \"{target_path}\"");
+        assert_eq!(edit.extensions, vec!["foo".to_string()]);
+        assert!(edit.builtin);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
     /// 自愈不能把压缩关联项丢掉或重置成默认（用户的程序/参数/开关要留住）。
     #[test]
     fn heal_full_keeps_archive_entries() {
@@ -1750,15 +1885,18 @@ tool = "winrar"
         assert!(!f.matches_selection(&[], |_| None));
     }
 
-    /// 一级菜单前六项的顺序：复制 / 剪切 / 删除 / 属性 / 重命名 / 复制路径。
-    /// heal_full 会把内置动作按本函数顺序重排，所以只靠这里的顺序就成。
+    /// 一级菜单前八项的顺序：编辑 / 复制 / 剪切 / 删除 / 属性 / 重命名 /
+    /// 复制路径 / 打开方式。heal_full 会把内置动作按本函数顺序重排，
+    /// 所以只靠这里的顺序就成。
     #[test]
     fn copy_path_sits_right_below_cut() {
         let actions = builtin_actions();
         let ids: Vec<&str> = actions.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(
-            &ids[..7],
+            &ids[..8],
             &[
+                // 「编辑」压在最上面（用户要求：放在复制上面）。
+                "builtin.edit",
                 "builtin.copy",
                 "builtin.move",
                 // 「删除」插在剪切下面（系统那一项不记账，见 default_context_menu_hide）。
@@ -1771,6 +1909,57 @@ tool = "winrar"
                 "builtin.open_with",
             ],
         );
+    }
+
+    /// 「编辑」只认文本 / 源码 / 脚本 / 配置类扩展名，且只对文件出现。
+    #[test]
+    fn edit_matches_text_and_scripts_only() {
+        let entry = builtin_actions()
+            .into_iter()
+            .find(|a| a.id == "builtin.edit")
+            .unwrap();
+        assert_eq!(entry.target, "file");
+        for name in [
+            "a.txt", "b.md", "c.ini", "d.json", "e.ps1", "f.vbs", "g.cmd", "h.bat", "i.py",
+            "j.rs", "k.html", "l.log",
+        ] {
+            let paths = [PathBuf::from(name)];
+            assert!(
+                entry.matches_selection(&paths, |_| Some(false)),
+                "{name} 应该能编辑"
+            );
+        }
+        for name in ["a.exe", "b.png", "c.zip", "d.mp4", "e.lnk"] {
+            let paths = [PathBuf::from(name)];
+            assert!(
+                !entry.matches_selection(&paths, |_| Some(false)),
+                "{name} 不该出现「编辑」"
+            );
+        }
+        // 文件夹永不匹配（哪怕名字像文本文件）。
+        let dir = [PathBuf::from("dir.txt")];
+        assert!(!entry.matches_selection(&dir, |_| Some(true)));
+        // 无扩展名（Makefile 之类）不做猜测。
+        let none = [PathBuf::from("Makefile")];
+        assert!(!entry.matches_selection(&none, |_| Some(false)));
+    }
+
+    /// 「编辑」的扩展名是「内置列表 ∪ 设置页追加项」。
+    #[test]
+    fn edit_accepts_user_appended_extensions() {
+        let mut entry = builtin_actions()
+            .into_iter()
+            .find(|a| a.id == EDIT_ACTION_ID)
+            .unwrap();
+        // 默认只存追加项，内置那批不在字段里。
+        assert!(entry.extensions.is_empty());
+        let foo = [PathBuf::from("a.foo")];
+        assert!(!entry.matches_selection(&foo, |_| Some(false)));
+        entry.extensions = vec!["foo".into()];
+        assert!(entry.matches_selection(&foo, |_| Some(false)));
+        // 追加扩展名不会顶掉内置项。
+        let rs = [PathBuf::from("a.rs")];
+        assert!(entry.matches_selection(&rs, |_| Some(false)));
     }
 
     /// 「打开方式」只对文件出现（文件夹没有这个概念）。

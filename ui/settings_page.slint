@@ -50,6 +50,7 @@ component SettingRow inherits Rectangle {
     callback edit(id: string);
     callback delete(id: string);
     callback rescan(id: string);
+    callback reset(id: string);
 
     height: 42px;
     background: row-ta.has-hover ? Theme.bg-hover : transparent;
@@ -104,13 +105,13 @@ component SettingRow inherits Rectangle {
         // 间距就是 6px（44 + 6）。
         // 用文字而非 ✎/✕ 字形：部分系统字体缺这两个符号，会渲染成空白。
         Rectangle {
-            width: (!root.item.builtin || root.item.special) ? 94px : 0px;
+            width: (!root.item.builtin || root.item.special || root.item.resettable) ? 94px : 0px;
             height: parent.height;
             background: transparent;
 
-            // 编辑按钮（自定义 + 压缩关联项；其余 builtin 行隐藏）。
+            // 编辑按钮（自定义 + 压缩关联项 + 「编辑」项；其余 builtin 行隐藏）。
             Rectangle {
-                visible: !root.item.builtin || root.item.special;
+                visible: !root.item.builtin || root.item.special || root.item.resettable;
                 x: 0px;
                 width: 44px;
                 height: 26px;
@@ -141,7 +142,7 @@ component SettingRow inherits Rectangle {
 
             // 删除按钮（仅自定义；builtin 与压缩关联项都隐藏）。
             Rectangle {
-                visible: !root.item.builtin && !root.item.special;
+                visible: !root.item.builtin && !root.item.special && !root.item.resettable;
                 x: 50px;
                 width: 44px;
                 height: 26px;
@@ -166,6 +167,37 @@ component SettingRow inherits Rectangle {
                     height: 100%;
                     clicked => {
                         root.delete(root.item.id);
+                    }
+                }
+            }
+
+            // 恢复按钮（仅「编辑」项）：程序 / 参数 / 追加扩展名回到默认。
+            Rectangle {
+                visible: root.item.resettable;
+                x: 50px;
+                width: 44px;
+                height: 26px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.border;
+                background: reset-ta.has-hover ? Theme.bg-hover : transparent;
+
+                Text {
+                    text: I18n.strings[397]; // 恢复
+                    color: Theme.text-primary;
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    width: 100%;
+                    height: 100%;
+                }
+
+                reset-ta := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => {
+                        root.reset(root.item.id);
                     }
                 }
             }
@@ -211,6 +243,7 @@ component GroupCard inherits Rectangle {
     callback edit(id: string);
     callback delete(id: string);
     callback rescan(id: string);
+    callback reset(id: string);
     callback rescan_all();
 
     height: root.group.expanded ? 44px + root.group.items.length * 42px : 44px;
@@ -316,6 +349,9 @@ component GroupCard inherits Rectangle {
                     }
                     rescan(id) => {
                         root.rescan(id);
+                    }
+                    reset(id) => {
+                        root.reset(id);
                     }
                 }
             }
@@ -642,6 +678,7 @@ export component SettingsPage inherits Rectangle {
     callback action_delete(id: string);
     // 压缩关联项：单条「更新」/ 整组「更新全部」（重新探测压缩软件）。
     callback action_rescan(id: string);
+    callback action_reset(id: string);
     callback archive_rescan_all();
     // 诊断：滚动几何变化时回报（视口 / 内容 / 实测首选高度）。
     callback scroll_debug(viewport: length, content: length, preferred: length);
@@ -2308,6 +2345,7 @@ export component SettingsPage inherits Rectangle {
                         edit(id) => { root.action_edit(id); }
                         delete(id) => { root.action_delete(id); }
                         rescan(id) => { root.action_rescan(id); }
+        reset(id) => { root.action_reset(id); }
                         rescan_all() => { root.archive_rescan_all(); }
                     }
                 }

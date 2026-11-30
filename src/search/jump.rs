@@ -47,6 +47,60 @@ fn history_store() -> &'static Mutex<Vec<HistoryItem>> {
     })
 }
 
+/// 写盘（调用方持锁）。
+fn save_history(store: &[HistoryItem]) {
+    let path = std::env::temp_dir().join("rove_jump_history.json");
+    if let Ok(json) = serde_json::to_string(store) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+/// 把一条路径从历史里剔除。
+///
+/// 跳转失败（目录不存在 / 已删除）时调用：否则它还会留在「最近」列表里，
+/// 下次再点还是失败。
+pub fn forget(path: &Path) {
+    let key = path_key(path);
+    let mut store = history_store().lock().unwrap();
+    let before = store.len();
+    store.retain(|i| path_key(&i.path) != key);
+    if store.len() != before {
+        save_history(&store);
+    }
+}
+
+/// 清掉历史里已经不存在的目录，返回剔除条数。
+///
+/// 会 `is_dir()`，**只能在后台线程调用**；网络 / UNC 路径不判（掉线的共享
+/// 一次 stat 能卡好几秒），宁可留着。
+pub fn prune_missing() -> usize {
+    // 判存在性时**不持锁**：`is_dir()` 碰上掉线的共享会卡好几秒，而
+    // `search()` 也要锁同一把 —— 持锁做 IO 会把界面线程一起挂住。
+    let candidates: Vec<(PathBuf, bool)> = {
+        let store = history_store().lock().unwrap();
+        store
+            .iter()
+            .map(|i| (i.path.clone(), crate::fs::dir::is_remote_path(&i.path)))
+            .collect()
+    };
+    let dead: HashSet<String> = candidates
+        .iter()
+        .filter(|(path, remote)| !*remote && !path.is_dir())
+        .map(|(path, _)| path_key(path))
+        .collect();
+    if dead.is_empty() {
+        return 0;
+    }
+    let mut store = history_store().lock().unwrap();
+    let before = store.len();
+    store.retain(|i| !dead.contains(&path_key(&i.path)));
+    let removed = before - store.len();
+    if removed > 0 {
+        save_history(&store);
+    }
+    removed
+}
+
 /// 记录一次成功的跳转。
 pub fn record_history(path: &Path) {
     let mut store = history_store().lock().unwrap();
@@ -72,10 +126,7 @@ pub fn record_history(path: &Path) {
         store.remove(0);
     }
 
-    let path = std::env::temp_dir().join("rove_jump_history.json");
-    if let Ok(json) = serde_json::to_string(&*store) {
-        let _ = std::fs::write(path, json);
-    }
+    save_history(&store);
 }
 
 /// 路径去重 key：Windows 上 `C:\Foo` 与 `c:\foo` 视为同一目录。
@@ -289,4 +340,38 @@ pub fn search(query: &str, current_dir: Option<&Path>) -> Vec<JumpHit> {
     });
     hits.truncate(15);
     hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 失效路径既不留在历史里，也不会被 `prune_missing` 漏掉。
+    #[test]
+    fn dead_paths_leave_history() {
+        let dead = std::env::temp_dir().join("rove-jump-history-dead-dir");
+        let _ = std::fs::remove_dir_all(&dead);
+
+        record_history(&dead);
+        forget(&dead);
+        assert!(
+            history_store()
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|i| i.path != dead),
+            "forget 没剔掉"
+        );
+
+        record_history(&dead);
+        assert!(prune_missing() >= 1, "prune_missing 应该剔掉死路径");
+        assert!(
+            history_store()
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|i| i.path != dead),
+            "prune_missing 没剔掉"
+        );
+    }
 }

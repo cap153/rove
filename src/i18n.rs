@@ -407,6 +407,12 @@ pub const ZH: &[&str] = &[
     "打开", // 392
     "禁止移动自己", // 393
     "禁止删除自己", // 394
+    // ---- 右键「编辑」（395 起）----
+    "编辑",                 // 395
+    "无法启动编辑器：{}",   // 396
+    "恢复",                 // 397
+    // 398 设置页「编辑」动作的说明
+    "名称固定；执行路径留空 = 系统默认编辑器；扩展名填了会追加在内置列表之后",
 ];
 
 pub const EN: &[&str] = &[
@@ -805,6 +811,10 @@ pub const EN: &[&str] = &[
     "Open",
     "Can't move Rove itself",
     "Can't delete Rove itself",
+    "Edit",
+    "Couldn't start the editor: {}",
+    "Restore",
+    "Name is fixed; leave the program empty to use the system default editor; extensions you add are appended to the built-in list",
 ];
 
 /// 把设置里的语言选项解析成实际使用的字典。
@@ -963,6 +973,13 @@ mod tests {
         assert_eq!(EN[321], "Open with");
         assert_eq!(ZH[322], "无法打开「打开方式」：{}");
         assert_eq!(EN[322], "Couldn't open the Open-with dialog: {}");
+        // 右键「编辑」（追加在末尾，395–396）。
+        assert_eq!(ZH[395], "编辑");
+        assert_eq!(EN[395], "Edit");
+        assert_eq!(ZH[396], "无法启动编辑器：{}");
+        assert_eq!(EN[396], "Couldn't start the editor: {}");
+        assert_eq!(ZH[397], "恢复");
+        assert_eq!(EN[397], "Restore");
         // 空白处「新建文本文档」（追加在末尾，323–324）。
         assert_eq!(ZH[323], "新建文本文档");
         assert_eq!(EN[323], "New text document");

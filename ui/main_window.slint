@@ -186,6 +186,8 @@ export component MainWindow inherits Window {
     in-out property <bool> settings-editor-open: false;
     in-out property <bool> settings-editor-label-locked: false;
     in-out property <bool> settings-editor-managed: false;
+    /// 「编辑」项：作用对象 / 层级归属不出现（固定单个文件 + 一级菜单）。
+    in-out property <bool> settings-editor-shape-locked: false;
     in-out property <string> settings-editor-id: "";
     in-out property <string> settings-editor-label: "";
     in-out property <string> settings-editor-group: "";
@@ -609,6 +611,7 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
     callback settings_action_edit(id: string);
     callback settings_action_delete(id: string);
     callback settings_action_rescan(id: string);
+    callback settings_action_reset(id: string);
     callback settings_archive_rescan_all();
     callback settings_editor_save(
         id: string,
@@ -1792,6 +1795,9 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     action_add() => {
                         root.settings_action_add();
                     }
+                    action_reset(id) => {
+                        root.settings_action_reset(id);
+                    }
                     action_rescan(id) => {
                         root.settings_action_rescan(id);
                     }
@@ -1901,6 +1907,7 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
     action-editor := ActionEditorDialog {
         label-locked: root.settings-editor-label-locked;
         managed: root.settings-editor-managed;
+        shape-locked: root.settings-editor-shape-locked;
         mouse-pressed: root.mouse-left-pressed;
         visible: root.settings-editor-open;
         title: root.settings-editor-title;

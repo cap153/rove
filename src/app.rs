@@ -1480,6 +1480,9 @@ pub struct App {
     archive_scan_gen: u64,
     /// 「解压文件」的目录选择框正在弹（防止再弹第二个）。
     archive_extract_picking: bool,
+    /// 设置页「执行路径 → 浏览…」的选择框正在弹（同上：选择框不再阻塞界面，
+    /// 连点两下会叠出两个框）。
+    settings_program_picking: bool,
     /// 设置页点过「重新扫描驱动器」：状态栏已挂上「正在重新扫描…」，
     /// 等索引线程回报就绪后补发一条完成信息，避免那句话永久留在右下角。
     index_rescan_status: bool,
@@ -1747,6 +1750,7 @@ impl App {
             pending_single_click: None,
             archive_scan_pending: false,
             archive_extract_picking: false,
+            settings_program_picking: false,
             archive_rescan_id: None,
             archive_scan_gen: 0,
             shell_new_watch: None,
@@ -10942,7 +10946,9 @@ impl App {
                             // 点不动的灰项干净。
                             && !(matches!(
                                 a.id.as_str(),
-                                "builtin.rename" | "builtin.open_shortcut_target"
+                                "builtin.rename"
+                                    | "builtin.open_shortcut_target"
+                                    | "builtin.edit"
                             ) && paths.len() != 1)
                     })
                 {
@@ -11834,6 +11840,7 @@ impl App {
                 enabled: a.enabled,
                 builtin: a.builtin,
                 special: false,
+                resettable: crate::ops::actions::is_edit_action(&a.id),
             };
             groups_map.entry(g).or_default().push(item);
         }
@@ -11853,6 +11860,7 @@ impl App {
                 enabled: a.enabled,
                 builtin: a.builtin,
                 special: true,
+                resettable: false,
             });
         }
         let groups: Vec<SettingsActionGroup> = order
@@ -14048,6 +14056,64 @@ impl App {
                             self.drag_pending = None;
                             self.ui.invoke_set_drag_armed(false);
                             self.begin_rename(&path);
+                        }
+                    }
+                    return;
+                }
+                "builtin.edit" => {
+                    if let MenuScope::Selection(paths) = &target {
+                        // 一次一个：让系统给每个文件各开一个编辑器窗口没有意义，
+                        // 而且「编辑」本来就是针对单个文件的动作。
+                        if let Some(first) = paths.first().cloned() {
+                            // 设置页给这一项写了执行路径就用它（参数模板照常替换）；
+                            // 留空才走系统默认编辑器。快照要在离开 UI 线程前取。
+                            let custom = self
+                                .actions
+                                .iter()
+                                .find(|a| a.id == crate::ops::actions::EDIT_ACTION_ID)
+                                .filter(|a| !a.program.trim().is_empty())
+                                .cloned();
+                            // 外部编辑器会抢焦点再还回来，和双击打开同一种正常流程：
+                            // 记一笔，免得焦点抖动看门狗把它当成异常。
+                            note_external_open();
+                            // `ShellExecuteExW` + COM 初始化，几十毫秒起步，不放 UI 线程。
+                            std::thread::spawn(move || {
+                                let result = match custom {
+                                    Some(mut entry) => {
+                                        // 模板里没写占位符 = 用户只想加几个开关参数，
+                                        // 文件路径仍然要跟在后面，否则编辑器打开的是空窗口。
+                                        let has_path = entry.args.contains("{target_path}")
+                                            || entry.args.contains("{target_paths}");
+                                        if !has_path {
+                                            entry.args = if entry.args.trim().is_empty() {
+                                                "\"{target_path}\"".into()
+                                            } else {
+                                                format!("{} \"{{target_path}}\"", entry.args.trim())
+                                            };
+                                        }
+                                        crate::ops::actions::run_action(
+                                            &entry,
+                                            std::slice::from_ref(&first),
+                                        )
+                                    }
+                                    None => crate::sys::shell::edit_file(&first),
+                                };
+                                if let Err(e) = result {
+                                    crate::logal!("!! edit {:?} failed: {}", first, e);
+                                    let msg = e.to_string();
+                                    let _ = slint::invoke_from_event_loop(move || {
+                                        let Some(app) =
+                                            SESSION.with(|slot| slot.borrow().clone())
+                                        else {
+                                            return;
+                                        };
+                                        let app = app.borrow();
+                                        let text =
+                                            app.trf("无法启动编辑器：{}", &[msg]);
+                                        app.set_status_job(text);
+                                    });
+                                }
+                            });
                         }
                     }
                     return;
@@ -19295,6 +19361,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
             // 弹窗是同一个实例：上一条是压缩项时留下的「受管」标记必须清掉，
             // 否则新增动作也只剩 名称 / 执行路径 / 参数模板。
             app.ui.set_settings_editor_managed(false);
+            app.ui.set_settings_editor_shape_locked(false);
         });
     }
     {
@@ -19307,8 +19374,12 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
                 app.ui.set_settings_editor_title(app.tr("编辑动作"));
                 // 压缩关联项的名称是固定语义（`解压到"{name}"\`），不许改。
                 let locked = crate::ops::actions::is_archive_action(&a.id);
-                app.ui.set_settings_editor_label_locked(locked);
+                // 「编辑」项：名称固定，作用对象 / 层级归属不展示（固定单个文件 +
+                // 一级菜单）；执行路径 / 参数 / 追加扩展名都允许改。
+                let edit_row = crate::ops::actions::is_edit_action(&a.id);
+                app.ui.set_settings_editor_label_locked(locked || edit_row);
                 app.ui.set_settings_editor_managed(locked);
+                app.ui.set_settings_editor_shape_locked(edit_row);
                 // 层级归属候选：已有二级分组 + 内置「一级菜单」（当前语言文案）。
                 app.ui.set_settings_editor_group_options(ModelRc::new(VecModel::from(
                     group_options(&app.actions, &app.tr("一级菜单")),
@@ -19331,6 +19402,24 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
             let mut app = app.borrow_mut();
             let id = id.to_string();
             app.actions.retain(|a| a.id != id);
+            app.save_actions_and_reload();
+            app.sync_settings();
+        });
+    }
+    {
+        // 「编辑」项：恢复默认 = 清空程序、参数、追加扩展名（回到系统默认编辑器
+        // + 内置扩展名列表）。名称 / 开关 / 目标 / 层级本来就不允许改，不必动。
+        let app = Rc::downgrade(app);
+        upgrade().on_settings_action_reset(move |id| {
+            let Some(app) = app.upgrade() else { return };
+            let mut app = app.borrow_mut();
+            let id = id.to_string();
+            if let Some(a) = app.actions.iter_mut().find(|a| a.id == id) {
+                a.program.clear();
+                a.args.clear();
+                a.extensions.clear();
+                crate::logln!("[actions] 恢复默认：{}", id);
+            }
             app.save_actions_and_reload();
             app.sync_settings();
         });
@@ -19372,9 +19461,27 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
             // 压缩关联项：名称与 tool/builtin 标记沿用原值，只让用户改程序/参数。
             let existing = app.actions.iter().find(|a| a.id == id).cloned();
             let is_archive = crate::ops::actions::is_archive_action(&id);
-            let (label, tool, builtin) = match (&existing, is_archive) {
-                (Some(old), true) => (old.label.clone(), old.tool.clone(), old.builtin),
+            let edit_row = crate::ops::actions::is_edit_action(&id);
+            // 已存在的内置行必须继续标成 builtin：标成自定义的话，重载时
+            // `heal_full` 会按 id 把它当内置项覆盖掉用户填的程序 / 参数
+            //（保存看起来「没生效」）。
+            let (label, tool, builtin) = match &existing {
+                Some(old) if is_archive || old.builtin => {
+                    (old.label.clone(), old.tool.clone(), old.builtin)
+                }
                 _ => (label.to_string(), String::new(), false),
+            };
+            // 「编辑」项：作用对象固定 file、层级固定一级菜单；扩展名只存
+            // **内置列表之外**的追加项（内置那批始终生效，写进来就等于重复）。
+            let default_exts = crate::ops::actions::EDITABLE_EXTS;
+            let (target, group, extensions) = if edit_row {
+                let extra: Vec<String> = extensions
+                    .into_iter()
+                    .filter(|e| !default_exts.iter().any(|d| d.eq_ignore_ascii_case(e)))
+                    .collect();
+                ("file".to_string(), String::new(), extra)
+            } else {
+                (target.to_string(), group.to_string(), extensions)
             };
             let action = crate::ops::actions::ActionEntry {
                 id: id.clone(),
@@ -19382,11 +19489,11 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
                 program: program.to_string(),
                 args: args.to_string(),
                 working_dir: "{target_dir}".into(),
-                target: target.to_string(),
+                target,
                 extensions,
                 // 压缩关联项跟着原开关走，别因为「编辑」就被强行打开。
                 enabled: existing.as_ref().map(|a| a.enabled).unwrap_or(true),
-                group: group.to_string(),
+                group,
                 tool,
                 builtin,
             };
@@ -19411,10 +19518,30 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_settings_editor_browse(move || {
             let Some(app) = app.upgrade() else { return };
-            // 原生打开对话框（嵌套消息循环，阻塞至用户选择完成）。
-            if let Some(path) = crate::sys::pick::pick_program_path() {
-                app.borrow().ui.set_settings_editor_program(path.into());
+            // 一次只弹一个：选择框不再阻塞界面，连点两下会叠出两个系统对话框。
+            {
+                let mut app = app.borrow_mut();
+                if app.settings_program_picking {
+                    return;
+                }
+                app.settings_program_picking = true;
             }
+            // 放后台线程弹（和「搜索与索引」的排除目录一致）：同步 `Show` 会开
+            // 嵌套消息循环把 Slint 的定时器堵死，吸附窗就渲染不出来 —— 表现就是
+            // 「执行路径这里没有吸附窗」。压缩关联项的执行路径走的是同一个
+            // 回调，一起修好。
+            std::thread::spawn(move || {
+                let path = crate::sys::pick::pick_program_path();
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(app) = SESSION.with(|slot| slot.borrow().clone()) else {
+                        return;
+                    };
+                    let mut app = app.borrow_mut();
+                    app.settings_program_picking = false;
+                    let Some(path) = path else { return };
+                    app.ui.set_settings_editor_program(path.into());
+                });
+            });
         });
     }
     {
@@ -21044,6 +21171,32 @@ fn with_current_dir_pin(hits: &mut Vec<crate::search::jump::JumpHit>, language: 
     hits.truncate(6); // 允许比平时多展示一个
 }
 
+/// 后台清掉吸附窗历史里已经不存在的目录（2 秒内不重复跑）。
+///
+/// `is_dir()` 只能在后台线程做（掉线的共享一次 stat 能卡好几秒），清完有变化
+/// 才补刷候选 —— 让「最近」列表里不会再出现点不动的死路径。
+fn spawn_history_prune() {
+    use std::sync::{Mutex, OnceLock};
+
+    static LAST: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
+    let slot = LAST.get_or_init(|| Mutex::new(None));
+    {
+        let Ok(mut last) = slot.lock() else { return };
+        if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(2)) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    std::thread::spawn(|| {
+        let removed = crate::search::jump::prune_missing();
+        if removed == 0 {
+            return;
+        }
+        crate::logln!("[rove:dialog_jump] 历史里剔除 {} 条失效目录", removed);
+        let _ = slint::invoke_from_event_loop(jump_refresh);
+    });
+}
+
 /// 重算吸附窗候选列表，并按结果数重新锚定窗口位置。
 ///
 /// 铁律：**持着 JUMP 借用时绝不回调进 Slint**。set_results / show / hide /
@@ -21095,11 +21248,23 @@ fn jump_refresh() {
     // bottom 吸附时窗口高度随结果数变化，需重新锚定底边：
     // bottom 延迟一轮（等 Slint 完成 height 重算后原子锚定），top 立即执行。
     #[cfg(windows)]
-    if let Some((gx, gy, gw, gplacement)) = with_jump(|state| state.geom.clone()).flatten() {
-        if gplacement == "bottom" {
-            reposition_bottom_next_tick(gx, gy, gw, gplacement);
-        } else {
-            with_jump(|state| position_jump_window(&state.window, gx, gy, gw, &gplacement));
+    {
+        // 对话框可能在我们不知道的时候挪过 / 变过大小（用户拖过、失败跳转改过
+        // 地址栏）：每次都按**现在**的几何锚定；窗口已经没了才退回缓存的那份。
+        let geom = with_jump(|state| match state.target.as_ref() {
+            Some((hwnd, _)) => crate::sys::dialog_jump::dialog_geom(*hwnd as _),
+            None => None,
+        })
+        .flatten()
+        .or_else(|| with_jump(|state| state.geom.clone()).flatten());
+        if let Some((gx, gy, gw, gplacement)) = geom {
+            if gplacement == "bottom" {
+                reposition_bottom_next_tick(gx, gy, gw, gplacement);
+            } else {
+                with_jump(|state| {
+                    position_jump_window(&state.window, gx, gy, gw, &gplacement)
+                });
+            }
         }
     }
 }
@@ -21139,6 +21304,9 @@ pub(crate) fn init_dialog_jump(language: &str, theme: ThemeChoice) {
     // 输入变化（含程序化清空）：重算候选。
     window.on_text_changed(move |_query| jump_refresh());
 
+    // 历史里的死路径要在**列出来之前**清掉（启动时先来一遍）。
+    spawn_history_prune();
+
     // 聚焦：一律按对话框的**最新路径**重算。
     //
     // 以前这里只在输入框为空时才刷新，于是「搜了一半、又去对话框里自己换了个
@@ -21174,15 +21342,34 @@ pub(crate) fn init_dialog_jump(language: &str, theme: ThemeChoice) {
             return;
         }
         #[cfg(windows)]
-        match crate::sys::dialog_jump::navigate_dialog(hwnd as _, Path::new(path.as_str())) {
-            Ok(()) => logln!("[rove:dialog_jump] 跳转已发起 -> {}", path),
-            Err(err) => logln!("!! [rove:dialog_jump] 跳转失败：{}（目标 {}）", err, path),
+        {
+            match crate::sys::dialog_jump::navigate_dialog(hwnd as _, Path::new(path.as_str())) {
+                Ok(()) => {
+                    logln!("[rove:dialog_jump] 跳转已发起 -> {}", path);
+                    // 历史记录写盘丢到后台线程：同步磁盘 IO 会破坏输入法的 IME 上下文。
+                    let recorded = path.to_string();
+                    std::thread::spawn(move || {
+                        crate::search::jump::record_history(Path::new(&recorded));
+                    });
+                }
+                Err(err) => {
+                    logln!("!! [rove:dialog_jump] 跳转失败：{}（目标 {}）", err, path);
+                    // 失败**不写历史**：否则这条死路径会一直挂在「最近」里，
+                    // 下次再点还是失败。已经写过的顺手剔掉。
+                    let dead = path.to_string();
+                    std::thread::spawn(move || {
+                        crate::search::jump::forget(Path::new(&dead));
+                    });
+                    // 失效跳转会改写对话框地址栏、可能顺带让它挪位置/改大小：
+                    // 用最新几何重新锚定，否则吸附条会留在对话框中部。
+                    if let Some((x, y, w, placement)) =
+                        crate::sys::dialog_jump::dialog_geom(hwnd as _)
+                    {
+                        update_dialog_jump_position(x, y, w, placement);
+                    }
+                }
+            }
         }
-        // 历史记录写盘丢到后台线程：同步磁盘 IO 会破坏输入法的 IME 上下文。
-        let recorded = path.to_string();
-        std::thread::spawn(move || {
-            crate::search::jump::record_history(Path::new(&recorded));
-        });
         // 清空输入必须放在释放借用之后：它会同步触发 text-changed。
         with_jump(|state| state.window.clone_strong())
             .map(|window| window.invoke_clear_query());
@@ -21367,6 +21554,9 @@ pub(crate) fn show_dialog_jump(
             crate::sys::dialog_jump::register_jump_window(slint_hwnd as isize);
         }
     }
+
+    // 每次吸附都再清一遍历史：会话期间可能刚删过目录 / 拔过盘。
+    spawn_history_prune();
 
     // 按这个对话框的当前目录重算一次候选：吸附窗里可能还留着上次搜的关键词
     // （清空只发生在「选中一条」之后），不重算就会拿旧对话框的旧目录当搜索范围。

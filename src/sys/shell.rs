@@ -798,7 +798,7 @@ mod imp {
     /// `SEE_MASK_INVOKEIDLIST` 调用 `properties` 动词。这样由回收站自己的 Shell
     /// 扩展提供属性页（原位置 / 删除时间），而不是显示 `$R` 临时文件的属性。
     pub fn show_properties(parsing_name: &Path) -> Result<(), String> {
-        invoke_verb_on_idlist(parsing_name, "properties", "属性")
+        invoke_verb_on_idlist(parsing_name, "properties", "属性", false)
     }
 
     /// 弹系统「打开方式…」选择器。
@@ -808,7 +808,27 @@ mod imp {
     /// 其他应用」。**默认关联改不了**：Windows 禁止程序写 UserChoice，「始终使用」
     /// 那个勾选只能由系统对话框自己落盘。
     pub fn show_open_with(path: &Path) -> Result<(), String> {
-        invoke_verb_on_idlist(path, "openas", "「打开方式」")
+        invoke_verb_on_idlist(path, "openas", "「打开方式」", false)
+    }
+
+    /// 用「默认编辑器」打开文件。
+    ///
+    /// 优先走 Shell 的 `edit` 动词 —— 资源管理器右键「编辑」就是它，登记过编辑器的
+    /// 关联（`.vbs` / `.cmd` / `.bat`，或用户给 VS Code 加过 edit 动词的）都会照办。
+    ///
+    /// 干净系统上很多类型**根本没有** `edit` 动词（实测 `.txt` / `.ps1` / `.md` /
+    /// `.json` 都没有），这时退回系统自带的记事本。不能退回关联的 `open`：
+    /// `.ps1` 的 open 关联有可能把脚本**执行**起来，那不是「编辑」。
+    pub fn edit_file(path: &Path) -> Result<(), String> {
+        // 静默调用：没有 `edit` 关联时 Shell 默认会弹一个「没有关联的应用」
+        // 错误框，用户点掉才轮到我们的记事本兜底 —— 那个框纯属噪音
+        // （SEE_MASK_FLAG_NO_UI 只抑制它的 UI，失败照样能拿到错误码）。
+        if invoke_verb_on_idlist(path, "edit", "「编辑」", true).is_ok() {
+            return Ok(());
+        }
+        let exe = Path::new("notepad.exe");
+        let args = quote_launch_arg(&path.to_string_lossy());
+        shell_launch_with(exe, &args, None)
     }
 
     /// 解出快捷方式（`.lnk`）指向的目标路径。
@@ -923,14 +943,19 @@ mod imp {
     ///
     /// 走 IDList 而不是 `lpFile`：回收站的条目只有 parsing name（`$R` 临时文件
     /// 的真实路径不存在），只有 PIDL 这条路能让回收站自己的 Shell 扩展接住。
-    fn invoke_verb_on_idlist(parsing_name: &Path, verb_name: &str, what: &str) -> Result<(), String> {
+    fn invoke_verb_on_idlist(
+        parsing_name: &Path,
+        verb_name: &str,
+        what: &str,
+        silent: bool,
+    ) -> Result<(), String> {
         use std::os::windows::ffi::OsStrExt;
         // COM 用项目已启用 feature 的 `windows` crate；Shell 结构体用 `windows-sys`
         // 的 POD 定义（windows-sys 未启用 Win32_System_Com）。
         use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
         use windows_sys::Win32::UI::Shell::{
-            Common::ITEMIDLIST, ShellExecuteExW, SHParseDisplayName, SEE_MASK_INVOKEIDLIST,
-            SHELLEXECUTEINFOW,
+            Common::ITEMIDLIST, ShellExecuteExW, SHParseDisplayName, SEE_MASK_FLAG_NO_UI,
+            SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -958,6 +983,10 @@ mod imp {
             let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
             info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
             info.fMask = SEE_MASK_INVOKEIDLIST;
+            if silent {
+                // 失败时别让 Shell 弹自己的错误框：调用方有兜底（记事本）。
+                info.fMask |= SEE_MASK_FLAG_NO_UI;
+            }
             info.hwnd = owner_hwnd(0);
             info.lpVerb = verb.as_ptr();
             info.lpIDList = pidl.cast();
@@ -965,7 +994,7 @@ mod imp {
             let ok = ShellExecuteExW(&mut info);
             CoTaskMemFree(Some(pidl as *const std::ffi::c_void));
             if ok == 0 {
-                return Err(format!("Shell 未能打开{what}对话框"));
+                return Err(format!("Shell 未能执行{what}"));
             }
         }
         Ok(())
@@ -1210,6 +1239,9 @@ mod imp {
     }
     pub fn show_open_with(_path: &Path) -> Result<(), String> {
         Err("「打开方式」对话框仅在 Windows 支持".into())
+    }
+    pub fn edit_file(_path: &Path) -> Result<(), String> {
+        Err("「编辑」仅在 Windows 支持".into())
     }
     pub fn create_shortcuts(
         _paths: &[PathBuf],

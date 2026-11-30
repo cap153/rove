@@ -1180,6 +1180,22 @@ mod imp {
     /// 用户在吸附窗里点选时先过这一关：对话框可能已经被关掉、切走或被重建
     /// （跳转后 DirectUI 会重建、旧句柄作废），继续往旧句柄写字符串只会静默失败，
     /// 表现为「点了没反应」而且永远不恢复。
+    /// 当前对话框的几何 `(x, y, w, placement)`，只读窗口属性（不发跨进程消息），
+    /// 可以在界面线程上调用。跳转失败后用它重新锚定吸附条。
+    ///
+    /// 窗口已经没了 / 拿不到有效宽度时返回 None，调用方退回缓存的那份几何 ——
+    /// 否则会拿全 0 的矩形把吸附条摆到屏幕左上角。
+    pub fn dialog_geom(hwnd: HWND) -> Option<(i32, i32, i32, String)> {
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+            return None;
+        }
+        let (x, y, w, placement) = get_dialog_placement(hwnd);
+        if w <= 0 {
+            return None;
+        }
+        Some((x, y, w, placement.to_string()))
+    }
+
     pub fn target_still_valid(hwnd: HWND) -> bool {
         !hwnd.is_null() && unsafe { IsWindow(hwnd) } != 0 && probe_file_dialog(hwnd)
     }
@@ -1328,6 +1344,11 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     pub fn start_daemon() {}
+
+    /// 非 Windows 没有可吸附的对话框。
+    pub fn dialog_geom(_hwnd: *mut core::ffi::c_void) -> Option<(i32, i32, i32, String)> {
+        None
+    }
 
     /// 非 Windows 下没有吸附功能，永远视为无效目标。
     pub fn target_still_valid(_hwnd: *mut core::ffi::c_void) -> bool {

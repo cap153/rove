@@ -86,6 +86,8 @@ export struct SettingsActionItem {
     builtin: bool,
     // 压缩软件关联项：显示「编辑 / 更新」，名称不可改。
     special: bool,
+    // 「编辑」项：显示「编辑 / 恢复」（恢复 = 程序、参数、追加扩展名都回到默认）。
+    resettable: bool,
 }
 
 // 关键词输入框的失焦请求：设置页空白处点击时 +1，输入框所在的卡片监听变化。

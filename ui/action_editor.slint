@@ -154,6 +154,9 @@ export component ActionEditorDialog inherits Rectangle {
     /// 压缩关联项：层级归属 / 作用对象 / 适用扩展名由 Rove 内部判定，
     /// 页面上不展示（填了也不参与判断，只会误导）。
     in property <bool> managed: false;
+    /// 「编辑」项：作用对象 / 层级归属不展示（固定：单个文件、一级菜单），
+    /// 但适用扩展名要展示（在内置列表后面追加）。
+    in property <bool> shape-locked: false;
     in-out property <string> edit-group: "";
     in-out property <string> edit-target: "any";
     in-out property <string> edit-extensions: "";
@@ -250,6 +253,13 @@ export component ActionEditorDialog inherits Rectangle {
             }
 
             // 压缩关联项说明：只有程序和参数真正起作用。
+            if (root.shape-locked) : Text {
+                text: I18n.strings[398];
+                color: Theme.text-secondary;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+
             if (root.managed) : Text {
                 text: I18n.strings[337];
                 color: Theme.text-secondary;
@@ -342,7 +352,7 @@ export component ActionEditorDialog inherits Rectangle {
             }
 
             // 字段 4：作用对象（单选）
-            if (!root.managed) : VerticalLayout {
+            if (!root.managed && !root.shape-locked) : VerticalLayout {
                 spacing: 4px;
                 Text { text: I18n.strings[10]; color: Theme.text-secondary; font-size: 12px; }
 
@@ -369,7 +379,7 @@ export component ActionEditorDialog inherits Rectangle {
             }
 
             // 字段 5：层级归属（可输入新名称新建二级菜单；右侧箭头列出已有分组）
-            if (!root.managed) : VerticalLayout {
+            if (!root.managed && !root.shape-locked) : VerticalLayout {
                 spacing: 4px;
                 Text { text: I18n.strings[39]; color: Theme.text-secondary; font-size: 12px; }
 
