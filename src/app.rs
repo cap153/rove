@@ -21316,6 +21316,10 @@ pub(crate) fn init_dialog_jump(language: &str, theme: ThemeChoice) {
     // 同步重建结果模型会把按下时那个条目实例拆掉，松手的激活就没了
     // （表现为「要点两次才生效」）。
     window.on_focus_changed(|| {
+        // 展开/收起只取决于输入框焦点，而吸附窗本身不抢焦点：这条日志是
+        // 「点了没展开 / 没点就展开了」唯一能看到的东西。
+        let focused = with_jump(|state| state.window.get_input_focused()).unwrap_or(false);
+        logv!("[rove:dialog_jump] 输入框焦点={}", focused);
         slint::Timer::single_shot(std::time::Duration::from_millis(0), jump_refresh);
     });
 
@@ -21587,6 +21591,8 @@ pub(crate) fn hide_dialog_jump() {
         state.window.clone_strong()
     });
     if let Some(window) = window {
+        // 先收结果再隐藏：留着焦点的话，下次吸附会「自带」展开历史列表。
+        window.invoke_collapse();
         let _ = window.window().hide();
         // 不再 clear_query：防止切换输入法/失焦时清空用户输入。
         // 只有用户真正跳转或主动关闭时才清空。

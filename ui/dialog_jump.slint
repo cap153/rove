@@ -22,6 +22,8 @@ export component DialogJumpWindow inherits Window {
     width: root.window-width;
     // 仅当搜索框拥有焦点且有结果时才撑开高度，否则只显示 40px 输入框（失焦自动收缩）
     property <bool> show-results: input.has-focus && root.results.length > 0;
+    // 给 Rust 侧打日志用：两种「有时展开有时不展开」的问题只能靠它定位。
+    out property <bool> input-focused: input.has-focus;
     // 暴露实时高度给 Rust：bottom 吸附时窗口底边固定，顶边需按此值随高度上移
     out property <length> content-height: 40px + (show-results ? min(root.results.length, 8) * 36px + 8px : 0px);
     height: root.content-height;
@@ -43,12 +45,30 @@ export component DialogJumpWindow inherits Window {
         input.select-all-text();
     }
 
+    /// 收起结果（丢焦点），但**不清**已输入的文本。
+    ///
+    /// 隐藏吸附窗时调用：窗口藏起来后输入框还留着焦点的话，下次吸附会带着
+    /// 「上一轮的焦点」直接展开历史列表 —— 时有时无，观感很怪。
+    public function collapse() {
+        input.blur-input();
+    }
+
     public function clear-query() {
         input.text = "";
         root.query = "";
         // 关键：同时清空结果模型与选中项，否则列表会带着上一次的残留结果继续展开
         root.results = [];
         root.selected-index = 0;
+    }
+
+    // 兜底：点在边框 / 空白处也聚焦输入框。
+    //
+    // 声明在最前面 = 压在最底层：点在结果行或输入框上时由它们自己吃掉事件，
+    // 落不到这里；只有点在「没有控件」的地方才会命中 —— 这正是需要的语义。
+    TouchArea {
+        clicked => {
+            root.init-focus();
+        }
     }
 
     Rectangle {
