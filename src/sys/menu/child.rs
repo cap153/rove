@@ -32,17 +32,19 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DeleteMenu, DestroyMenu,
     GetCursorPos, GetForegroundWindow, GetMenuItemCount, GetMenuItemID, GetMenuState,
-    GetMenuStringW, GetSubMenu, IsWindow, RegisterClassW, SetForegroundWindow, SetWindowPos,
-    ShowWindow, TrackPopupMenuEx, HMENU, MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
-    WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetMenuStringW, GetSubMenu, IsWindow, RegisterClassW, SetForegroundWindow, SetMenuItemInfoW,
+    SetWindowPos, ShowWindow, TrackPopupMenuEx, HMENU, MENUITEMINFOW, MF_BYPOSITION, MF_CHECKED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, SWP_NOACTIVATE, SWP_NOZORDER,
+    SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DRAWITEM, WM_INITMENUPOPUP,
+    WM_MEASUREITEM, WM_MENUCHAR, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
+use windows::Win32::Graphics::Gdi::HBITMAP;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetActiveWindow, SetFocus, VK_CONTROL, VK_SHIFT,
 };
 
 use super::dark;
+use super::icons;
 use super::wire::{self, Request};
 use super::{MenuNode, Options, Target};
 
@@ -57,6 +59,10 @@ const CMIC_MASK_UNICODE: u32 = 0x4000;
 const ASFW_ANY: u32 = 0xFFFF_FFFF;
 
 thread_local! {
+    /// 本次菜单用到的图标位图。菜单显示期间系统会一直引用它们，所以不能
+    /// 创建完就释放；进程本来是一次性的（弹完就退），跟着进程走即可。
+    static MENU_ICONS: RefCell<Vec<HBITMAP>> = const { RefCell::new(Vec::new()) };
+
     /// 当前这个线程上正在 Track 的菜单：四条菜单消息要转发给它。
     static ACTIVE: RefCell<Option<IContextMenu>> = const { RefCell::new(None) };
     /// 当前菜单的裁剪选项。子菜单是**展开那一刻**才被 Shell 填内容的，
@@ -571,11 +577,40 @@ fn flush_ole_clipboard() {
     }
 }
 
+/// 给单项挂图标：把内置 alpha 蒙版染成菜单文字色做成 DIB，再 `MIIM_BITMAP`。
+///
+/// 只有 `icons::mask_for` 认得出来的项有图标，其余项保持文字 —— 系统会自动
+/// 给所有行留出图标槽，不会出现「有的项偏移、有的不偏移」。
+fn attach_icon(hmenu: HMENU, key: &str, mask: &'static [u8], icon_px: usize) {
+    let Some(bitmap) = icons::build(mask, icon_px, dark::is_dark()) else { return };
+    let info = MENUITEMINFOW {
+        cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+        fMask: MIIM_BITMAP,
+        hbmpItem: bitmap,
+        ..Default::default()
+    };
+    // 命令项按 id 定位；子菜单没有 id，改用「插入前的位置序号」。
+    let (target, by_position) = match key.strip_prefix("pos:") {
+        Some(pos) => (pos.parse::<u32>().unwrap_or(0), true),
+        None => (
+            key.parse::<u32>()
+                .unwrap_or_else(|_| u32::from_str_radix(key, 16).unwrap_or(0)),
+            false,
+        ),
+    };
+    if let Err(err) = unsafe { SetMenuItemInfoW(hmenu, target, by_position, &info) } {
+        crate::logv!("[menu] 挂图标失败 key={} err={}", key, err);
+    }
+    MENU_ICONS.with(|list| list.borrow_mut().push(bitmap));
+}
+
 fn append_nodes(
     hmenu: HMENU,
     nodes: &[MenuNode],
     next_id: &mut u32,
     map: &mut HashMap<u32, String>,
+    // 图标边长（按宿主窗口 DPI 算好）+ 深浅色：递归进子菜单也用同一套。
+    icon_px: usize,
 ) -> WinResult<()> {
     for node in nodes {
         match node {
@@ -600,6 +635,9 @@ fn append_nodes(
                 }
                 let text = wide(label);
                 unsafe { AppendMenuW(hmenu, flags, id as usize, PCWSTR(text.as_ptr()))? };
+                if let Some(mask) = icons::mask_for(key) {
+                    attach_icon(hmenu, &id.to_string(), mask, icon_px);
+                }
             }
             MenuNode::Submenu {
                 label,
@@ -608,14 +646,18 @@ fn append_nodes(
             } => {
                 let sub = unsafe { CreatePopupMenu()? };
                 APP_POPUPS.with(|list| list.borrow_mut().push(sub.0 as isize));
-                append_nodes(sub, children, next_id, map)?;
+                append_nodes(sub, children, next_id, map, icon_px)?;
                 let mut flags = MF_POPUP | MF_STRING;
                 if !enabled {
                     flags |= MF_GRAYED;
                 }
                 let text = wide(label);
+                let position = unsafe { GetMenuItemCount(Some(hmenu)) };
                 unsafe {
                     AppendMenuW(hmenu, flags, sub.0 as usize, PCWSTR(text.as_ptr()))?;
+                }
+                if let Some(mask) = icons::submenu_mask(label) {
+                    attach_icon(hmenu, &format!("pos:{position}"), mask, icon_px);
                 }
             }
         }
@@ -800,6 +842,13 @@ fn show_menu(host: HWND, job: &Request) -> bool {
         filter_hidden(hmenu, &options);
     }
 
+    // 先把宿主窗摆到菜单锚点（还没 Show）。菜单图标要按 DPI 做成固定尺寸位图，
+    // 而 per-monitor v2 下 `GetDpiForWindow` 给的是「窗口所在那块屏」的 DPI ——
+    // 窗口还停在主屏时算出来的边长，在 150% 的副屏上会偏小。
+    unsafe {
+        let _ = SetWindowPos(host, None, point.x, point.y, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
     // 3. 追加应用命令
     let options = Options {
         hide_keywords: job.hide_keywords.clone(),
@@ -813,7 +862,7 @@ fn show_menu(host: HWND, job: &Request) -> bool {
             let _ = unsafe { AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null()) };
         }
     }
-    let _ = append_nodes(hmenu, &job.nodes, &mut next_id, &mut map);
+    let _ = append_nodes(hmenu, &job.nodes, &mut next_id, &mut map, icons::target_px(host));
     trim_separators(hmenu);
 
     // 4. 显示（阻塞；嵌套消息循环中 host_proc 会转发菜单消息）
@@ -822,7 +871,7 @@ fn show_menu(host: HWND, job: &Request) -> bool {
     // 是前台窗口」。宿主窗口是零面积弹出窗：先摆到菜单锚点、不激活地显示，
     // 再把前台权交给它；菜单关后把前台权还给 Rove。
     unsafe {
-        let _ = SetWindowPos(host, None, point.x, point.y, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE);
+        // 位置上面已经摆好了，这里只负责显示。
         let _ = ShowWindow(host, SW_SHOWNOACTIVATE);
         let _ = SetForegroundWindow(host);
         let _ = SetActiveWindow(host);

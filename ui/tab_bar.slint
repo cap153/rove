@@ -1,4 +1,4 @@
-import { Theme, TabInfo, IconClose, IconTab, IconPlus } from "common.slint";
+import { Theme, TabInfo, IconClose, IconTab } from "common.slint";
 
 // 顶部标签栏：复刻 Pulse 的扁平标签样式（激活标签白底 + 主题色下边线），
 // 支持点击切换、悬停/激活显示关闭按钮、中键关闭、双击空白新建。
@@ -290,7 +290,22 @@ export component TabBar inherits Rectangle {
                                             : Theme.accent.transparentize(0.88))
                                         : Theme.accent.transparentize(0.82);
 
+                                    // 设置标签用 Lucide 齿轮（主题色烤进 PNG，两套主题各一张）；
+                                    // 其余标签仍是盘符 / 「此」「回」这样的单字角标。
+                                    if (tab.icon-text == "⚙") : Image {
+                                        width: 11px;
+                                        height: 11px;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        source: Theme.dark
+                                            ? @image-url("../assets/ui/settings-accent-dark.png")
+                                            : @image-url("../assets/ui/settings-accent-light.png");
+                                        // 非活动标签的角标本来就是暗一档的，跟着压不透明度。
+                                        opacity: (tab.active || (root.drag-index < 0 && ta.has-hover)) ? 1.0 : 0.75;
+                                    }
+
                                     Text {
+                                        visible: tab.icon-text != "⚙";
                                         text: tab.icon-text;
                                         color: Theme.dark
                                             ? ((tab.active || (root.drag-index < 0 && ta.has-hover))
@@ -414,11 +429,15 @@ export component TabBar inherits Rectangle {
             border-radius: 6px;
             background: new-ta.has-hover ? Theme.bg-hover : transparent;
 
-            IconPlus {
-                size: 11px;
-                icon-color: new-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+            Image {
+                width: 12px;
+                height: 12px;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
+                source: Theme.dark
+                    ? @image-url("../assets/ui/tabplus-on-dark.png")
+                    : @image-url("../assets/ui/tabplus-on-light.png");
+                opacity: new-ta.has-hover ? 1.0 : 0.82;
             }
 
             new-ta := TouchArea {
@@ -465,16 +484,15 @@ export component TabBar inherits Rectangle {
                 height: parent.height;
                 background: settings-ta.has-hover ? Theme.bg-hover : transparent;
 
-                Text {
-                    text: "⚙";
-                    color: settings-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
-                    font-family: Theme.symbol-font-family;
-                    font-size: 13px;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    width: 100%;
-                    height: 100%;
-                    y: -0.8px;
+                Image {
+                    width: 14px;
+                    height: 14px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    source: Theme.dark
+                        ? @image-url("../assets/ui/settings-on-dark.png")
+                        : @image-url("../assets/ui/settings-on-light.png");
+                    opacity: settings-ta.has-hover ? 1.0 : 0.82;
                 }
                 settings-ta := TouchArea {
                     clicked => { root.settings_requested(); }
@@ -487,14 +505,15 @@ export component TabBar inherits Rectangle {
                 height: parent.height;
                 background: min-ta.has-hover ? Theme.bg-hover : transparent;
 
-                // 父级是普通 Rectangle（非布局），子元素必须显式居中。
-                Rectangle {
+                Image {
+                    width: 13px;
+                    height: 13px;
                     x: (parent.width - self.width) / 2;
                     y: (parent.height - self.height) / 2;
-                    width: 10px;
-                    height: 1.1px;
-                    border-radius: 0.5px;
-                    background: min-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+                    source: Theme.dark
+                        ? @image-url("../assets/ui/winmin-on-dark.png")
+                        : @image-url("../assets/ui/winmin-on-light.png");
+                    opacity: min-ta.has-hover ? 1.0 : 0.82;
                 }
                 min-ta := TouchArea {
                     clicked => { root.window_minimize(); }
@@ -507,15 +526,15 @@ export component TabBar inherits Rectangle {
                 height: parent.height;
                 background: max-ta.has-hover ? Theme.bg-hover : transparent;
 
-                Rectangle {
+                Image {
+                    width: 12px;
+                    height: 12px;
                     x: (parent.width - self.width) / 2;
                     y: (parent.height - self.height) / 2;
-                    width: 9.5px;
-                    height: 9.5px;
-                    border-width: 1.1px;
-                    border-radius: 1.5px; // 柔和微圆角，大幅削减笨重感
-                    border-color: max-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
-                    background: transparent;
+                    source: Theme.dark
+                        ? @image-url("../assets/ui/winmax-on-dark.png")
+                        : @image-url("../assets/ui/winmax-on-light.png");
+                    opacity: max-ta.has-hover ? 1.0 : 0.82;
                 }
                 max-ta := TouchArea {
                     clicked => { root.window_maximize(); }
@@ -528,12 +547,17 @@ export component TabBar inherits Rectangle {
                 height: parent.height;
                 background: close-win-ta.has-hover ? Theme.close-hover : transparent;
 
-                IconClose {
+                Image {
+                    width: 13px;
+                    height: 13px;
                     x: (parent.width - self.width) / 2;
                     y: (parent.height - self.height) / 2;
-                    size: 10.5px; // 增大尺寸
-                    stroke-width: 1.15px; // 线宽匹配
-                    icon-color: close-win-ta.has-hover ? #FFFFFF : Theme.text-secondary;
+                    // 悬停是红底，必须换成白色那张；平时按主题取。
+                    source: close-win-ta.has-hover
+                        ? @image-url("../assets/ui/winclose-white.png")
+                        : (Theme.dark
+                            ? @image-url("../assets/ui/winclose-on-dark.png")
+                            : @image-url("../assets/ui/winclose-on-light.png"));
                 }
                 close-win-ta := TouchArea {
                     clicked => { root.window_close(); }

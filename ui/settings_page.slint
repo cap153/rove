@@ -2,7 +2,7 @@ import { I18n } from "i18n.slint";
 // 设置页面（独立标签页）。
 // 目前实现：左侧子导航 + 右侧「本地右键菜单」分组管理。
 
-import { Theme, SettingsNavItem, SettingsActionGroup, SettingsActionItem, SettingsShortcutGroup, SettingsShortcutItem, SettingsDriveItem, IconRefresh, IconClose, MenuHideBlur } from "common.slint";
+import { Theme, SettingsNavItem, SettingsActionGroup, SettingsActionItem, SettingsShortcutGroup, SettingsShortcutItem, SettingsDriveItem, IconClose, MenuHideBlur } from "common.slint";
 import { SingleLineEdit } from "single_line_edit.slint";
 
 component Toggle inherits Rectangle {
@@ -1409,7 +1409,14 @@ export component SettingsPage inherits Rectangle {
                                         alignment: center;
                                         spacing: 6px;
 
-                                        IconRefresh { size: 12px; icon-color: Theme.text-secondary; y: (parent.height - self.height) / 2; }
+                                        Image {
+                                            width: 12px;
+                                            height: 12px;
+                                            y: (parent.height - self.height) / 2;
+                                            source: Theme.dark
+                                                ? @image-url("../assets/ui/refresh-on-dark.png")
+                                                : @image-url("../assets/ui/refresh-on-light.png");
+                                        }
 
                                         Text {
                                             text: I18n.strings[80];
@@ -1531,12 +1538,22 @@ export component SettingsPage inherits Rectangle {
                                     padding-right: 8px;
                                     spacing: 12px;
 
-                                    Text {
-                                        text: drive.is-ssd ? "⚡" : "🖴";
-                                        color: drive.is-ssd ? Theme.accent : Theme.text-secondary;
-                                        font-size: 14px;
-                                        font-family: Theme.symbol-font-family;
-                                        vertical-alignment: center;
+                                    // 介质图标：固态用主题色的闪电（深色主题紫、浅色主题绿），
+                                    // 机械用灰色硬盘。
+                                    //
+                                    // 居中靠 `vertical-stretch + image-fit: contain`：
+                                    // 行是 HorizontalLayout，写死 height 会被贴到顶部。
+                                    Image {
+                                        width: 14px;
+                                        vertical-stretch: 1;
+                                        image-fit: contain;
+                                        source: drive.is-ssd
+                                            ? (Theme.dark
+                                                ? @image-url("../assets/ui/ssd-accent-dark.png")
+                                                : @image-url("../assets/ui/ssd-accent-light.png"))
+                                            : (Theme.dark
+                                                ? @image-url("../assets/ui/hdd-on-dark.png")
+                                                : @image-url("../assets/ui/hdd-on-light.png"));
                                     }
 
                                     VerticalLayout {

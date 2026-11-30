@@ -46,6 +46,11 @@ pub(super) fn set_preferred_mode(dark: bool) -> bool {
     true
 }
 
+/// 当前是否深色菜单（菜单图标染色用）。
+pub(super) fn is_dark() -> bool {
+    MODE_DARK.load(Ordering::Acquire)
+}
+
 /// `SetPreferredAppMode` 是否已经显式设过。
 pub(super) fn mode_set() -> bool {
     MODE_SET.load(Ordering::Acquire)

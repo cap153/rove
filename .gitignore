@@ -7,3 +7,14 @@ Cargo.lock
 *.pdb
 *.diff
 *.log
+
+# 调试用的临时截图 / 探针产物（仓库里的图标素材不在此列，必须提交）
+/tmp_*.png
+/shots/
+
+# Windows / 编辑器垃圾
+Thumbs.db
+desktop.ini
+.DS_Store
+*.orig
+*.rej

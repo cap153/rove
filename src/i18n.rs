@@ -120,7 +120,7 @@ pub const ZH: &[&str] = &[
     "递减",
     "视图",
     "排序方式",
-    "打开文件所在位置",
+    "打开所在位置",
     "在资源管理器中显示",
     "桌面",
     "下载",
@@ -530,7 +530,7 @@ pub const EN: &[&str] = &[
     "Descending",
     "View",
     "Sort by",
-    "Open file location",
+    "Open location",
     "Show in Explorer",
     "Desktop",
     "Downloads",
@@ -914,6 +914,18 @@ mod tests {
         assert_eq!(text("en", "移动").as_str(), "Move");
         assert_eq!(text("en", "打开").as_str(), "Open");
         assert_eq!(text("en", "禁止删除自己").as_str(), "Can't delete Rove itself");
+    }
+
+    /// 压缩关联项的标签必须能在字典里查到。
+    ///
+    /// 真实踩过的坑：`解压到"{name}\"` 与字典里的 `解压到"{name}"\` 反斜杠位置
+    /// 差一个字符，`tr()` 查不到就原样返回中文 —— 英文界面里那一项永远是中文。
+    #[test]
+    fn archive_labels_are_translated() {
+        for a in crate::ops::actions::archive_actions(None) {
+            let en = text("en", &a.label);
+            assert_ne!(en.as_str(), a.label.as_str(), "压缩项标签没有英文译文：{}", a.label);
+        }
     }
 
     #[test]

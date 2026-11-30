@@ -231,6 +231,42 @@ export component Sidebar inherits Rectangle {
                     x: 16px;
                     width: parent.width - 32px;
                     height: parent.height;
+                    spacing: 6px;
+
+                    // 段头左侧的图标。用 id 判断而不是文案：切换语言时不用重算。
+                    // 布局里写死 height 会被贴到行顶，改用「撑满行高 + contain」居中。
+                    if (item.id == "header:quick") : Image {
+                        width: 12px;
+                        vertical-stretch: 1;
+                        image-fit: contain;
+                        source: Theme.dark
+                            ? @image-url("../assets/ui/quick-on-dark.png")
+                            : @image-url("../assets/ui/quick-on-light.png");
+                    }
+                    if (item.id == "header:recent") : Image {
+                        width: 12px;
+                        vertical-stretch: 1;
+                        image-fit: contain;
+                        source: Theme.dark
+                            ? @image-url("../assets/ui/recent-on-dark.png")
+                            : @image-url("../assets/ui/recent-on-light.png");
+                    }
+                    if (item.id == "header:computer") : Image {
+                        width: 12px;
+                        vertical-stretch: 1;
+                        image-fit: contain;
+                        source: Theme.dark
+                            ? @image-url("../assets/ui/computer-on-dark.png")
+                            : @image-url("../assets/ui/computer-on-light.png");
+                    }
+                    if (item.id == "header:network" || item.id == "header:explorer-net") : Image {
+                        width: 12px;
+                        vertical-stretch: 1;
+                        image-fit: contain;
+                        source: Theme.dark
+                            ? @image-url("../assets/ui/net-on-dark.png")
+                            : @image-url("../assets/ui/net-on-light.png");
+                    }
 
                     Text {
                         text: item.label;

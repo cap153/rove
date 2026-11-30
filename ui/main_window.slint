@@ -1,7 +1,7 @@
 import { I18n } from "i18n.slint";
 // 让根组件把全局导出给 Rust（否则 include_modules! 不会生成公开类型）。
 export { I18n } from "i18n.slint";
-import { Theme, FileRow, GridLine, TabInfo, SidebarItem, StagingItem, BreadcrumbSegment, IconSearch, IconClose, IconRefresh, IconNavArrow, IconPlus, IconSplit, SettingsNavItem, SettingsActionGroup, SettingsShortcutGroup, SettingsDriveItem, TypeFilterItem } from "common.slint";
+import { Theme, FileRow, GridLine, TabInfo, SidebarItem, StagingItem, BreadcrumbSegment, IconClose, SettingsNavItem, SettingsActionGroup, SettingsShortcutGroup, SettingsDriveItem, TypeFilterItem } from "common.slint";
 import { TabBar } from "tab_bar.slint";
 import { Sidebar } from "sidebar.slint";
 import { FileList } from "file_list.slint";
@@ -40,14 +40,18 @@ component nav-btn inherits Rectangle {
         background: (root.enabled && nav-ta.has-hover) ? Theme.bg-hover : transparent;
         animate background { duration: 100ms; easing: ease-out; }
 
-        IconNavArrow {
+        Image {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            direction: root.direction;
-            size: 12px;
-            icon-color: root.enabled
-                ? (nav-ta.has-hover ? Theme.text-primary : Theme.text-secondary)
-                : Theme.text-disabled;
+            width: 14px;
+            height: 14px;
+            // 三个方向各一张（深/浅主题各一套）；禁用态靠压不透明度表达。
+            source: root.direction == "left"
+                ? (Theme.dark ? @image-url("../assets/ui/arrow-left-on-dark.png") : @image-url("../assets/ui/arrow-left-on-light.png"))
+                : (root.direction == "right"
+                    ? (Theme.dark ? @image-url("../assets/ui/arrow-right-on-dark.png") : @image-url("../assets/ui/arrow-right-on-light.png"))
+                    : (Theme.dark ? @image-url("../assets/ui/arrow-up-on-dark.png") : @image-url("../assets/ui/arrow-up-on-light.png")));
+            opacity: !root.enabled ? 0.32 : (nav-ta.has-hover ? 1.0 : 0.82);
         }
     }
 
@@ -1096,11 +1100,17 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     background: refresh-ta.has-hover ? Theme.bg-hover : transparent;
                     animate background { duration: 100ms; easing: ease-out; }
 
-                    IconRefresh {
+                    Image {
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
-                        size: 14px;
-                        icon-color: refresh-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+                        width: 14px;
+                        height: 14px;
+                        // Lucide「rotate-cw」：颜色烤进位图里（深/浅主题各一张），
+                        // 悬停靠不透明度提亮 —— 位图没法像矢量图标那样换色。
+                        source: Theme.dark
+                            ? @image-url("../assets/ui/refresh-on-dark.png")
+                            : @image-url("../assets/ui/refresh-on-light.png");
+                        opacity: refresh-ta.has-hover ? 1.0 : 0.82;
                     }
 
                     refresh-ta := TouchArea {
@@ -1121,11 +1131,15 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     background: newfolder-ta.has-hover ? Theme.bg-hover : transparent;
                     animate background { duration: 100ms; easing: ease-out; }
 
-                    IconPlus {
+                    Image {
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
-                        size: 12px;
-                        icon-color: newfolder-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+                        width: 15px;
+                        height: 15px;
+                        source: Theme.dark
+                            ? @image-url("../assets/ui/newfolder-on-dark.png")
+                            : @image-url("../assets/ui/newfolder-on-light.png");
+                        opacity: newfolder-ta.has-hover ? 1.0 : 0.82;
                     }
 
                     newfolder-ta := TouchArea {
@@ -1146,16 +1160,15 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     background: view-ta.has-hover ? Theme.bg-hover : transparent;
                     animate background { duration: 100ms; easing: ease-out; }
 
-                    Text {
-                        text: "▦";
-                        color: view-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
-                        font-family: Theme.symbol-font-family;
-                        font-size: 13px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                        width: 100%;
-                        height: 100%;
-                        y: -0.3px;
+                    Image {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: 14px;
+                        height: 14px;
+                        source: Theme.dark
+                            ? @image-url("../assets/ui/view-on-dark.png")
+                            : @image-url("../assets/ui/view-on-light.png");
+                        opacity: view-ta.has-hover ? 1.0 : 0.82;
                     }
 
                     view-ta := TouchArea {
@@ -1176,11 +1189,18 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     background: root.is-split ? Theme.accent : (split-ta.has-hover ? Theme.bg-hover : transparent);
                     animate background { duration: 100ms; easing: ease-out; }
 
-                    IconSplit {
+                    Image {
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
-                        size: 13px;
-                        icon-color: root.is-split ? Theme.accent-text : (split-ta.has-hover ? Theme.text-primary : Theme.text-secondary);
+                        width: 14px;
+                        height: 14px;
+                        // 分屏态是主题色实底，图标必须用白色那张。
+                        source: root.is-split
+                            ? @image-url("../assets/ui/split-white.png")
+                            : (Theme.dark
+                                ? @image-url("../assets/ui/split-on-dark.png")
+                                : @image-url("../assets/ui/split-on-light.png"));
+                        opacity: (root.is-split || split-ta.has-hover) ? 1.0 : 0.82;
                     }
 
                     split-ta := TouchArea {
@@ -1219,11 +1239,13 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                         padding-right: 6px;
                         height: parent.height;
 
-                        IconSearch {
+                        Image {
                             width: 14px;
                             height: 14px;
                             y: (parent.height - self.height) / 2;
-                            size: 13px;
+                            source: Theme.dark
+                                ? @image-url("../assets/ui/search-on-dark.png")
+                                : @image-url("../assets/ui/search-on-light.png");
                         }
 
                         filter-input := SingleLineEdit {

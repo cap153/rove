@@ -296,7 +296,9 @@ pub fn archive_actions(tool: Option<&crate::sys::archive::Tool>) -> Vec<ActionEn
         ),
         make(
             ARCHIVE_EXTRACT_ID,
-            r#"解压到"{name}\""#,
+            // 必须与 `i18n.rs` 里的键一字不差（`解压到"{name}"\`），否则英文界面
+            // 会原样显示中文 —— 反斜杠在引号**后面**，不是前面。
+            r#"解压到"{name}"\"#,
             &extract_program,
             &extract_args,
         ),
@@ -1117,10 +1119,26 @@ pub fn heal_full(entries: &[ActionEntry]) -> Vec<ActionEntry> {
         let custom = !e.builtin && e.tool.is_empty();
         let archive = is_archive_action(&e.id);
         if custom || archive {
-            out.push(e.clone());
+            let mut e = e.clone();
+            // 压缩项的标签由代码定义（设置页里也锁着不允许改），老配置里存下来的
+            // 旧写法要跟着换掉，否则 `tr()` 查不到就一直显示中文。
+            if archive {
+                if let Some(default) = archive_label(&e.id) {
+                    e.label = default;
+                }
+            }
+            out.push(e);
         }
     }
     out
+}
+
+/// 压缩关联项的默认标签（代码里的定义，与 `archive_actions` 同源）。
+fn archive_label(id: &str) -> Option<String> {
+    archive_actions(None)
+        .into_iter()
+        .find(|a| a.id == id)
+        .map(|a| a.label)
 }
 
 fn str_field(table: &toml_edit::Table, key: &str) -> Option<String> {

@@ -231,6 +231,7 @@ pub(crate) fn keyword_hit(label: &str, keywords: &[String]) -> bool {
 mod child;
 #[cfg(windows)]
 mod dark;
+mod icons;
 #[cfg(windows)]
 mod imp;
 #[cfg(windows)]

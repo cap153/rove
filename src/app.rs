@@ -10896,7 +10896,7 @@ impl App {
                 let pane = self.state.active().active();
                 let is_search = !pane.filter.trim().is_empty() || !pane.deep_entries.is_empty();
                 if is_search {
-                    nodes.push(item(CMD_OPEN_LOCATION, self.tr("打开文件所在位置").as_str(), true));
+                    nodes.push(item(CMD_OPEN_LOCATION, self.tr("打开所在位置").as_str(), true));
                 }
                 // 「在资源管理器中显示」由设置页「一级菜单」开关控制显隐。
                 #[cfg(windows)]
