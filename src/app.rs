@@ -2965,7 +2965,8 @@ impl App {
                     self.scroll_to_index = Some(*pos);
                     // 滚的是“新文件所在的那一栏”，不是聚焦栏（跨分屏拖放）。
                     self.scroll_to_pane = Some(result.pane);
-                    // 粘贴/还原后选中它们（资源管理器同款）；新建文件夹不选（正在重命名）。
+                    // 粘贴/还原/新建后选中它们（资源管理器同款：新建的那一项就是选中项，
+                    // 随后进重命名；没有选中项会让「点图标退出重命名」变得无处落脚）。
                     if self.scroll_select {
                         pane.anchor = Some(first.clone());
                         pane.selection = matched.iter().map(|(_, p)| p.clone()).collect();
@@ -14642,9 +14643,8 @@ impl App {
                 // 否则随后到达的列举会对着旧快照做 diff。
                 self.shell_new_watch = None;
 
-                // 关键诊断（ROVE_LOG=1）：用户反馈「新建文件夹有概率没默认选中，
-                // 但名称框可以编辑」。这条链路跨异步列举 + 行模型重建，逐环打点，
-                // 回来测试时看哪一环断了即可定位。
+                // 诊断（ROVE_LOG=1）：这条链路跨异步列举 + 行模型重建，
+                // 逐环打点，出问题时看哪一环断了即可定位。
                 logln!(
                     "[new-folder] created={} scroll_select_prev={} scroll_to_paths_prev={} rename_path_prev={}",
                     path.display(),
@@ -14665,7 +14665,9 @@ impl App {
                     }],
                 });
                 self.scroll_to_paths = vec![path.clone()];
-                self.scroll_select = false;
+                // 选中它再进重命名：列表落地后若是「有重命名但没有任何选中项」，
+                // 用户点自己的图标或别的文件图标都只会退出重命名，什么也不会被选中。
+                self.scroll_select = true;
                 self.reveal_pane = Some(self.state.active().active_pane);
                 self.reload_active();
                 let new_path = path.clone();
@@ -14734,7 +14736,8 @@ impl App {
             }],
         });
         self.scroll_to_paths = vec![path.clone()];
-        self.scroll_select = false;
+        // 与新建文件夹一致：先选中再进重命名。
+        self.scroll_select = true;
         self.reveal_pane = Some(self.state.active().active_pane);
         self.reload_active();
         self.begin_rename(&path.clone());
