@@ -373,23 +373,62 @@ mod release_notes {
         out
     }
 
-    /// 把 `fix: 文案` / `fix：文案` 拆成（前缀，文案）；没有前缀就整条算文案。
+    /// 把 `fix: 文案` / `fix：文案` / `feat(split): 文案` 拆成（前缀，文案）。
+    ///
+    /// 容错按实际提交历史来：中英文冒号都认（`fix：`）、冒号两侧多打的空格忽略、
+    /// 带 scope 的 `feat(split):` 也算同一个类型。
     fn split_prefix(segment: &str) -> (String, &str) {
+        // 中文前缀（`修复：…`）先认掉：中文不是 ascii 字母，下面的扫描会直接放弃。
+        for (word, kind) in [
+            ("新功能", "feat"),
+            ("新设置", "setting"),
+            ("改进", "improve"),
+            ("修复", "fix"),
+            ("文档", "docs"),
+            ("杂项", "chore"),
+        ] {
+            if let Some(rest) = segment.strip_prefix(word) {
+                let rest = rest.trim_start_matches([' ', '\t']);
+                for colon in [':', '：'] {
+                    if let Some(text) = rest.strip_prefix(colon) {
+                        return (kind.to_string(), text);
+                    }
+                }
+            }
+        }
+
+        let mut depth = 0usize;
         let mut end = None;
         for (i, ch) in segment.char_indices() {
             match ch {
-                // `：` 是 3 字节，必须按字符长度截，否则切在多字节字符中间。
-                ':' | '：' => {
+                '(' => {
+                    if depth > 0 {
+                        return (String::new(), segment);
+                    }
+                    depth = 1;
+                }
+                ')' => {
+                    if depth == 0 {
+                        return (String::new(), segment);
+                    }
+                    depth = 0;
+                }
+                ':' | '：' if depth == 0 => {
+                    // `：` 是 3 字节，必须按字符长度截，否则切在多字节字符中间。
                     end = Some((i, ch.len_utf8()));
                     break;
                 }
-                c if c.is_ascii_alphabetic() || c == '-' || c == '_' => {}
+                // 冒号前的空格（`feat :`）不算破坏前缀。
+                ' ' | '\t' if depth == 0 => {}
+                c if c.is_ascii_alphanumeric() || c == '-' || c == '_' => {}
                 // 第一个词里出现别的字符就不再当前缀看（「拖拽不跟手：…」不算前缀）。
                 _ => return (String::new(), segment),
             }
         }
         let Some((at, width)) = end else { return (String::new(), segment) };
-        let kind = segment[..at].to_ascii_lowercase();
+        let raw = segment[..at].trim().to_ascii_lowercase();
+        // `feat(split)` → `feat`
+        let kind = raw.split('(').next().unwrap_or("").trim().to_string();
         if kind.is_empty() || kind.len() > 12 {
             return (String::new(), segment);
         }
