@@ -969,6 +969,8 @@ enum RefreshReason {
     ShellDrives,
     /// 窗口重新获得焦点：只用来补刷网络路径（见 `refresh_remote_panes_on_focus`）。
     Focus,
+    /// 回收站内容变化（`$Recycle.Bin\<SID>` 上的文件系统信号，见 `on_recycle_changed`）。
+    Recycle,
 }
 
 impl RefreshReason {
@@ -978,6 +980,7 @@ impl RefreshReason {
             Self::Mtime => "mtime",
             Self::ShellDrives => "盘符",
             Self::Focus => "激活",
+            Self::Recycle => "回收站",
         }
     }
 }
@@ -1000,6 +1003,13 @@ fn follow_rename_in_set(
     set.remove(&hit);
     set.insert(new.to_path_buf());
     true
+}
+
+/// 当前用户的 SID（进程内只查一次）：回收站的目录名就是它。
+fn user_sid() -> Option<&'static str> {
+    static SID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SID.get_or_init(crate::sys::shell::current_user_sid)
+        .as_deref()
 }
 
 /// 是不是盘符根（`E:\`、`\\server\share` 不算）。
@@ -1162,6 +1172,9 @@ pub struct App {
     refresh_defer_at: Option<std::time::Instant>,
     /// 上一次「窗口激活 → 补刷网络路径」的时刻（切来切去时别每次都重列）。
     remote_focus_at: Option<std::time::Instant>,
+    /// 回收站信号请求 / 结果通道。
+    recycle_sig_tx: std::sync::mpsc::Sender<Vec<PathBuf>>,
+    recycle_sig_rx: std::sync::mpsc::Receiver<Vec<(PathBuf, Option<crate::fs::DirSignal>)>>,
     /// 等着交给后台线程解析的 `.lnk`（列表落地时收集，250ms 定时器统一送走）。
     ///
     /// 不在这里直接起线程：`apply_list_result` 里还借着 `&mut self.state`，
@@ -1298,10 +1311,14 @@ pub struct App {
     /// 格子自己的 hover 上报值（-1 = 指针不在任何格子上）。
     /// 与 overlay_hovered 取或，决定最终悬停索引。
     cell_hovered: [i32; 2],
-    /// 名称浮层诊断日志的节流签名（视图 / 分屏 / 截断行数）。
-    tip_log_sig: Option<(String, usize, usize)>,
-    /// 缩略图诊断（ROVE_LOG=1 可观测）：当前可视窗口签名，变了才重新打印一轮。
-    thumb_diag_sig: Option<(String, usize, usize, usize, usize)>,
+    /// 名称浮层诊断日志的节流签名（视图 / 分屏）。
+    ///
+    /// 只按这两项节流：截断行数会随滚动来回抖，带上它等于每个滚动档都写一行。
+    tip_log_sig: Option<(String, usize)>,
+    /// 缩略图诊断（ROVE_LOG=1 可观测）：视图 / 分栏签名，变了才重新打印一轮。
+    ///
+    /// 签名里不含 `first` / `count`：它们随滚动每档都变，带上就等于滚动刷屏。
+    thumb_diag_sig: Option<(String, usize, usize, usize)>,
     /// 本窗口还可打印多少条「发出 / 到图」明细（用完后本轮静默）。
     thumb_diag_left: u32,
     thumb_diag_got: u32,
@@ -1557,6 +1574,28 @@ pub struct App {
     /// 驱动器 / 网络位置变更通知的注册句柄（Drop 时注销）。
     #[cfg(windows)]
     shell_watch: Option<crate::sys::shell::ShellChangeWatch>,
+    /// 回收站的实际存储目录（`<盘>:\$Recycle.Bin\<SID>`）上的文件系统信号。
+    ///
+    /// 回收站视图在 Shell 里是**虚拟文件夹**：`SHChangeNotifyRegister` 以它为根
+    /// 注册**不送任何事件**（实测删文件进回收站一条都没来）。但它的真身是磁盘上
+    /// 一个普通目录，`$R…`/`$I…` 的增删跟别的目录一模一样，所以用 `DirSignal`
+    /// 监听那个目录 —— 删除、还原、清空全都表现为「这里变了」。
+    recycle_signals: std::collections::HashMap<PathBuf, crate::fs::DirSignal>,
+    /// 上一次请求监听的目录集合（避免每 250ms 重复发请求）。
+    recycle_watch_dirs: Vec<PathBuf>,
+    /// 回收站列表里条目所在的目录（用来反推要监听的 `$Recycle.Bin\\<SID>`）。
+    recycle_entries_dirs: Vec<PathBuf>,
+    /// 上面那份目录刚更新过，等定时器里统一重算目标集合。
+    recycle_dirs_dirty: bool,
+    /// 上一次补建回收站监听目录的时刻（10 秒重试）。
+    recycle_retry_at: Option<std::time::Instant>,
+    /// 已经报过「建不出信号」的目录。空读卡器 / 没插卡的口子会一直建不出来，
+    /// 每 10 秒重试一次是必要的，但每 10 秒往日志里写一行就没必要了。
+    recycle_failed: std::collections::HashSet<PathBuf>,
+    /// 上一次请求的目录个数（只为了不重复写同一行日志）。
+    recycle_last_missing: usize,
+    /// 上一次因回收站变更重列的时刻（1 秒节流）。
+    recycle_reload_at: Option<std::time::Instant>,
     /// 侧栏与空闲重扫的周期定时器（15s）。
     /// 不能与 `refresh_timer`（1s 目录轮询）共用：Slint Timer 重复 start
     /// 会以后一次为准，共用会把 1s 轮询错降为 15s。
@@ -1632,6 +1671,11 @@ impl App {
         let (signal_out_tx, signal_rx) =
             mpsc::channel::<Vec<(PathBuf, Option<crate::fs::DirSignal>)>>();
         spawn_dir_signal_factory(signal_req_rx, signal_out_tx);
+        // 回收站目录单独一条：它不由面板路径驱动，而是列表落地时按条目反推。
+        let (recycle_sig_tx, recycle_sig_req_rx) = mpsc::channel::<Vec<PathBuf>>();
+        let (recycle_sig_out_tx, recycle_sig_rx) =
+            mpsc::channel::<Vec<(PathBuf, Option<crate::fs::DirSignal>)>>();
+        spawn_dir_signal_factory(recycle_sig_req_rx, recycle_sig_out_tx);
         let (mtime_probe_tx, mtime_probe_req_rx) = mpsc::channel::<Vec<PathBuf>>();
         let (mtime_probe_out_tx, mtime_probe_rx) = mpsc::channel::<Vec<DirMtimeProbe>>();
         spawn_mtime_probe(mtime_probe_req_rx, mtime_probe_out_tx);
@@ -1657,6 +1701,15 @@ impl App {
             mtime_probe_rx,
             mtime_probe_busy: false,
             dir_signals: std::collections::HashMap::new(),
+            recycle_signals: std::collections::HashMap::new(),
+            recycle_watch_dirs: Vec::new(),
+            recycle_entries_dirs: Vec::new(),
+            recycle_dirs_dirty: false,
+            recycle_retry_at: None,
+            recycle_failed: std::collections::HashSet::new(),
+            recycle_last_missing: 0,
+            recycle_sig_tx,
+            recycle_sig_rx,
             signal_req_tx,
             signal_rx,
             signal_check_at: None,
@@ -1817,6 +1870,7 @@ impl App {
             signal_timer: Timer::default(),
             #[cfg(windows)]
             shell_watch: None,
+            recycle_reload_at: None,
             sidebar_periodic_timer: Timer::default(),
             rename_defer_timer: Timer::default(),
             shell_open_timer: Timer::default(),
@@ -2145,6 +2199,166 @@ impl App {
         self.request_sidebar_probe();
         // 列表（「此电脑」里的盘符行）走排队：用户可能正开着菜单或重命名。
         self.queue_refresh(None, RefreshReason::ShellDrives);
+    }
+
+    /// 给回收站视图挂文件系统信号。
+    ///
+    /// 目标目录 = 当前条目的父目录 ∪ **每个本地盘**的 `<根>\\$Recycle.Bin\\<SID>`：
+    /// 每个盘都有自己的回收站目录，桌面上的「回收站」是它们拼起来的视图，
+    /// 只盯系统盘会漏掉别的盘的删除（真机上 D 盘删文件就是这种情况）。
+    ///
+    /// 只给「还没有句柄」的目录发请求，并保留 10 秒一次的重试：某个盘第一次
+    /// 删文件时才创建出 `$Recycle.Bin` 目录，那之前建句柄会失败。
+    fn request_recycle_signals(&mut self) {
+        let mut dirs = self.recycle_entries_dirs.clone();
+        if let Some(sid) = user_sid() {
+            for root in crate::sys::shell::local_volume_roots() {
+                // `root` 已经以反斜杠结尾（`D:\`），这里不要再补一个。
+                dirs.push(PathBuf::from(format!("{root}$Recycle.Bin\\{sid}")));
+            }
+        }
+        dirs.sort();
+        // 大小写不敏感去重：条目反推出来的是 `$RECYCLE.BIN`，盘符拼出来的是
+        // `$Recycle.Bin`，直接 `dedup()` 会把同一目录当成两个。
+        dirs.dedup_by(|a, b| crate::fs::dir::same_path_loose(a, b));
+        self.recycle_watch_dirs = dirs;
+        // 目标里已经不需要的句柄丢掉（例如盘被拔掉）。比较要宽松：条目反推的
+        // 是 `$RECYCLE.BIN`、盘符拼的是 `$Recycle.Bin`，严格比较会当成两个目录
+        // 反复建/丢句柄。
+        let keep: Vec<PathBuf> = self.recycle_watch_dirs.clone();
+        self.recycle_signals.retain(|path, _| {
+            keep.iter()
+                .any(|k| crate::fs::dir::same_path_loose(k, path))
+        });
+        self.send_missing_recycle_signals();
+        // 重算本身就是「这一轮」的起点：下一次重算在 10 秒后，而不是每个
+        // 250ms tick 都问一遍盘符。
+        self.recycle_retry_at = Some(std::time::Instant::now());
+    }
+
+    /// 把「想要但还没有」的回收站监听目录发给后台线程去建。
+    fn send_missing_recycle_signals(&mut self) {
+        let missing: Vec<PathBuf> = self
+            .recycle_watch_dirs
+            .iter()
+            .filter(|d| {
+                !self
+                    .recycle_signals
+                    .keys()
+                    .any(|k| crate::fs::dir::same_path_loose(k, d))
+            })
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        if missing.len() != self.recycle_last_missing {
+            self.recycle_last_missing = missing.len();
+            logv!("[recycle] 请求监听 {} 个目录", missing.len());
+        }
+        if self.recycle_sig_tx.send(missing).is_ok() {
+            self.recycle_retry_at = Some(std::time::Instant::now());
+        }
+    }
+
+    /// 查一遍回收站目录的文件系统信号（250ms 定时器调用）。
+    ///
+    /// 没有面板停在回收站时把句柄全丢掉：这类句柄没必要常驻，重开视图时
+    /// 列表落地会重新请求。
+    fn poll_recycle_signals(&mut self) {
+        let recycle = crate::fs::drives::recycle_virtual_path();
+        let open = self.state.tabs.iter().any(|tab| {
+            tab.kind == crate::state::TabKind::Explorer
+                && tab
+                    .panes
+                    .iter()
+                    .any(|p| p.path.as_deref() == Some(recycle.as_path()))
+        });
+        if !open {
+            if !self.recycle_signals.is_empty() {
+                self.recycle_signals.clear();
+                self.recycle_watch_dirs.clear();
+            }
+            // 在途请求的结果也要收掉，否则通道里会一直积着。
+            while self.recycle_sig_rx.try_recv().is_ok() {}
+            return;
+        }
+        while let Ok(list) = self.recycle_sig_rx.try_recv() {
+            for (path, signal) in list {
+                match signal {
+                    Some(signal) => {
+                        logv!("[recycle] 已建立信号 {:?}", path);
+                        self.recycle_failed.remove(&path);
+                        self.recycle_signals.insert(path, signal);
+                    }
+                    None => {
+                        // 每个目录只报一次：空读卡器会一直建不出来。
+                        if self.recycle_failed.insert(path.clone()) {
+                            logv!("[recycle] 建不出信号（只报一次）：{:?}", path);
+                        }
+                    }
+                }
+            }
+        }
+        // 列表刚落地过：重算目标集合（每个本地盘 + 条目反推的目录）。
+        // 列表刚落地过，或者 10 秒到了：重算目标集合再补缺失的句柄。
+        //
+        // 10 秒那一档是必要的：某个盘第一次删文件时才创建出 `$Recycle.Bin`，
+        // 那之前建句柄会失败；同理，刚插上的 U 盘只有在这里重新问一遍盘符
+        // 才会被纳入监听（`GetLogicalDrives` + `GetDriveTypeW` 都是内存查询）。
+        let retry_due = self
+            .recycle_retry_at
+            .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(10));
+        if self.recycle_dirs_dirty || retry_due {
+            self.recycle_dirs_dirty = false;
+            self.request_recycle_signals();
+        }
+        let mut changed = false;
+        let mut lost: Vec<PathBuf> = Vec::new();
+        for (path, signal) in &self.recycle_signals {
+            match signal.poll() {
+                crate::fs::SignalState::Quiet => {}
+                crate::fs::SignalState::Changed => changed = true,
+                crate::fs::SignalState::Lost => lost.push(path.clone()),
+            }
+        }
+        let had_loss = !lost.is_empty();
+        for path in lost {
+            logv!("[recycle] 信号失效，重建：{:?}", path);
+            self.recycle_signals.remove(&path);
+        }
+        if had_loss {
+            // 目录被删 / 盘被拔之后可能又回来了：立刻补建，别等 10 秒。
+            self.send_missing_recycle_signals();
+        }
+        if changed {
+            self.on_recycle_changed();
+        }
+    }
+
+    /// 回收站里的内容变了（别处删进来 / 还原 / 清空）：重列正在看它的面板。
+    ///
+    /// 1 秒节流：一次删除会在站内产生好几条事件。没有面板停在回收站时什么都不做。
+    fn on_recycle_changed(&mut self) {
+        let due = self
+            .recycle_reload_at
+            .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1));
+        if !due {
+            return;
+        }
+        let recycle = crate::fs::drives::recycle_virtual_path();
+        let open = self.state.tabs.iter().any(|tab| {
+            tab.kind == crate::state::TabKind::Explorer
+                && tab
+                    .panes
+                    .iter()
+                    .any(|p| p.path.as_deref() == Some(recycle.as_path()))
+        });
+        if !open {
+            return;
+        }
+        self.recycle_reload_at = Some(std::time::Instant::now());
+        self.queue_refresh(Some(recycle), RefreshReason::Recycle);
     }
 
     /// 让「打开着的目录」和手上的内核信号对齐：缺的让后台线程去建，关掉的丢掉。
@@ -2614,13 +2828,7 @@ impl App {
                     .iter()
                     .filter_map(|&ei| pane.entries.get(ei))
                     .filter(|e| !e.is_dir && crate::sys::shell::is_shortcut(&e.path))
-                    .filter(|e| {
-                        let key = e.path.to_string_lossy().to_lowercase();
-                        cache
-                            .lock()
-                            .map(|m| !m.contains_key(&key))
-                            .unwrap_or(false)
-                    })
+                    .filter(|e| lnk_needs_probe(&e.path, &cache))
                     .map(|e| e.path.clone())
                     .take(200)
                     .collect();
@@ -2630,6 +2838,18 @@ impl App {
                     }
                     self.lnk_warm.extend(links);
                 }
+            }
+            // 回收站：算出「站里的东西可能落在哪些目录」，给它们挂文件系统信号
+            // （Shell 以虚拟文件夹为根注册通知实测一条事件都不送）。
+            // 这里还借着 `&mut self.state`，不能直接调 `&mut self` 的方法：
+            // 先记下条目所在目录，250ms 定时器里再算目标集合。
+            if pane.path.as_deref() == Some(crate::fs::drives::recycle_virtual_path().as_path()) {
+                self.recycle_entries_dirs = pane
+                    .entries
+                    .iter()
+                    .filter_map(|e| e.path.parent().map(|p| p.to_path_buf()))
+                    .collect();
+                self.recycle_dirs_dirty = true;
             }
             // 后退/前进恢复出来的选中项里，可能有不存在的条目（文件被删、
             // 改名，或者搜索页结果变了）：核对一遍，别让状态栏报一个点不动的
@@ -8829,15 +9049,6 @@ impl App {
         let screen_row_last = screen_last
             .div_ceil(cells_per_row)
             .max(screen_row_first + 1);
-        if effective_above != OVERSCAN {
-            // 顶部钳制：窗口贴着列表开头时 `first` 里已经没有上方缓冲行。
-            // 不单独刷日志（每次重建都会命中，加载期间会刷屏）；
-            // 需要时看下面那条 `[thumb] window ... above=0`。
-            logv!(
-                "[thumb] top-clamped window: first={} count={} scroll={:.1} above={} screen_first={} core=[{},{})",
-                first, count, scroll, effective_above, screen_first, core_first, core_last
-            );
-        }
 
         // 取图边长按「这一栏」的视图算：分屏两栏视图不同时，非活动栏
         // 用活动栏的尺寸取图会拿到糊掉（或过度放大）的缩略图。
@@ -8852,7 +9063,7 @@ impl App {
         } else {
             self.ui.get_file_name_area_w_right()
         } as f32;
-        let sig = (mode.clone(), pane_index, truncated_count);
+        let sig = (mode.clone(), pane_index);
         if self.tip_log_sig.as_ref() != Some(&sig) {
             self.tip_log_sig = Some(sig);
             // 详细级：每次导航/栏宽变化都会重算一次，属布局诊断噪音。
@@ -8874,10 +9085,10 @@ impl App {
                 screen_row_last,
             )
         });
-        // 缩略图诊断（ROVE_LOG=1）：窗口一变就打印一次「这一帧按什么顺序发请求」。
-        // `vis` = 屏幕内行，`buf` = 屏幕外缓冲行。
-        // 想确认「顶部时是不是先出第 3/4 行」，看这里的序号顺序即可。
-        let diag_sig = (mode.clone(), pane_index, first, count, cells_per_row);
+        // 缩略图诊断（ROVE_LOG=1）：换视图 / 换分栏 / 换列数时打印一次「按什么
+        // 顺序发请求」。`vis` = 屏幕内行，`buf` = 屏幕外缓冲行。
+        // 不按滚动节流：那是调试排序时的一次性信息，滚动时每档重写只会淹掉日志。
+        let diag_sig = (mode.clone(), pane_index, cells_per_row, visible_rows);
         if self.thumb_diag_sig.as_ref() != Some(&diag_sig) {
             self.thumb_diag_sig = Some(diag_sig);
             self.thumb_diag_left = 24;
@@ -13844,6 +14055,10 @@ impl App {
                     if let MenuScope::Selection(paths) = &target {
                         // Shell 的选择器一次只处理一个文件（与「属性」同规矩）。
                         if let Some(first) = paths.first().cloned() {
+                            // 「选择应用」对话框会把焦点拿走再还回来，和双击打开
+                            // 别的程序是同一种正常流程：记一笔，免得焦点抖动看门狗
+                            // 把它当成异常。
+                            note_external_open();
                             // ShellExecuteEx 冷启动 OpenWith.exe 要几十毫秒到几百
                             // 毫秒，不放 UI 线程上赌运气。
                             std::thread::spawn(move || {
@@ -15705,12 +15920,14 @@ impl App {
                     let key = link.to_string_lossy().to_lowercase();
                     // 修改时间没变就不用重新解（改了指向 → 时间变了 → 重新解）。
                     let mtime = std::fs::metadata(&link).and_then(|m| m.modified()).ok();
-                    if let Ok(map) = cache.lock() {
-                        if map
-                            .get(&key)
-                            .is_some_and(|info| info.mtime == mtime && mtime.is_some())
-                        {
-                            continue;
+                    if let Ok(mut map) = cache.lock() {
+                        if let Some(info) = map.get_mut(&key) {
+                            if info.mtime == mtime && mtime.is_some() {
+                                // 把过期时刻往后推，否则调用方会一直认为它过期，
+                                // 每次列表落地都要再开一个探测线程。
+                                info.at = std::time::Instant::now();
+                                continue;
+                            }
                         }
                     }
                     let target = crate::sys::shell::shortcut_launch_info(&link)
@@ -15736,6 +15953,17 @@ impl App {
                         );
                     }
                     if let Ok(mut map) = cache.lock() {
+                        // 解不出目标时别把已经解析好的结果覆盖成空：那可能是临时的
+                        // （文件正被复制 / 占用）。快捷方式本身没变就保留旧结果，
+                        // 只把过期时刻往后推，免得 10 秒后又在同一处失败一次。
+                        if target.is_none() {
+                            if let Some(info) = map.get_mut(&key) {
+                                if info.mtime == mtime {
+                                    info.at = std::time::Instant::now();
+                                    continue;
+                                }
+                            }
+                        }
                         if map.len() > 2048 {
                             map.clear();
                         }
@@ -15745,6 +15973,7 @@ impl App {
                                 mtime,
                                 program,
                                 folder,
+                                at: std::time::Instant::now(),
                             },
                         );
                     }
@@ -15793,6 +16022,7 @@ impl App {
                                         mtime,
                                         program: launchable.then(|| target.clone()),
                                         folder: folder.then(|| target.clone()),
+                                        at: std::time::Instant::now(),
                                     },
                                 );
                             }
@@ -15825,6 +16055,22 @@ impl App {
                 } else {
                     (onto.clone(), String::new(), None)
                 };
+                // 脚本类目标（`.ps1` / `.vbs`）换成显式宿主：靠文件关联打开
+                // 只会得到记事本，拖过去的路径参数会被丢掉。脚本路径本身也要
+                // 排到参数最前面（`powershell -File <脚本> <文件…>`）。
+                let (program, extra_args, workdir) =
+                    match crate::sys::shell::script_host(&program) {
+                        Some((host, prefix)) => {
+                            let script_dir = program.parent().map(|p| p.to_path_buf());
+                            let extra = if extra_args.trim().is_empty() {
+                                prefix
+                            } else {
+                                format!("{prefix} {}", extra_args.trim())
+                            };
+                            (host, extra, script_dir.or(workdir))
+                        }
+                        None => (program, extra_args, workdir),
+                    };
                 let args = crate::sys::shell::build_launch_args(&files, &extra_args);
                 logv!(
                     "[launch] 程序={:?} 参数={:?} 工作目录={:?}",
@@ -15950,13 +16196,7 @@ impl App {
                 .flatten()
                 .filter(|(is_dir, p)| !*is_dir && crate::sys::shell::is_shortcut(p))
                 .map(|(_, p)| p.clone())
-                .filter(|p| {
-                    let key = p.to_string_lossy().to_lowercase();
-                    cached_links
-                        .lock()
-                        .map(|m| !m.contains_key(&key))
-                        .unwrap_or(false)
-                })
+                .filter(|p| lnk_needs_probe(p, &cached_links))
                 .take(200)
                 .collect();
             self.spawn_lnk_probe(links);
@@ -17020,6 +17260,7 @@ fn setup_timers(app: &Rc<RefCell<App>>) {
                     return;
                 }
                 app.poll_dir_signals();
+                app.poll_recycle_signals();
                 for (old, new) in crate::sys::shell::take_renames() {
                     app.follow_external_rename(&old, &new);
                 }
@@ -19400,6 +19641,24 @@ struct LnkInfo {
     /// 指向的**文件夹**。是文件夹时才有 —— 这种快捷方式要当文件夹落点用，
     /// 而不是「用这个快捷方式打开」。
     folder: Option<PathBuf>,
+    /// 解析时刻：只按路径判「有没有」的话，快捷方式被改了指向也不会重解
+    ///（调用方的过滤会把已经有条目的全跳过），所以过期后要允许再问一次。
+    at: std::time::Instant,
+}
+
+/// [`LnkInfo`] 多久算过期：过期后重新排进后台队列，由后台按 mtime 决定要不要真解。
+const LNK_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// 这个 `.lnk` 要不要（重新）解析：不在缓存里，或者缓存已过期。
+fn lnk_needs_probe(path: &std::path::Path, cache: &LnkCache) -> bool {
+    let key = path.to_string_lossy().to_lowercase();
+    cache
+        .lock()
+        .map(|m| {
+            m.get(&key)
+                .is_none_or(|info| info.at.elapsed() >= LNK_CACHE_TTL)
+        })
+        .unwrap_or(false)
 }
 
 /// `.lnk` 解析缓存：小写路径 → [`LnkInfo`]。
@@ -19876,7 +20135,6 @@ mod shell_notify {
 
     /// `WM_APP` 段：Shell 变更通知投递到这条消息上。
     pub const WM_APP_SHELL_CHANGE: u32 = 0x8000 + 0x7D1;
-
     static DIRTY: AtomicBool = AtomicBool::new(false);
 
     /// 窗口过程里调用：解出事件码，只有「盘符 / 介质 / 网络」才置脏。
@@ -21851,6 +22109,7 @@ mod lnk_cache_tests {
             mtime: None,
             program: program.map(PathBuf::from),
             folder: folder.map(PathBuf::from),
+            at: std::time::Instant::now(),
         }
     }
 

@@ -288,31 +288,128 @@ mod imp {
         }
     }
 
+    /// 本机所有**本地**盘的根（`C:\\`、`D:\\`…），不含网络盘 / 光驱。
+    ///
+    /// 每个盘都有自己的回收站目录 `<根>\\$Recycle.Bin\\<SID>`，而桌面上的
+    /// 「回收站」是它们拼起来的视图 —— 只盯系统盘会漏掉其它盘的删除。
+    /// 这里只做 `GetLogicalDrives` + `GetDriveTypeW`（都是内存操作，不碰磁盘），
+    /// 真正的句柄创建交给后台线程。
+    pub fn local_volume_roots() -> Vec<String> {
+        // 常量按 WinBase.h 的数值写：windows-sys 没把这组 `DRIVE_*` 导出来。
+        const DRIVE_REMOVABLE: u32 = 2;
+        const DRIVE_FIXED: u32 = 3;
+        const DRIVE_REMOTE: u32 = 4;
+        const DRIVE_CDROM: u32 = 5;
+        const DRIVE_RAMDISK: u32 = 6;
+
+        let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+        let mut roots = Vec::new();
+        for bit in 0..26u32 {
+            if mask & (1 << bit) == 0 {
+                continue;
+            }
+            let letter = (b'A' + bit as u8) as char;
+            let root = format!("{letter}:\\");
+            let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
+            // 只查本机设备表，不产生网络 I/O。
+            let kind =
+                unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(wide.as_ptr()) };
+            if kind == DRIVE_REMOTE || kind == DRIVE_CDROM {
+                continue;
+            }
+            if kind == DRIVE_REMOVABLE || kind == DRIVE_FIXED || kind == DRIVE_RAMDISK {
+                roots.push(root);
+            }
+        }
+        roots
+    }
+
+    /// 当前用户的 SID 字符串（`S-1-5-21-…`）。
+    ///
+    /// 回收站的实际存储目录是 `<盘>:\\$Recycle.Bin\\<SID>`，目录名就是 SID。
+    /// 回收站**空**的时候列不出任何条目，也就无从反推这个目录 —— 所以直接问令牌，
+    /// 用来给空回收站挂文件系统监听。
+    ///
+    /// SID 的二进制布局很简单（1 字节版本 + 1 字节子计数 + 6 字节大端机构 ID +
+    /// 若干个 u32 子项），自己格式化就不必为 `ConvertSidToStringSidW` 再开一个
+    /// windows crate 的 feature。
+    pub fn current_user_sid() -> Option<String> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        unsafe {
+            let mut token: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return None;
+            }
+            let mut needed = 0u32;
+            GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+            if needed == 0 {
+                let _ = CloseHandle(token);
+                return None;
+            }
+            // 用 u64 当底层缓冲区：`TOKEN_USER` / `SID` 需要 8 字节对齐，
+            // `Vec<u8>` 只保证 1 字节，强转指针属于未定义行为。
+            let words = (needed as usize).div_ceil(8).max(1);
+            let mut buf = vec![0u64; words];
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            );
+            let _ = CloseHandle(token);
+            if ok == 0 {
+                return None;
+            }
+            let user = &*(buf.as_ptr() as *const TOKEN_USER);
+            format_sid(user.User.Sid)
+        }
+    }
+
+    /// `PSID` → `S-1-5-21-…`。
+    unsafe fn format_sid(sid: *mut core::ffi::c_void) -> Option<String> {
+        if sid.is_null() {
+            return None;
+        }
+        let bytes = sid as *const u8;
+        let revision = *bytes;
+        let count = *bytes.add(1) as usize;
+        if count > 15 {
+            return None;
+        }
+        // 机构 ID：6 字节大端。
+        let mut authority: u64 = 0;
+        for i in 0..6 {
+            authority = (authority << 8) | *bytes.add(2 + i) as u64;
+        }
+        let mut out = format!("S-{revision}-{authority}");
+        let subs = bytes.add(8) as *const u32;
+        for i in 0..count {
+            let value = std::ptr::read_unaligned(subs.add(i));
+            out.push('-');
+            out.push_str(&value.to_string());
+        }
+        Some(out)
+    }
+
     /// 把「驱动器增删 / 介质插拔 / 网络位置变化 / 服务器断连」注册到窗口消息上。
     ///
     /// 以桌面为注册根（`fRecursive = TRUE`）：这些事件都发生在命名空间顶层，
     /// 不需要逐个盘符注册。注册成功后 Shell 会以 `WM_APP + n` 的形式投递，
     /// 载荷要用 [`read_shell_change`] 解（`SHCNRF_NewDelivery` 模式）。
     pub fn watch_drive_changes(hwnd: isize, message: u32) -> Option<ShellChangeWatch> {
-        use windows::Win32::System::Com::CoTaskMemFree;
         use windows_sys::Win32::UI::Shell::{
-            SHChangeNotifyEntry, SHChangeNotifyRegister, SHGetSpecialFolderLocation,
             CSIDL_DESKTOP, SHCNE_DRIVEADD, SHCNE_DRIVEREMOVED, SHCNE_MEDIAINSERTED,
             SHCNE_MEDIAREMOVED, SHCNE_NETSHARE, SHCNE_NETUNSHARE, SHCNE_RENAMEFOLDER,
             SHCNE_RENAMEITEM, SHCNE_SERVERDISCONNECT, SHCNE_UPDATEDIR, SHCNE_UPDATEIMAGE,
-            SHCNE_UPDATEITEM, SHCNRF_InterruptLevel, SHCNRF_NewDelivery, SHCNRF_ShellLevel,
+            SHCNE_UPDATEITEM,
         };
 
-        let mut pidl: *mut windows_sys::Win32::UI::Shell::Common::ITEMIDLIST =
-            std::ptr::null_mut();
-        // CSIDL_DESKTOP（0x0010）：命名空间根。
-        let hr = unsafe { SHGetSpecialFolderLocation(hwnd as _, CSIDL_DESKTOP as i32, &mut pidl) };
-        if hr < 0 || pidl.is_null() {
-            crate::logv!("[shell] 取桌面 PIDL 失败（0x{hr:08X}），盘符变化改由定时探测兜底");
-            return None;
-        }
-        // SHChangeNotifyRegister 会自己复制一份 PIDL，所以这里可以立刻释放。
-        let entries = [SHChangeNotifyEntry { pidl, fRecursive: 1 }];
         let events = SHCNE_DRIVEADD
             | SHCNE_DRIVEREMOVED
             | SHCNE_MEDIAINSERTED
@@ -327,6 +424,39 @@ mod imp {
             // 唯一能**确定**「这个旧路径变成了哪个新路径」的来源（别的通道都只能猜）。
             | SHCNE_RENAMEITEM
             | SHCNE_RENAMEFOLDER;
+        register_shell_watch(
+            hwnd,
+            CSIDL_DESKTOP as i32,
+            events,
+            message,
+            "驱动器 / 网络位置",
+        )
+    }
+
+    /// 通用的 `SHChangeNotifyRegister`：以 `csidl` 指向的命名空间节点为根，
+    /// `fRecursive = TRUE`，载荷用 `SHCNRF_NewDelivery` 模式投递。
+    fn register_shell_watch(
+        hwnd: isize,
+        csidl: i32,
+        events: u32,
+        message: u32,
+        what: &str,
+    ) -> Option<ShellChangeWatch> {
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::UI::Shell::{
+            SHChangeNotifyEntry, SHChangeNotifyRegister, SHGetSpecialFolderLocation,
+            SHCNRF_InterruptLevel, SHCNRF_NewDelivery, SHCNRF_ShellLevel,
+        };
+
+        let mut pidl: *mut windows_sys::Win32::UI::Shell::Common::ITEMIDLIST =
+            std::ptr::null_mut();
+        let hr = unsafe { SHGetSpecialFolderLocation(hwnd as _, csidl, &mut pidl) };
+        if hr < 0 || pidl.is_null() {
+            crate::logv!("[shell] 取 {what} 的 PIDL 失败（0x{hr:08X}）");
+            return None;
+        }
+        // SHChangeNotifyRegister 会自己复制一份 PIDL，所以这里可以立刻释放。
+        let entries = [SHChangeNotifyEntry { pidl, fRecursive: 1 }];
         let sources = SHCNRF_ShellLevel | SHCNRF_InterruptLevel | SHCNRF_NewDelivery;
         let id = unsafe {
             SHChangeNotifyRegister(
@@ -340,10 +470,10 @@ mod imp {
         };
         unsafe { CoTaskMemFree(Some(pidl as *const core::ffi::c_void)) };
         if id == 0 {
-            crate::logv!("[shell] SHChangeNotifyRegister 失败，盘符变化改由定时探测兜底");
+            crate::logv!("[shell] {what} 的通知注册失败（SHChangeNotifyRegister）");
             return None;
         }
-        crate::logln!("[shell] 已注册驱动器 / 网络位置变更通知 id={id} msg=0x{message:X}");
+        crate::logln!("[shell] 已注册{what}变更通知 id={id} msg=0x{message:X}");
         Some(ShellChangeWatch(vec![id]))
     }
 
@@ -497,8 +627,32 @@ mod imp {
                 .and_then(|e| e.to_str())
                 .map(|e| e.to_ascii_lowercase())
                 .as_deref(),
-            Some("exe") | Some("com") | Some("bat") | Some("cmd")
+            Some("exe") | Some("com") | Some("bat") | Some("cmd") | Some("ps1") | Some("vbs")
         )
+    }
+
+    /// 脚本类「程序」要用的宿主进程：`.ps1` → `powershell.exe`，`.vbs` → `wscript.exe`。
+    ///
+    /// 不能靠 `.ps1` 的文件关联去「打开」：默认机器上 `.ps1` 关联到记事本，
+    /// 拖文件上去只会把脚本当文本打开、路径参数全丢掉。这里显式指定宿主，
+    /// 返回 (宿主 exe, 要排在参数最前面的那一段)。
+    ///
+    /// 不加 `-ExecutionPolicy Bypass`：执行策略是用户/管理员的安全设置，
+    /// 被策略拦下时把 PowerShell 自己的报错原样交给用户，比我们偷偷绕过要诚实。
+    pub fn script_host(program: &Path) -> Option<(PathBuf, String)> {
+        let ext = program
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())?;
+        let script = quote_launch_arg(&program.to_string_lossy());
+        match ext.as_str() {
+            "ps1" => Some((
+                PathBuf::from("powershell.exe"),
+                format!("-NoProfile -File {script}"),
+            )),
+            "vbs" => Some((PathBuf::from("wscript.exe"), script)),
+            _ => None,
+        }
     }
 
     /// 是不是快捷方式（`.lnk`）。
@@ -1153,13 +1307,29 @@ mod tests {
 
     #[test]
     fn launch_program_whitelist() {
-        for name in ["a.exe", "a.EXE", "a.bat", "a.CMD", "a.com"] {
+        for name in ["a.exe", "a.EXE", "a.bat", "a.CMD", "a.com", "a.ps1", "a.VBS"] {
             assert!(is_launch_program(Path::new(name)), "{name} 应该认作程序");
         }
-        for name in ["a.lnk", "a.txt", "a.ps1", "a.msi", "a"] {
+        for name in ["a.lnk", "a.txt", "a.msi", "a"] {
             assert!(!is_launch_program(Path::new(name)), "{name} 不该认作程序");
         }
         assert!(is_shortcut(Path::new("x.LNK")));
         assert!(!is_shortcut(Path::new("x.exe")));
+    }
+
+    /// 脚本类目标要换成显式宿主，并且脚本路径排到参数最前面。
+    #[test]
+    fn scripts_get_an_explicit_host() {
+        let (host, prefix) = script_host(Path::new(r"D:\work\build.ps1")).unwrap();
+        assert_eq!(host, PathBuf::from("powershell.exe"));
+        // 没有空格就不用加引号（`quote_launch_arg` 的规则）。
+        assert_eq!(prefix, r"-NoProfile -File D:\work\build.ps1");
+
+        let (host, prefix) = script_host(Path::new(r"C:\a\b.vbs")).unwrap();
+        assert_eq!(host, PathBuf::from("wscript.exe"));
+        assert_eq!(prefix, r"C:\a\b.vbs");
+
+        assert!(script_host(Path::new("a.exe")).is_none());
+        assert!(script_host(Path::new("a.txt")).is_none());
     }
 }

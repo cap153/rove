@@ -533,16 +533,6 @@ fn crop_undersized_icon(w: u32, h: u32, buf: Vec<u8>, matte: bool) -> (u32, u32,
         let start = (y as usize) * stride + (left as usize) * 4;
         out.extend_from_slice(&buf[start..start + (aw as usize) * 4]);
     }
-    crate::logv!(
-        "[thumb] icon cropped {}x{} -> {}x{} box={},{} matte={}",
-        w,
-        h,
-        aw,
-        ah,
-        left,
-        top,
-        matte
-    );
     (aw, ah, out)
 }
 
