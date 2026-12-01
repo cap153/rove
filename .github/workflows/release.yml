@@ -28,7 +28,7 @@ jobs:
     name: femtovg (gnu / OpenGL)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.tag || github.event.release.tag_name }}
       - name: Install mingw
@@ -47,7 +47,7 @@ jobs:
           CC_x86_64_pc_windows_gnu: x86_64-w64-mingw32-gcc
           CXX_x86_64_pc_windows_gnu: x86_64-w64-mingw32-g++
         run: cargo build --release --target x86_64-pc-windows-gnu
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: femtovg
           path: target/x86_64-pc-windows-gnu/release/rove.exe
@@ -57,7 +57,7 @@ jobs:
     name: Skia (msvc / Direct3D 12)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.tag || github.event.release.tag_name }}
       - uses: dtolnay/rust-toolchain@stable
@@ -66,7 +66,7 @@ jobs:
           key: skia
       - name: Build
         run: cargo build --release --features skia
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: skia
           path: target/release/rove.exe
@@ -77,11 +77,11 @@ jobs:
     needs: [femtovg, skia]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.tag || github.event.release.tag_name }}
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           path: dist
 
@@ -103,10 +103,16 @@ jobs:
           TAG: ${{ inputs.tag || github.event.release.tag_name }}
         run: |
           set -euo pipefail
-          gh release upload "$TAG" \
-            "dist/skia/rove.exe#rove.exe" \
-            "dist/femtovg/rove.exe#rove_.exe" \
-            --clobber
+          # 两个构建产物都叫 rove.exe，而 `gh release upload 文件#标签` 里的 `#标签`
+          # 只是「显示名」，不会改资产的真实文件名 —— 两个上传都以 name=rove.exe
+          # 落到同一个 Release 上，第二个撞名，GitHub 返回 HTTP 404
+          # （uploads.github.com/.../assets?name=rove.exe）。下载链接又必须叫
+          # rove.exe / rove_.exe，所以先改名再上传。
+          mkdir -p dist/final
+          cp dist/skia/rove.exe dist/final/rove.exe
+          cp dist/femtovg/rove.exe dist/final/rove_.exe
+          ls -l dist/final
+          gh release upload "$TAG" dist/final/rove.exe dist/final/rove_.exe --clobber
 
       - name: Compose body
         env:
