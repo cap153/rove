@@ -3079,9 +3079,18 @@ impl App {
         // 记录最近目录（仅当前聚焦面板才写入）。
         if listed_is_active {
             if let Some(path) = listed_path {
+                let changed = self.state.recent.first() != Some(&path);
                 self.state.push_recent(&path);
-                self.config.recent = self.state.recent.clone();
-                self.config.save();
+                if changed {
+                    // 重新进入同一个目录不算变化：不再写盘（每次导航都存一遍配置
+                    // 原本是白费的 I/O）。
+                    self.config.recent = self.state.recent.clone();
+                    self.config.save();
+                    // 展开着就立刻反映这次导航；收起/隐藏时不重建（指纹里也没算它）。
+                    if self.config.show_recent && self.config.recent_expanded {
+                        self.sync_sidebar();
+                    }
+                }
             }
         }
         if tab_index == self.state.active_tab {
@@ -6990,6 +6999,22 @@ impl App {
                 .wrapping_mul(31)
                 .wrapping_add(q.id.bytes().map(|b| b as u64).sum::<u64>())
                 .wrapping_add(q.path.len() as u64);
+        }
+        // 「最近使用」的内容：展开且可见时才纳入指纹。
+        //
+        // 之前没纳入 → 切目录后侧栏不重建，展开着的那一栏一直是旧列表，要等
+        // 别的原因（缩略图回填 / 后台探测）才顺带刷新。收起或隐藏时不算，
+        // 那部分数据不显示，没必要为它重建整栏。
+        if self.config.show_recent && self.config.recent_expanded {
+            for p in &self.state.recent {
+                let text = p.to_string_lossy();
+                fingerprint = fingerprint
+                    .wrapping_mul(31)
+                    .wrapping_add(text.len() as u64);
+                for b in text.bytes() {
+                    fingerprint = fingerprint.wrapping_mul(31).wrapping_add(b as u64);
+                }
+            }
         }
         // 纳入界面语言：分区标题（快速访问 / 此电脑 / 网络位置…）是 Rust 侧
         // 用 `tr()` 生成后下发到模型的字符串，不是 Slint 绑定，切语言必须重建。
