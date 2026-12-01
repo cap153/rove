@@ -313,6 +313,8 @@ export component MainWindow inherits Window {
     in-out property <string> status-left: "";
     in-out property <string> status-right: "";
     in-out property <string> status-job: "";
+    /// 点状态栏里那条任务反馈：新版本提示跳关于页，其它内容复制到剪贴板。
+    callback status_job_clicked();
     /// 状态栏文案是否为危险提示（失败 / 超限 / 删除等），红色高亮由 Rust 判定。
     in-out property <bool> status-danger: false;
     /// 面包屑路径编辑态（点击地址栏空白处进入，Enter 确认 / Esc 取消）。
@@ -1942,12 +1944,25 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     horizontal-stretch: 1;
                 }
 
-                if (root.status-job != "") : Text {
-                    text: root.status-job;
-                    // 失败 / 名称超限 / 删除等强提醒用红色，普通提示保持主题色。
-                    color: root.status-danger ? Theme.danger : Theme.accent;
-                    font-size: 11.5px;
-                    vertical-alignment: center;
+                // 状态栏里的任务反馈：点一下有反应（新版本提示跳关于页，
+                // 其它内容复制到剪贴板），所以整块套一层 TouchArea。
+                if (root.status-job != "") : Rectangle {
+                    background: status-job-ta.has-hover ? Theme.bg-hover : transparent;
+                    border-radius: 4px;
+                    horizontal-stretch: 0;
+
+                    Text {
+                        text: root.status-job;
+                        // 失败 / 名称超限 / 删除等强提醒用红色，普通提示保持主题色。
+                        color: root.status-danger ? Theme.danger : Theme.accent;
+                        font-size: 11.5px;
+                        vertical-alignment: center;
+                    }
+
+                    status-job-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.status_job_clicked(); }
+                    }
                 }
 
                 Text {

@@ -437,6 +437,7 @@ pub const ZH: &[&str] = &[
     "启动后查一次 GitHub 上的正式版；失败不重试，也可以手动检查", // 419
     "新版本更新内容",     // 420
     "压缩到zip",          // 421
+    "发现新版本 {}，点击查看更新", // 422
 ];
 
 pub const EN: &[&str] = &[
@@ -863,6 +864,7 @@ pub const EN: &[&str] = &[
     "Checks GitHub once per launch; no retry on failure, and you can always check manually", // 419
     "What's new",         // 420
     "Compress to zip",    // 421
+    "Version {} is available, click for details", // 422
 ];
 
 /// 把设置里的语言选项解析成实际使用的字典。
@@ -1061,6 +1063,8 @@ mod tests {
         assert_eq!(EN[330], "Extract here");
         assert_eq!(ZH[421], "压缩到zip");
         assert_eq!(EN[421], "Compress to zip");
+        assert_eq!(ZH[422], "发现新版本 {}，点击查看更新");
+        assert_eq!(EN[422], "Version {} is available, click for details");
         assert_eq!(ZH[331], "解压到\"{name}\\\"");
         assert_eq!(EN[331], "Extract to \"{name}\\\"");
         assert_eq!(ZH[332], "已更新压缩软件关联：{}");

@@ -1507,6 +1507,9 @@ pub struct App {
     about_row_px: f32,
     /// 上次查到的 Release 条目：窗口尺寸变化后要按新宽度重排一遍。
     update_items: Vec<crate::about::Item>,
+    /// 状态栏那条「发现新版本…」的原文。点状态栏时拿它判断该跳关于页
+    /// 还是复制文本：其它任务反馈一律复制，只有这一条是导航。
+    update_notice: String,
     /// 连续因为「行宽变化」触发的重排次数。滚动条出现/消失会让行宽反复在
     /// W 和 W−15 之间跳，重排又会改变内容高度 —— 不设上限就可能来回抖。
     about_resync_burst: u32,
@@ -1831,6 +1834,7 @@ impl App {
             list_geom: (-1.0, 0, -1.0, false, -1.0, -1.0, 0, -1.0),
             about_row_px: 0.0,
             update_items: Vec::new(),
+            update_notice: String::new(),
             about_resync_burst: 0,
             recording_shortcut: None,
             path_probe_tx,
@@ -11763,6 +11767,7 @@ impl App {
         let checking = tr("检查中…");
         let up_to_date = tr("已是最新版本");
         let found = tr("发现新版本 {}");
+        let found_hint = tr("发现新版本 {}，点击查看更新");
         // 更新内容条目也按正文宽度折行（取查询发起那一刻的宽度）。
         let avail = self.about_avail();
         std::thread::spawn(move || {
@@ -11780,11 +11785,17 @@ impl App {
                         );
                         ui.set_update_url(release.url.as_str().into());
                         ui.set_update_notes(App::about_items_model(release.items.clone(), &lang, avail));
+                        // 状态栏换一种说法：告诉用户点一下有反应（跳关于页）；
+                        // 关于页里的状态行仍然只写版本号。
+                        let toast: SharedString =
+                            found_hint.replace("{}", &release.version).into();
+                        let notice = toast.to_string();
                         // 记住原始条目：窗口宽度变了要按新宽度重新折行/分列。
                         SESSION.with(|slot| {
                             if let Some(app) = slot.borrow().as_ref() {
                                 if let Ok(mut app) = app.try_borrow_mut() {
                                     app.update_items = release.items;
+                                    app.update_notice = notice;
                                 }
                             }
                         });
@@ -11794,16 +11805,18 @@ impl App {
                         // 状态栏也要说一声：自动检查是后台触发的，用户不会主动去
                         // 「设置 → 关于」看，只在那一页写状态等于没提示。
                         ui.set_status_danger(false);
-                        ui.set_status_job(msg.clone());
+                        ui.set_status_job(toast.clone());
                         // 状态栏是「最近一次操作反馈」，不该让这条一直挂着：
                         // 8 秒后自动撤掉（期间有别的消息就保留新的那条）。
                         slint::Timer::single_shot(std::time::Duration::from_secs(8), move || {
                             SESSION.with(|slot| {
                                 if let Some(app) = slot.borrow().as_ref() {
-                                    if let Ok(app) = app.try_borrow() {
-                                        if app.ui.get_status_job() == msg {
+                                    if let Ok(mut app) = app.try_borrow_mut() {
+                                        if app.ui.get_status_job() == toast {
                                             app.ui.set_status_job(SharedString::default());
                                         }
+                                        // 提示撤了，点状态栏就没导航的意思了。
+                                        app.update_notice.clear();
                                     }
                                 }
                             });
@@ -11816,6 +11829,7 @@ impl App {
                             if let Some(app) = slot.borrow().as_ref() {
                                 if let Ok(mut app) = app.try_borrow_mut() {
                                     app.update_items.clear();
+                                    app.update_notice.clear();
                                 }
                             }
                         });
@@ -19245,6 +19259,38 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
     });
 
     // 关于页「复制」：把版本 + 更新日志 + 许可全文写成纯文本塞剪贴板。
+    // 状态栏那条任务反馈：点「发现新版本…」跳到设置 → 关于（那里能看到更新
+    // 内容和「打开发布页」）；点其它内容就复制到剪贴板 —— 状态栏经常挂着
+    // 报错原文，能直接复制走比让用户照着敲有用。
+    {
+        let app = Rc::downgrade(app);
+        upgrade().on_status_job_clicked(move || {
+            let Some(app) = app.upgrade() else { return };
+            let text = app.borrow().ui.get_status_job().to_string();
+            if text.is_empty() {
+                return;
+            }
+            let is_update_notice = {
+                let app = app.borrow();
+                !app.update_notice.is_empty() && app.update_notice == text
+            };
+            if is_update_notice {
+                let mut app = app.borrow_mut();
+                app.update_notice.clear();
+                app.open_settings_tab(crate::state::SettingsSubpage::About, true);
+                return;
+            }
+            match ops::clipboard::set_text(&text) {
+                Ok(()) => {
+                    let app = app.borrow();
+                    let message = app.tr("已复制到剪贴板").to_string();
+                    app.set_status_job(message);
+                }
+                Err(err) => logln!("[status] 复制状态栏文字失败：{err}"),
+            }
+        });
+    }
+
     {
         let app = Rc::downgrade(app);
         upgrade().on_about_copy_clicked(move || {
