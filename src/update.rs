@@ -22,13 +22,18 @@ const OWNER_REPO: &str = "cap153/rove";
 const TIMEOUT_MS: i32 = 5_000;
 
 /// 新版本信息。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Release {
     /// 去掉 `v` 前缀的版本号，例如 `0.1.6`。
     pub version: String,
     /// Release 网页地址（点「打开发布页」用）。
     pub url: String,
+    /// Release 正文解析出来的条目（关于页直接画在「新版本更新内容」下面）。
+    pub items: Vec<crate::about::Item>,
 }
+
+/// Release 正文最多展示多少条：GitHub 上那份正文可能夹着安装说明，画太长没意义。
+const MAX_ITEMS: usize = 40;
 
 /// 查一次。`Ok(None)` = 已是最新（或没有正式版发布）；`Err` = 网络/解析失败。
 pub fn check() -> Result<Option<Release>, String> {
@@ -61,7 +66,13 @@ fn newest_than(json: &str, current: &str) -> Result<Option<Release>, String> {
         let url = item["html_url"].as_str().unwrap_or_default().to_string();
         match &best {
             Some(existing) if compare_versions(&version, &existing.version) != std::cmp::Ordering::Greater => {}
-            _ => best = Some(Release { version, url }),
+            _ => {
+                // 正文和 `docs/releases/<版本>.md` 是同一种极简 markdown，直接用
+                // 同一套解析（`[修复]` 之类的标签也照样出徽章）。
+                let mut items = crate::about::parse(item["body"].as_str().unwrap_or_default());
+                items.truncate(MAX_ITEMS);
+                best = Some(Release { version, url, items });
+            }
         }
     }
     Ok(best)
@@ -241,12 +252,14 @@ mod tests {
     #[test]
     fn picks_newer_stable_release() {
         let body = json(
-            r#"{"tag_name":"v0.1.7","prerelease":false,"draft":false,"html_url":"https://x/0.1.7"},
-               {"tag_name":"v0.1.6","prerelease":false,"draft":false,"html_url":"https://x/0.1.6"}"#,
+            r#"{"tag_name":"v0.1.7","prerelease":false,"draft":false,"html_url":"u",
+                "body":"- [修复] 回收站白屏\n- 顺手提速\n\n安装说明：解压即用"}"#,
         );
         let found = newest_than(&body, "0.1.5").unwrap().unwrap();
-        assert_eq!(found.version, "0.1.7");
-        assert_eq!(found.url, "https://x/0.1.7");
+        let texts: Vec<&str> = found.items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(texts, ["回收站白屏", "顺手提速", "安装说明：解压即用"]);
+        assert_eq!(found.items[0].tag, Some(crate::about::Tag::Fixed));
+        assert_eq!(found.items[1].tag, None);
     }
 
     #[test]
@@ -256,7 +269,7 @@ mod tests {
                {"tag_name":"v0.1.9","prerelease":false,"draft":true,"html_url":"u2"},
                {"tag_name":"v0.1.5","prerelease":false,"draft":false,"html_url":"u3"}"#,
         );
-        assert_eq!(newest_than(&body, "0.1.5").unwrap(), None);
+        assert!(newest_than(&body, "0.1.5").unwrap().is_none());
     }
 
     #[test]

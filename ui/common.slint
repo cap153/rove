@@ -69,10 +69,39 @@ export struct TabInfo {
 }
 
 // 设置页左侧导航项。
+// 关于页表格里的一个单元格（link 非空 = 可点，点了开浏览器）。
+export struct AboutCell {
+    text: string,
+    link: string,
+    // 这一列的宽度权重（按整张表每列最长文字算）。
+    weight: int,
+    // 这一列最终的宽度（px，Rust 里按内容与可用宽度算好）。
+    width-px: float,
+}
+
+// 关于页一行里的一段（link 非空 = 这段是链接，画成链接色、可点、可悬停）。
+export struct AboutSegment {
+    text: string,
+    link: string,
+    // 这一段在行内的起始位置和宽度（px，Rust 估算）：悬停/点击按 x 判断落在哪段。
+    x-px: float,
+    w-px: float,
+}
+
 // 关于页：一条更新日志（badge 为空 = 不画类型徽章）。
+// cells 非空时这一行是 markdown 表格的一行，按等宽列画。
 export struct AboutItem {
     badge: string,
     text: string,
+    // 行内分段：链接单独一段，界面只把这几段画成链接色并给悬停反馈。
+    segments: [AboutSegment],
+    // 行内有链接就必须按段画（每段一个 Text），此时不能换行；没有链接的行
+    // 走单个 Text，可以正常折行。
+    has-link: bool,
+    link: string,
+    // 这一行的链接（整行链接或第一个行内链接），供整行命中区使用。
+    line-link: string,
+    cells: [AboutCell],
 }
 
 // 关于页：一个版本的更新日志。

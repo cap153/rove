@@ -1,0 +1,151 @@
+# 发布：编译两个渲染器 → 上传两个 exe → 自动填写 Release 正文。
+#
+# 触发点是「GitHub 上点 Publish release」之后（草稿先建，标签在发布时创建）。
+# 顺序是：先编译，编译全过才上传 + 改正文 —— 编译失败时 Release 保持原样，
+# 你可以照旧手动传，不会留下半成品。
+#
+# 两个产物（沿用以前的文件名，客户端和正文里的链接都按这两个名字写死）：
+#   rove.exe    Skia / Direct3D 12   （msvc 目标，windows-latest 原生编译）
+#   rove_.exe   femtovg / OpenGL     （gnu 目标，ubuntu + mingw 交叉编译）
+name: Build and publish release
+
+on:
+  release:
+    types: [published]
+  # 手动触发：可以先把两个 exe 编好传进「草稿」Release，再点 Publish，
+  # 这样下载链接从发布那一刻起就是通的（发布后还会再跑一遍，覆盖上传 + 填正文）。
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 目标标签（例如 v0.1.6，草稿 Release 也要用它）
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  femtovg:
+    name: femtovg (gnu / OpenGL)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.event.release.tag_name }}
+      - name: Install mingw
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mingw-w64
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: femtovg
+      - name: Build
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+          CC_x86_64_pc_windows_gnu: x86_64-w64-mingw32-gcc
+          CXX_x86_64_pc_windows_gnu: x86_64-w64-mingw32-g++
+        run: cargo build --release --target x86_64-pc-windows-gnu
+      - uses: actions/upload-artifact@v4
+        with:
+          name: femtovg
+          path: target/x86_64-pc-windows-gnu/release/rove.exe
+          if-no-files-found: error
+
+  skia:
+    name: Skia (msvc / Direct3D 12)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.event.release.tag_name }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: skia
+      - name: Build
+        run: cargo build --release --features skia
+      - uses: actions/upload-artifact@v4
+        with:
+          name: skia
+          path: target/release/rove.exe
+          if-no-files-found: error
+
+  publish:
+    name: Upload assets and fill notes
+    needs: [femtovg, skia]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.event.release.tag_name }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Check version matches tag
+        env:
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          tag_ver="${TAG#v}"
+          cargo_ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$tag_ver" != "$cargo_ver" ]; then
+            echo "::error::标签 $TAG 与 Cargo.toml 的版本 $cargo_ver 不一致"
+            exit 1
+          fi
+
+      - name: Upload exes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" \
+            "dist/skia/rove.exe#rove.exe" \
+            "dist/femtovg/rove.exe#rove_.exe" \
+            --clobber
+
+      - name: Compose body
+        env:
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ver="${TAG#v}"
+          file="docs/releases/${ver}.md"
+          if [ ! -f "$file" ]; then
+            # 预览版（rc）通常不固化日志，缺文件就只发下载区，不阻断发布。
+            if [ "${{ github.event.release.prerelease }}" = "true" ]; then
+              echo "::warning::预览版没有 $file，正文只写下载区"
+              file=""
+            else
+              echo "::error::找不到 $file，先跑 just notes 把这一版的日志提交上来"
+              exit 1
+            fi
+          fi
+          base="https://github.com/${REPO}/releases/download/${TAG}"
+          {
+            echo "点击蓝色的 [rove.exe](${base}/rove.exe) 即可下载"
+            echo
+            echo "---"
+            echo
+            echo "| 文件 | 渲染构建 | 选型参考 |"
+            echo "| - | - | - |"
+            echo "| [rove.exe](${base}/rove.exe) | Skia（Direct3D 12） | **默认推荐（Win10/11）**：字体更清晰、启动不白闪、多缩略图内存更稳 |"
+            echo "| [rove_.exe](${base}/rove_.exe) | femtovg（OpenGL） | **轻量备用**：体积更小、轻载内存更低，适合低内存设备或主版异常时替换 |"
+            echo
+            if [ -n "$file" ]; then
+              echo "---"
+              echo
+              cat "$file"
+            fi
+          } > /tmp/body.md
+
+      - name: Update release body
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: gh release edit "$TAG" --notes-file /tmp/body.md

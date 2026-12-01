@@ -1503,6 +1503,13 @@ pub struct App {
     /// 此时算出的可见窗口偏小，必须等布局落定后重算一次，否则只渲染前几行
     /// （表现为「此电脑」部分盘符空白，直到切标签/重开窗口才恢复）。
     list_geom: (f32, usize, f32, bool, f32, f32, usize, f32),
+    /// 关于页一行正文的实际宽度（Slint 上报）：折行和表格列宽都按它算。
+    about_row_px: f32,
+    /// 上次查到的 Release 条目：窗口尺寸变化后要按新宽度重排一遍。
+    update_items: Vec<crate::about::Item>,
+    /// 连续因为「行宽变化」触发的重排次数。滚动条出现/消失会让行宽反复在
+    /// W 和 W−15 之间跳，重排又会改变内容高度 —— 不设上限就可能来回抖。
+    about_resync_burst: u32,
     /// actions.toml 驱动的右键动作（内置动作开关 + 自定义）。
     actions: Vec<crate::ops::actions::ActionEntry>,
     /// 缩略图 LRU 缓存（Key 包含 mtime/size，防止旧图）。
@@ -1822,6 +1829,9 @@ impl App {
             undo: crate::ops::undo::UndoStack::new(),
             last_scroll: None,
             list_geom: (-1.0, 0, -1.0, false, -1.0, -1.0, 0, -1.0),
+            about_row_px: 0.0,
+            update_items: Vec::new(),
+            about_resync_burst: 0,
             recording_shortcut: None,
             path_probe_tx,
             path_probe_rx,
@@ -11281,6 +11291,9 @@ impl App {
 impl App {
     /// 打开或切换到设置页标签。
     fn open_settings_tab(&mut self, subpage: crate::state::SettingsSubpage, force_subpage: bool) {
+        // 换页/重开设置页：关于页的重试与抖动计数都重新开始。
+        ABOUT_SYNC_RETRIES.with(|c| c.set(0));
+        self.about_resync_burst = 0;
         self.state.open_settings(subpage, force_subpage);
         self.ui.set_settings_open(true);
         self.ui.set_filter_text(SharedString::default());
@@ -11704,10 +11717,13 @@ impl App {
             self.ui.set_update_status(self.tr("检查中…").into());
         }
         let ui = self.ui.as_weak();
+        let lang = self.config.language.clone();
         let tr = |key: &str| self.tr(key).to_string();
         let checking = tr("检查中…");
         let up_to_date = tr("已是最新版本");
         let found = tr("发现新版本 {}");
+        // 更新内容条目也按正文宽度折行（取查询发起那一刻的宽度）。
+        let avail = self.about_avail();
         std::thread::spawn(move || {
             let result = crate::update::check();
             let _ = slint::invoke_from_event_loop(move || {
@@ -11716,13 +11732,34 @@ impl App {
                 let Some(ui) = ui.upgrade() else { return };
                 match result {
                     Ok(Some(release)) => {
-                        crate::logln!("[update] 发现新版本 {}", release.version);
+                        crate::logln!(
+                            "[update] 发现新版本 {}（{} 条更新内容）",
+                            release.version,
+                            release.items.len()
+                        );
                         ui.set_update_url(release.url.as_str().into());
+                        ui.set_update_notes(App::about_items_model(release.items.clone(), &lang, avail));
+                        // 记住原始条目：窗口宽度变了要按新宽度重新折行/分列。
+                        SESSION.with(|slot| {
+                            if let Some(app) = slot.borrow().as_ref() {
+                                if let Ok(mut app) = app.try_borrow_mut() {
+                                    app.update_items = release.items;
+                                }
+                            }
+                        });
                         ui.set_update_available(true);
                         ui.set_update_status(found.replace("{}", &release.version).into());
                     }
                     Ok(None) => {
                         ui.set_update_url(SharedString::default());
+                        ui.set_update_notes(ModelRc::new(VecModel::from(Vec::new())));
+                        SESSION.with(|slot| {
+                            if let Some(app) = slot.borrow().as_ref() {
+                                if let Ok(mut app) = app.try_borrow_mut() {
+                                    app.update_items.clear();
+                                }
+                            }
+                        });
                         ui.set_update_available(false);
                         ui.set_update_status(up_to_date.as_str().into());
                     }
@@ -11740,29 +11777,183 @@ impl App {
         });
     }
 
+    /// 窗口尺寸变化后重排关于页（防抖 200ms：拖拽缩放会连发一串事件）。
+    fn resync_about_soon(&self) {
+        if !self.ui.get_settings_open() {
+            return;
+        }
+        if self.state.active().settings_subpage != crate::state::SettingsSubpage::About {
+            return;
+        }
+        // 已经排过一次：记下「还要再来一次」，别把后到的尺寸变化丢掉。
+        if ABOUT_RESYNC_PENDING.with(|p| p.replace(true)) {
+            ABOUT_RESYNC_AGAIN.with(|a| a.set(true));
+            return;
+        }
+        slint::Timer::single_shot(std::time::Duration::from_millis(200), || {
+            ABOUT_RESYNC_PENDING.with(|p| p.set(false));
+            crate::app::SESSION.with(|slot| {
+                if let Some(app) = slot.borrow().as_ref() {
+                    if let Ok(app) = app.try_borrow() {
+                        app.sync_about_page();
+                    }
+                }
+            });
+            if ABOUT_RESYNC_AGAIN.with(|a| a.replace(false)) {
+                crate::app::SESSION.with(|slot| {
+                    if let Some(app) = slot.borrow().as_ref() {
+                        if let Ok(app) = app.try_borrow() {
+                            app.resync_about_soon();
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// 关于页正文的实际行宽：由页面里的行元素上报（布局还没跑出来时是 0）。
+    ///
+    /// 不用「窗口宽度 − 常数」去估：估出来的值和真实行宽差几十像素，
+    /// 表格最后一列就会压到滚动条上。行宽是唯一可靠的值。
+    fn about_avail(&self) -> f32 {
+        let reported = self.about_row_px;
+        if reported > 100.0 {
+            return reported;
+        }
+        let scale = self.ui.window().scale_factor() as f32;
+        let win_w = self.ui.window().size().width as f32 / scale.max(0.5);
+        (win_w - 300.0).max(200.0)
+    }
+
+    /// `about::Item` 列表 → Slint 模型（徽章文案跟随界面语言）。
+    ///
+    /// 文字换行和表格列宽都在这里算好：Slint 的 `word-wrap` 对中文不生效，
+    /// 交回布局去决定宽度的话中文长句永远不折行、整行顶出容器。
+    /// `avail` = 关于页正文可用的宽度（逻辑像素）。
+    fn about_items_model(
+        items: Vec<crate::about::Item>,
+        lang: &str,
+        avail: f32,
+    ) -> ModelRc<crate::app::AboutItem> {
+        use crate::about;
+        ModelRc::new(VecModel::from(
+            items
+                .into_iter()
+                .map(|item| crate::app::AboutItem {
+                    badge: item.badge(lang).into(),
+                    line_link: item.line_link().unwrap_or_default().into(),
+                    has_link: item.has_link(),
+                    text: {
+                        // 徽章占 48px + 6px 间距
+                        let w = avail - if item.badge(lang).is_empty() { 0.0 } else { 54.0 };
+                        about::wrap_px(&item.text, w, 12.0).into()
+                    },
+                    segments: ModelRc::new(VecModel::from({
+                        // 各段在行内的位置：界面用它判断鼠标落在哪一段（悬停高亮 / 点击）。
+                        let mut x = 0.0f32;
+                        item.segments
+                            .into_iter()
+                            .map(|seg| {
+                                let w = crate::about::estimate_px(&seg.text, 12.0);
+                                let is_link = seg.link.is_some();
+                                let out = crate::app::AboutSegment {
+                                    text: seg.text.into(),
+                                    link: seg.link.unwrap_or_default().into(),
+                                    x_px: x,
+                                    w_px: w,
+                                };
+                                // 界面里链接段的 Rectangle 比文字宽 6px（点击区留白），
+                                // 累加时也要带上，否则后面几段的 x 会整体偏小。
+                                x += w + if is_link { 6.0 } else { 0.0 };
+                                out
+                            })
+                            .collect::<Vec<_>>()
+                    })),
+                    link: item.link.unwrap_or_default().into(),
+                    cells: {
+                        // 列宽：先按各列最长文字算内容宽度；超出可用宽度时整体等比缩。
+                        let gaps = (item.cells.len().saturating_sub(1)) as f32 * 8.0;
+                        let ideal: Vec<f32> = item
+                            .cells
+                            .iter()
+                            .map(|c| c.weight as f32 * 6.2 + 8.0)
+                            .collect();
+                        let sum: f32 = ideal.iter().sum();
+                        let scale = if sum + gaps > avail && sum > 0.0 {
+                            ((avail - gaps) / sum).max(0.3)
+                        } else {
+                            1.0
+                        };
+                        ModelRc::new(VecModel::from(
+                            item.cells
+                                .into_iter()
+                                .zip(ideal.iter())
+                                .map(|(cell, w)| {
+                                    let px = (w * scale).max(48.0);
+                                    crate::app::AboutCell {
+                                        text: about::wrap_px(&cell.text, px - 6.0, 11.5).into(),
+                                        link: cell.link.unwrap_or_default().into(),
+                                        weight: cell.weight,
+                                        width_px: px,
+                                    }
+                                })
+                                .collect::<Vec<_>>(),
+                        ))
+                    },
+                })
+                .collect::<Vec<_>>(),
+        ))
+    }
+
     /// 关于页：版本 / 构建号 / 更新日志 / 第三方组件 / 许可全文。
     fn sync_about_page(&self) {
         use crate::about;
+        // 首次进入关于页时布局还没跑完，设置页上报的宽度还是 0：这一遍先按估算排，
+        // 200ms 后再用真实宽度重排（否则文字折行/列宽会按偏小的宽度算）。
+        if self.about_row_px < 100.0 {
+            // 这一遍是兜底宽度：布局落定后行宽才上报（`init` + `changed width`），
+            // 所以要再排两遍（200ms / 700ms）。最多重试 3 轮 —— 页面一直隐藏时
+            // 行宽永远报不上来，没这个上限就会每 200ms 空转一次。
+            let retry = ABOUT_SYNC_RETRIES.with(|c| {
+                let n = c.get();
+                c.set(n + 1);
+                n
+            });
+            if retry < 3 {
+                self.resync_about_soon();
+                slint::Timer::single_shot(std::time::Duration::from_millis(700), || {
+                    SESSION.with(|slot| {
+                        if let Some(app) = slot.borrow().as_ref() {
+                            if let Ok(app) = app.try_borrow() {
+                                if app.about_row_px >= 100.0 {
+                                    app.sync_about_page();
+                                }
+                            }
+                        }
+                    });
+                });
+            }
+        }
         self.ui.set_about_version(about::VERSION.into());
         self.ui.set_about_build(about::build_id().into());
         let lang = self.config.language.as_str();
+        let avail = self.about_avail();
         let notes: Vec<crate::app::AboutNote> = about::notes()
             .into_iter()
             .map(|note| crate::app::AboutNote {
                 version: note.version.into(),
                 current: note.current,
-                items: ModelRc::new(VecModel::from(
-                    note.items
-                        .into_iter()
-                        .map(|item| crate::app::AboutItem {
-                            badge: item.badge(lang).into(),
-                            text: item.text.into(),
-                        })
-                        .collect::<Vec<_>>(),
-                )),
+                items: App::about_items_model(note.items, lang, avail),
             })
             .collect();
         self.ui.set_about_notes(ModelRc::new(VecModel::from(notes)));
+        if !self.update_items.is_empty() {
+            self.ui.set_update_notes(App::about_items_model(
+                self.update_items.clone(),
+                lang,
+                avail,
+            ));
+        }
         let components: Vec<crate::app::AboutComponent> = about::components(lang)
             .into_iter()
             .map(|(name, license)| crate::app::AboutComponent {
@@ -17715,6 +17906,12 @@ fn setup_keyboard(app: &Rc<RefCell<App>>) {
                 // 省略号由 Slint 实时画、两者会割裂（表现为「浮层按旧窗口宽
                 // 判断截断」）。置哨兵值让轮询的几何比较必定命中一次。
                 evt_app.borrow_mut().list_geom = (-1.0, 0, -1.0, false, -1.0, -1.0, 0, -1.0);
+                // 关于页的文字换行 / 表格列宽是按窗口宽度算好的，尺寸一变就要重排。
+                {
+                    let mut app = evt_app.borrow_mut();
+                    app.about_resync_burst = 0;
+                    app.resync_about_soon();
+                }
             }
             return EventResult::Propagate;
         }
@@ -18948,6 +19145,45 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
             }
         });
     }
+
+    // 关于页行宽：Slint 那边 `changed width` 一上报就存下来，宽度变了重排一次。
+    //
+    // 不能直接 `app.borrow_mut()`：`changed width` 可能在 Slint 求值布局时同步回调，
+    // 那一刻 App 正被（不可变）借用，`borrow_mut` 会 panic。统一推迟到下一轮事件循环。
+    upgrade().on_about_row_width(|w| {
+        // 元素刚创建 / 页面隐藏时会报 0，直接把已经算好的宽度冲掉。
+        if (w as f32) < 100.0 {
+            return;
+        }
+        ABOUT_ROW_W.with(|c| c.set(w as f32));
+        slint::Timer::single_shot(std::time::Duration::ZERO, || {
+            let w = ABOUT_ROW_W.with(|c| c.get());
+            SESSION.with(|slot| {
+                if let Some(app) = slot.borrow().as_ref() {
+                    if let Ok(mut app) = app.try_borrow_mut() {
+                        if (app.about_row_px - w).abs() < 6.0 {
+                            return;
+                        }
+                        if app.about_resync_burst >= 6 {
+                            // 已经因为宽度抖动连续重排了 6 次：先停在当前排版上，
+                            // 等下一次真正的窗口缩放（会清零计数）再动。
+                            return;
+                        }
+                        app.about_row_px = w;
+                        app.about_resync_burst += 1;
+                        app.resync_about_soon();
+                    }
+                }
+            });
+        });
+    });
+
+    // 关于页里点到的链接（Release 正文里的 markdown 链接，例如 rove.exe 下载地址）。
+    upgrade().on_about_open_link(move |url| {
+        if let Err(err) = crate::sys::shell::open_url(url.as_str()) {
+            logln!("[about] 打开链接失败：{err}");
+        }
+    });
 
     // 关于页「复制」：把版本 + 更新日志 + 许可全文写成纯文本塞剪贴板。
     {
@@ -20983,6 +21219,17 @@ static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 
 /// 会话是否存在。给看门狗用：`SESSION` 是 thread_local，从别的线程读永远是空。
 static SESSION_ALIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// Slint 上报的关于页行宽（先记下来，下一轮事件循环再动 App）。
+    static ABOUT_ROW_W: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    /// 「等行宽上报」的重试轮数（每次打开关于页清零）。
+    static ABOUT_SYNC_RETRIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// 关于页重排的防抖标记（尺寸变化的连发事件只排一次重排）。
+    static ABOUT_RESYNC_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 防抖窗口内又来了新的尺寸变化：本次重排做完再排一次。
+    static ABOUT_RESYNC_AGAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// 更新检查是否在跑。用原子量而不是 App 字段：检查跑在后台线程，回收这个标记
 /// 又要回 UI 线程去碰 App —— 那会儿 App 正被借用就会静默丢标记，之后手动「检查
 /// 更新」再也点不动。原子量没有这个问题。

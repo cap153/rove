@@ -435,6 +435,7 @@ pub const ZH: &[&str] = &[
     "打开发布页",         // 417
     "自动检查更新",       // 418
     "启动后查一次 GitHub 上的正式版；失败不重试，也可以手动检查", // 419
+    "新版本更新内容",     // 420
 ];
 
 pub const EN: &[&str] = &[
@@ -859,6 +860,7 @@ pub const EN: &[&str] = &[
     "Open release page",  // 417
     "Check for updates automatically", // 418
     "Checks GitHub once per launch; no retry on failure, and you can always check manually", // 419
+    "What's new",         // 420
 ];
 
 /// 把设置里的语言选项解析成实际使用的字典。

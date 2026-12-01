@@ -2,7 +2,7 @@ import { I18n } from "i18n.slint";
 // 设置页面（独立标签页）。
 // 目前实现：左侧子导航 + 右侧「本地右键菜单」分组管理。
 
-import { Theme, SettingsNavItem, SettingsActionGroup, SettingsActionItem, SettingsShortcutGroup, SettingsShortcutItem, SettingsDriveItem, AboutNote, AboutComponent, IconClose, MenuHideBlur } from "common.slint";
+import { Theme, SettingsNavItem, SettingsActionGroup, SettingsActionItem, SettingsShortcutGroup, SettingsShortcutItem, SettingsDriveItem, AboutItem, AboutCell, AboutNote, AboutComponent, IconClose, MenuHideBlur } from "common.slint";
 import { SingleLineEdit } from "single_line_edit.slint";
 
 component Toggle inherits Rectangle {
@@ -129,6 +129,7 @@ component SettingRow inherits Rectangle {
                     vertical-alignment: center;
                     width: 100%;
                     height: 100%;
+                    overflow: elide;
                 }
 
                 edit-ta := TouchArea {
@@ -160,6 +161,7 @@ component SettingRow inherits Rectangle {
                     vertical-alignment: center;
                     width: 100%;
                     height: 100%;
+                    overflow: elide;
                 }
 
                 del-ta := TouchArea {
@@ -191,6 +193,7 @@ component SettingRow inherits Rectangle {
                     vertical-alignment: center;
                     width: 100%;
                     height: 100%;
+                    overflow: elide;
                 }
 
                 reset-ta := TouchArea {
@@ -222,6 +225,7 @@ component SettingRow inherits Rectangle {
                     vertical-alignment: center;
                     width: 100%;
                     height: 100%;
+                    overflow: elide;
                 }
 
                 rescan-ta := TouchArea {
@@ -284,6 +288,7 @@ component GroupCard inherits Rectangle {
                     font-family: Theme.symbol-font-family;
                     vertical-alignment: center;
                     width: 14px;
+                    overflow: elide;
                 }
 
                 Text {
@@ -293,6 +298,7 @@ component GroupCard inherits Rectangle {
                     font-weight: 500;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
+                    overflow: elide;
                 }
 
                 // 「更新全部」：重新扫一遍压缩软件，刷新该组所有项。
@@ -314,6 +320,7 @@ component GroupCard inherits Rectangle {
                         vertical-alignment: center;
                         width: 100%;
                         height: 100%;
+                        overflow: elide;
                     }
 
                     rescan-all-ta := TouchArea {
@@ -360,6 +367,161 @@ component GroupCard inherits Rectangle {
 }
 
 // 统一桌面级滚动容器（完全复刻 file_list.slint 的呼吸胶囊滚动条规范与定位）
+// 关于页里的一行内容：普通条目（可带类型徽章）或 markdown 表格的一行。
+// `item.link` / `cell.link` 非空时文字画成链接色并可点，点了交给 Rust 开浏览器。
+component AboutRow inherits VerticalLayout {
+    in property <AboutItem> item;
+    callback open_link(string);
+    // 把自己的实际宽度报给上层：Rust 按这个宽度算文字折行和表格列宽。
+    // 用回调而不是让 Rust 反读属性 —— 反读会形成绑定环（列宽 → 首选宽度 → 页宽）。
+    callback width_reported(length);
+    changed width => { root.width_reported(self.width); }
+    // 首次进入时 row 是带着最终宽度创建出来的，`changed` 不会触发，
+    // 必须再主动报一次，否则 Rust 侧一直按兜底宽度排版。
+    init => { root.width_reported(self.width); }
+    vertical-stretch: 0;
+
+    // 表格行：每列等宽平分（`horizontal-stretch`）。
+    // 注意父布局**不能**写 `alignment: start` —— 那样列不拉伸，各行宽度不同就对不齐。
+    if (item.cells.length > 0) : Rectangle {
+        width: 100%;
+        height: tbl.preferred-height;
+        border-radius: 3px;
+        // 悬停给整行一层淡蓝底（和「索引未加载」那句同一个蓝）。
+        background: (tbl-ta.has-hover && item.link != "")
+            ? (Theme.dark ? #60A5FA : #2563EB).transparentize(0.86)
+            : transparent;
+
+        // 命中区先声明（在下面一层）：Text 本身不消费指针事件，所以点击落在它身上，
+        // 而滚轮照旧冒泡给外层的滚动容器。
+        tbl-ta := TouchArea {
+            width: 100%;
+            height: 100%;
+            enabled: item.link != "";
+            clicked => { root.open_link(item.link); }
+        }
+
+        // 单元格直接放 Text（不要套 Rectangle + width: 100%：那样 Text 的
+        // 百分比宽度在布局定宽之前就解析了，长句会溢出到窗口外面去）。
+        tbl := HorizontalLayout {
+            // 父级是 Rectangle（自由布局容器，不是 Layout）：不写宽度的话布局按
+            // 「首选宽度」= 各列单行宽度之和排版，表格会顶出窗口右边被裁掉。
+            width: 100%;
+            spacing: 8px;
+
+            for cell in item.cells : Text {
+                text: cell.text;
+                // 链接用「索引未加载」那句的蓝（深色 #60A5FA / 浅色 #2563EB）。
+                color: cell.link != "" ? (Theme.dark ? #60A5FA : #2563EB) : Theme.text-secondary;
+                font-size: 11.5px;
+                // 列宽和折行都是 Rust 算好的（见 `about::wrap_px` / `about_items_model`）：
+                // Slint 的 `word-wrap` 对中文不生效，宽度交给布局决定的话中文长句
+                // 会被当成一个超长的词，整行顶出容器压到滚动条上。
+                width: cell.width-px * 1px;
+                wrap: no-wrap;
+                // 估算宽度略小于真实字宽时，至少给个省略号而不是硬切。
+                overflow: elide;
+                vertical-alignment: top;
+            }
+        }
+    }
+
+    if (item.cells.length == 0) : HorizontalLayout {
+        width: 100%;
+        // 高度跟着折行后的实际高度走：Text 的 `preferred-height` 依赖「先定宽度
+        // 再排版」，不显式绑定的话布局会按单行高度算，第二行就被裁掉。
+        spacing: 6px;
+
+        if (item.badge != "") : Rectangle {
+            // 定宽（不能写 `badge.preferred-width`：徽章里的 Text 宽度是 100%，
+            // 反过来引用它的首选宽度会形成循环，宽度会算成一个大值，把正文推到右边）。
+            width: 48px;
+            height: 17px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            background: item.badge == I18n.strings[409]
+                ? Theme.accent.transparentize(0.84)
+                : (item.badge == I18n.strings[410]
+                    ? #3E7BC4.transparentize(0.82)
+                    : (item.badge == I18n.strings[412]
+                        ? #D9694E.transparentize(0.84)
+                        : Theme.text-secondary.transparentize(0.85)));
+            badge := Text {
+                text: item.badge;
+                color: item.badge == I18n.strings[409]
+                    ? Theme.accent
+                    : (item.badge == I18n.strings[410]
+                        ? #3E7BC4
+                        : (item.badge == I18n.strings[412] ? #D9694E : Theme.text-secondary));
+                font-size: 10px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                width: 100%;
+                height: 100%;
+            }
+        }
+
+        // 没有行内链接：整行交给一个 Text。换行已在 Rust 里按宽度插好（`\n`），
+        // 这里必须用 `no-wrap`：交回 Slint 折行时中文会被当成一个超长的词。
+        if (!item.has-link) : Text {
+            text: item.text;
+            color: Theme.text-primary;
+            font-size: 12px;
+            wrap: no-wrap;
+            horizontal-stretch: 1;
+            horizontal-alignment: start;
+            vertical-alignment: top;
+        }
+
+        // 正文按段拼：只有链接那一段是链接色。
+        //
+        // 命中区只有**一个**，铺满整行（覆盖在文字上面），悬停/点击按 `mouse-x`
+        // 落在哪一段来判断。早先是每段各铺一个 TouchArea，文字宽度一变命中区就跟
+        // 视觉错位 —— 表现为「鼠标停在 rove.exe 上不高亮，动一动才高亮」。
+        if (item.has-link) : Rectangle {
+            width: 100%;
+            height: seg-row.preferred-height;
+
+            seg-row := HorizontalLayout {
+                spacing: 0px;
+                alignment: start;
+
+                for seg in item.segments : Rectangle {
+                    width: seg-txt.preferred-width + (seg.link != "" ? 6px : 0px);
+                    height: seg-txt.preferred-height;
+                    border-radius: 3px;
+                    // 链接用「索引未加载」那句的蓝（深色 #60A5FA / 浅色 #2563EB）。
+                    background: (seg-ta.has-hover
+                        && seg.link != ""
+                        && seg-ta.mouse-x >= seg.x-px * 1px - 2px
+                        && seg-ta.mouse-x < (seg.x-px + seg.w-px) * 1px + 4px)
+                        ? (Theme.dark ? #60A5FA : #2563EB).transparentize(0.86)
+                        : transparent;
+
+                    seg-txt := Text {
+                        text: seg.text;
+                        color: seg.link != "" ? (Theme.dark ? #60A5FA : #2563EB) : Theme.text-primary;
+                        font-size: 12px;
+                        x: (seg.link != "" ? 3px : 0px);
+                    }
+                }
+            }
+
+            // 命中区声明在文字之后（Slint 里后声明的在上层），整行都能点到。
+            seg-ta := TouchArea {
+                width: 100%;
+                height: 100%;
+                enabled: root.item.line-link != "";
+                clicked => {
+                    if (root.item.line-link != "") {
+                        root.open_link(root.item.line-link);
+                    }
+                }
+            }
+        }
+    }
+}
+
 component SettingsScrollContainer inherits Rectangle {
     in property <length> content-height;
     in-out property <length> content-y: 0px;
@@ -509,6 +671,7 @@ component ComboRow inherits Rectangle {
             font-size: 8px;
             vertical-alignment: center;
             horizontal-alignment: center;
+            overflow: elide;
         }
         TouchArea {
             width: 100%;
@@ -593,6 +756,9 @@ export component SettingsPage inherits Rectangle {
     /// 更新检查状态文案（空 = 还没查过）+ 是否发现新版本。
     in property <string> update-status: "";
     in property <bool> update-available: false;
+    in property <[AboutItem]> update-notes: [];
+    /// 关于页里点到的链接。
+    callback about_open_link(string);
     callback check_update_clicked();
     callback open_release_clicked();
 
@@ -688,6 +854,8 @@ export component SettingsPage inherits Rectangle {
     callback search_idle_minutes_changed(int);
     callback search_max_results_changed(int);
     callback nav_changed(id: string);
+    // 关于页一行正文的实际宽度（Rust 据此排版）。
+    callback about_row_width(length);
     callback action_toggled(id: string, enabled: bool);
     callback group_toggled(name: string, expanded: bool);
     callback action_add();
@@ -769,6 +937,7 @@ export component SettingsPage inherits Rectangle {
                             font-weight: nav.selected ? 600 : 400;
                             vertical-alignment: center;
                             horizontal-stretch: 1;
+                            overflow: elide;
                         }
                     }
 
@@ -809,9 +978,8 @@ export component SettingsPage inherits Rectangle {
                 height: 38px;
 
                 HorizontalLayout {
-                    padding-left: 0px;
-                    padding-right: 24px;
-                    height: parent.height;
+                    // 右侧让开滚动条（滚动条画在这条竖线上，按钮会压到它）。
+                    padding-right: 28px;
 
                     Text {
                         text: root.page-title;
@@ -820,6 +988,7 @@ export component SettingsPage inherits Rectangle {
                         font-weight: 600;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
+                        overflow: elide;
                     }
 
                     if (root.show-add) : Rectangle {
@@ -837,6 +1006,7 @@ export component SettingsPage inherits Rectangle {
                             vertical-alignment: center;
                             width: 100%;
                             height: 100%;
+                            overflow: elide;
                         }
 
                         add-ta := TouchArea {
@@ -867,6 +1037,7 @@ export component SettingsPage inherits Rectangle {
                             vertical-alignment: center;
                             width: 100%;
                             height: 100%;
+                            overflow: elide;
                         }
 
                         reset-all-ta := TouchArea {
@@ -881,12 +1052,15 @@ export component SettingsPage inherits Rectangle {
             // 注意 `horizontal-stretch: 1`：没有它，长描述按「不换行的首选宽度」
             // 撑开整个内容布局，卡片会被一起推到窗口右边界外（右侧被裁掉）。
             HorizontalLayout {
-                padding-right: 24px;
+                padding-right: 28px;
                 Text {
                     text: root.page-desc;
                     color: Theme.text-secondary;
                     font-size: 12px;
                     wrap: word-wrap;
+                    // 有 wrap 也要 elide：wrap 只影响排版，最小宽度仍是整句，
+                    // 英文长句依然会把整行撑出窗口右缘。
+                    overflow: elide;
                     horizontal-stretch: 1;
                 }
             }
@@ -896,10 +1070,14 @@ export component SettingsPage inherits Rectangle {
                 content-height: gen-layout.preferred-height + 28px;
 
                 gen-layout := VerticalLayout {
+                    // 用容器实测宽度减 32px：滚动条画在容器右缘，减出来的这一条
+                    // 就是它的专属竖条，内容永远不会压上去。
                     width: 100%;
-                    padding-right: 24px;
+                    // 右侧让开滚动条：滚动条是画在滚动容器右缘的，内容压上去会盖住它。
+                    padding-right: 28px;
                     spacing: 12px;
-                    alignment: start;
+                    // 不能写 `alignment: start`：那样子项不再被拉满宽度，卡片按各自
+                    // 首选宽度排版，整行会撑出窗口右缘压到滚动条上。
 
                     // 接管资源管理器：文件夹 / 磁盘 / 此电脑的默认打开程序改为 Rove。
                     Rectangle {
@@ -1407,7 +1585,7 @@ export component SettingsPage inherits Rectangle {
             }
 
             // ---- 子页：搜索与索引 ----
-            if (root.page-title == I18n.strings[50]) : SettingsScrollContainer {
+            if (root.page-title == I18n.strings[50])  : search-scroll := SettingsScrollContainer {
                 content-height: search-layout.preferred-height + 28px;
 
                 // 点击本页空白处：释放文本框焦点。
@@ -1425,12 +1603,13 @@ export component SettingsPage inherits Rectangle {
                 search-layout := VerticalLayout {
                     x: 0px;
                     y: 0px;
-                    width: parent.width;
+                    width: 100%;
                     padding-top: 4px;
-                    padding-right: 24px;
+                    padding-right: 28px;
                     padding-bottom: 24px;
                     spacing: 16px;
-                    alignment: start;
+                    // 不能写 `alignment: start`：那样子项不再被拉满宽度，卡片按各自
+                    // 首选宽度排版，整行会撑出窗口右缘压到滚动条上。
 
                     // 1. 顶部指标看板卡片
                     Rectangle {
@@ -1471,6 +1650,7 @@ export component SettingsPage inherits Rectangle {
                                     font-weight: 600;
                                     vertical-alignment: center;
                                     horizontal-stretch: 1;
+                                    overflow: elide;
                                 }
 
                                 // 重新扫描驱动器按钮
@@ -1501,6 +1681,7 @@ export component SettingsPage inherits Rectangle {
                                             color: Theme.text-primary;
                                             font-size: 11.5px;
                                             vertical-alignment: center;
+                                            overflow: elide;
                                         }
                                     }
 
@@ -1526,8 +1707,8 @@ export component SettingsPage inherits Rectangle {
                                     VerticalLayout {
                                         alignment: center;
                                         spacing: 2px;
-                                        Text { text: root.search-items-count; font-size: 15px; font-weight: 600; color: Theme.text-primary; horizontal-alignment: center; }
-                                        Text { text: I18n.strings[41]; font-size: 10.5px; color: Theme.text-secondary; horizontal-alignment: center; }
+                                        Text { text: root.search-items-count; font-size: 15px; font-weight: 600; color: Theme.text-primary; horizontal-alignment: center; overflow: elide; }
+                                        Text { text: I18n.strings[41]; font-size: 10.5px; color: Theme.text-secondary; horizontal-alignment: center; overflow: elide; }
                                     }
                                 }
 
@@ -1540,8 +1721,8 @@ export component SettingsPage inherits Rectangle {
                                     VerticalLayout {
                                         alignment: center;
                                         spacing: 2px;
-                                        Text { text: root.search-size-text; font-size: 15px; font-weight: 600; color: Theme.text-primary; horizontal-alignment: center; }
-                                        Text { text: I18n.strings[22]; font-size: 10.5px; color: Theme.text-secondary; horizontal-alignment: center; }
+                                        Text { text: root.search-size-text; font-size: 15px; font-weight: 600; color: Theme.text-primary; horizontal-alignment: center; overflow: elide; }
+                                        Text { text: I18n.strings[22]; font-size: 10.5px; color: Theme.text-secondary; horizontal-alignment: center; overflow: elide; }
                                     }
                                 }
 
@@ -1554,8 +1735,8 @@ export component SettingsPage inherits Rectangle {
                                     VerticalLayout {
                                         alignment: center;
                                         spacing: 2px;
-                                        Text { text: root.search-drives-count; font-size: 15px; font-weight: 600; color: Theme.text-primary; horizontal-alignment: center; }
-                                        Text { text: I18n.strings[42]; font-size: 10.5px; color: Theme.text-secondary; horizontal-alignment: center; }
+                                        Text { text: root.search-drives-count; font-size: 15px; font-weight: 600; color: Theme.text-primary; horizontal-alignment: center; overflow: elide; }
+                                        Text { text: I18n.strings[42]; font-size: 10.5px; color: Theme.text-secondary; horizontal-alignment: center; overflow: elide; }
                                     }
                                 }
 
@@ -1568,8 +1749,8 @@ export component SettingsPage inherits Rectangle {
                                     VerticalLayout {
                                         alignment: center;
                                         spacing: 2px;
-                                        Text { text: root.search-last-scan-time; font-size: 15px; font-weight: 600; color: Theme.text-primary; horizontal-alignment: center; }
-                                        Text { text: I18n.strings[6]; font-size: 10.5px; color: Theme.text-secondary; horizontal-alignment: center; }
+                                        Text { text: root.search-last-scan-time; font-size: 15px; font-weight: 600; color: Theme.text-primary; horizontal-alignment: center; overflow: elide; }
+                                        Text { text: I18n.strings[6]; font-size: 10.5px; color: Theme.text-secondary; horizontal-alignment: center; overflow: elide; }
                                     }
                                 }
                             }
@@ -1598,6 +1779,7 @@ export component SettingsPage inherits Rectangle {
                                 color: Theme.text-secondary;
                                 font-size: 12px;
                                 font-weight: 600;
+                                overflow: elide;
                             }
 
                             for drive in root.search-drives : Rectangle {
@@ -1649,6 +1831,7 @@ export component SettingsPage inherits Rectangle {
                                             text: drive.total-space;
                                             color: Theme.text-secondary;
                                             font-size: 11px;
+                                            overflow: elide;
                                         }
                                     }
 
@@ -1667,6 +1850,7 @@ export component SettingsPage inherits Rectangle {
                                             vertical-alignment: center;
                                             width: 100%;
                                             height: 100%;
+                                            overflow: elide;
                                         }
                                     }
 
@@ -1698,7 +1882,7 @@ export component SettingsPage inherits Rectangle {
                             HorizontalLayout {
                                 height: 20px;
                                 spacing: 8px;
-                                Text { text: I18n.strings[46]; font-size: 12px; font-weight: 600; color: Theme.text-secondary; }
+                                Text { text: I18n.strings[46]; font-size: 12px; font-weight: 600; color: Theme.text-secondary; overflow: elide; }
                             }
 
                             // 操作栏：选择 + 输入框 + 添加 + 恢复
@@ -1723,6 +1907,7 @@ export component SettingsPage inherits Rectangle {
                                         vertical-alignment: center;
                                         width: 100%;
                                         height: 100%;
+                                        overflow: elide;
                                     }
 
                                     pick-ta := TouchArea {
@@ -1797,6 +1982,7 @@ export component SettingsPage inherits Rectangle {
                                         vertical-alignment: center;
                                         width: 100%;
                                         height: 100%;
+                                        overflow: elide;
                                     }
 
                                     add-ex-ta := TouchArea {
@@ -1823,6 +2009,7 @@ export component SettingsPage inherits Rectangle {
                                         vertical-alignment: center;
                                         width: 100%;
                                         height: 100%;
+                                        overflow: elide;
                                     }
 
                                     reset-ta := TouchArea {
@@ -1985,7 +2172,7 @@ export component SettingsPage inherits Rectangle {
                                     alignment: center;
                                     horizontal-stretch: 1;
                                     spacing: 1px;
-                                    Text { text: I18n.strings[69]; font-size: 13px; font-weight: 500; color: Theme.text-primary; }
+                                    Text { text: I18n.strings[69]; font-size: 13px; font-weight: 500; color: Theme.text-primary; overflow: elide; }
                                     Text { text: I18n.strings[43]; font-size: 11px; color: Theme.text-secondary; overflow: elide; }
                                 }
 
@@ -2013,7 +2200,7 @@ export component SettingsPage inherits Rectangle {
                                         Rectangle {
                                             width: 26px;
                                             background: idle-minus-ta.has-hover ? Theme.bg-hover : transparent;
-                                            Text { text: "—"; color: Theme.text-secondary; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                                            Text { text: "—"; color: Theme.text-secondary; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; overflow: elide; }
                                             idle-minus-ta := TouchArea {
                                                 width: 100%;
                                                 height: 100%;
@@ -2032,11 +2219,12 @@ export component SettingsPage inherits Rectangle {
                                             horizontal-alignment: center;
                                             vertical-alignment: center;
                                             horizontal-stretch: 1;
+                                            overflow: elide;
                                         }
                                         Rectangle {
                                             width: 26px;
                                             background: idle-plus-ta.has-hover ? Theme.bg-hover : transparent;
-                                            Text { text: "+"; color: Theme.text-secondary; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                                            Text { text: "+"; color: Theme.text-secondary; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; overflow: elide; }
                                             idle-plus-ta := TouchArea {
                                                 width: 100%;
                                                 height: 100%;
@@ -2060,7 +2248,7 @@ export component SettingsPage inherits Rectangle {
                                     alignment: center;
                                     horizontal-stretch: 1;
                                     spacing: 1px;
-                                    Text { text: I18n.strings[18]; font-size: 13px; font-weight: 500; color: Theme.text-primary; }
+                                    Text { text: I18n.strings[18]; font-size: 13px; font-weight: 500; color: Theme.text-primary; overflow: elide; }
                                     Text { text: I18n.strings[82]; font-size: 11px; color: Theme.text-secondary; overflow: elide; }
                                 }
 
@@ -2078,7 +2266,7 @@ export component SettingsPage inherits Rectangle {
                                         Rectangle {
                                             width: 26px;
                                             background: max-minus-ta.has-hover ? Theme.bg-hover : transparent;
-                                            Text { text: "—"; color: Theme.text-secondary; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                                            Text { text: "—"; color: Theme.text-secondary; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; overflow: elide; }
                                             max-minus-ta := TouchArea {
                                                 width: 100%;
                                                 height: 100%;
@@ -2097,11 +2285,12 @@ export component SettingsPage inherits Rectangle {
                                             horizontal-alignment: center;
                                             vertical-alignment: center;
                                             horizontal-stretch: 1;
+                                            overflow: elide;
                                         }
                                         Rectangle {
                                             width: 26px;
                                             background: max-plus-ta.has-hover ? Theme.bg-hover : transparent;
-                                            Text { text: "+"; color: Theme.text-secondary; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                                            Text { text: "+"; color: Theme.text-secondary; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; overflow: elide; }
                                             max-plus-ta := TouchArea {
                                                 width: 100%;
                                                 height: 100%;
@@ -2123,7 +2312,7 @@ export component SettingsPage inherits Rectangle {
 
 
             // ---- 子页 2：本地右键菜单分组列表 ----
-            if (root.page-title == I18n.strings[59]) : SettingsScrollContainer {
+            if (root.page-title == I18n.strings[59]) : menu-scroll := SettingsScrollContainer {
                 // 只按 Slint 实测高度滚动：本页内容随「系统菜单」开关增减，
                 // 再用 Rust 下发的旧高度取 max 会留下一片空白。
                 content-height: groups-layout.preferred-height + 28px;
@@ -2140,10 +2329,14 @@ export component SettingsPage inherits Rectangle {
                 }
 
                 groups-layout := VerticalLayout {
+                    // 用容器实测宽度减 32px：滚动条画在容器右缘，减出来的这一条
+                    // 就是它的专属竖条，内容永远不会压上去。
                     width: 100%;
-                    padding-right: 24px;
+                    // 右侧让开滚动条：滚动条是画在滚动容器右缘的，内容压上去会盖住它。
+                    padding-right: 28px;
                     spacing: 12px;
-                    alignment: start;
+                    // 不能写 `alignment: start`：那样子项不再被拉满宽度，卡片按各自
+                    // 首选宽度排版，整行会撑出窗口右缘压到滚动条上。
 
                     // 系统菜单：关掉时右键只显示 Rove 内建项（默认关闭）。
                     Rectangle {
@@ -2225,7 +2418,7 @@ export component SettingsPage inherits Rectangle {
 
                             HorizontalLayout {
                                 height: 20px;
-                                Text { text: I18n.strings[83]; font-size: 12px; font-weight: 600; color: Theme.text-secondary; }
+                                Text { text: I18n.strings[83]; font-size: 12px; font-weight: 600; color: Theme.text-secondary; overflow: elide; }
                             }
 
                             // 输入框 + 添加 + 恢复
@@ -2291,6 +2484,7 @@ export component SettingsPage inherits Rectangle {
                                         vertical-alignment: center;
                                         width: 100%;
                                         height: 100%;
+                                        overflow: elide;
                                     }
 
                                     hide-add-ta := TouchArea {
@@ -2317,6 +2511,7 @@ export component SettingsPage inherits Rectangle {
                                         vertical-alignment: center;
                                         width: 100%;
                                         height: 100%;
+                                        overflow: elide;
                                     }
 
                                     hide-restore-ta := TouchArea {
@@ -2447,16 +2642,19 @@ export component SettingsPage inherits Rectangle {
             }
 
             // ---- 子页：快捷键 ----
-            if (root.page-title == I18n.strings[45]) : SettingsScrollContainer {
+            if (root.page-title == I18n.strings[45])  : keys-scroll := SettingsScrollContainer {
                 content-height: keys-layout.preferred-height + 28px;
 
                 keys-layout := VerticalLayout {
+                    // 用容器实测宽度减 32px：滚动条画在容器右缘，减出来的这一条
+                    // 就是它的专属竖条，内容永远不会压上去。
                     width: 100%;
                     padding-top: 4px;
-                    padding-right: 24px;
+                    padding-right: 28px;
                     padding-bottom: 24px;
                     spacing: 16px;
-                    alignment: start;
+                    // 不能写 `alignment: start`：那样子项不再被拉满宽度，卡片按各自
+                    // 首选宽度排版，整行会撑出窗口右缘压到滚动条上。
 
                     for group in root.shortcut-groups : Rectangle {
                         background: Theme.bg-popup;
@@ -2481,6 +2679,7 @@ export component SettingsPage inherits Rectangle {
                                 color: Theme.text-secondary;
                                 font-size: 12px;
                                 font-weight: 600;
+                                overflow: elide;
                             }
 
                             for item in group.items : row-rect := Rectangle {
@@ -2531,6 +2730,7 @@ export component SettingsPage inherits Rectangle {
                                             color: item.is-readonly ? Theme.text-secondary : Theme.text-primary;
                                             font-size: 13px;
                                             vertical-alignment: center;
+                                            overflow: elide;
                                         }
                                         if (item.slot-index > 0) : Text {
                                             text: I18n.strings[2];
@@ -2597,6 +2797,7 @@ export component SettingsPage inherits Rectangle {
                                             vertical-alignment: center;
                                             width: 100%;
                                             height: 100%;
+                                            overflow: elide;
                                         }
 
                                         more-ta := TouchArea {
@@ -2625,16 +2826,22 @@ export component SettingsPage inherits Rectangle {
             }
 
             // ---- 子页：关于 ----
-            if (root.page-title == I18n.strings[399]) : SettingsScrollContainer {
+            if (root.page-title == I18n.strings[399])  : about-scroll := SettingsScrollContainer {
                 content-height: about-layout.preferred-height + 28px;
 
                 about-layout := VerticalLayout {
-                    width: 100%;
+                    // 必须显式 `x: 0`：设了固定宽度（min(...)）之后，布局在滚动容器里
+                    // 会被当成自由定位元素居中，左边就空出一大片。
+                    x: 0px;
+                    // 定宽上限：内容按 100% 排时，一行文字的「首选宽度」会反过来
+                    // 把整列撑宽。− 28px 与其它子页的右内边距一致，滚动条不会压到内容。
+                    width: min(parent.width - 28px, 700px);
                     padding-top: 4px;
-                    padding-right: 24px;
+                    padding-right: 28px;
                     padding-bottom: 24px;
                     spacing: 10px;
-                    alignment: start;
+                    // 这里**不能**写 `alignment: start`：那样 VerticalLayout 不再把子项
+                    // 拉满宽度，每行都按「不换行的首选宽度」排版，长句就顶出窗口右边被裁掉。
 
                     // 版本行
                     Text {
@@ -2699,6 +2906,7 @@ export component SettingsPage inherits Rectangle {
                                 vertical-alignment: center;
                                 width: 100%;
                                 height: 100%;
+                                overflow: elide;
                             }
 
                             copy-ta := TouchArea {
@@ -2718,12 +2926,33 @@ export component SettingsPage inherits Rectangle {
                         horizontal-stretch: 1;
                     }
 
+                    // 查到新版本时，把 Release 正文直接画在下面。
+                    if (root.update-available && root.update-notes.length > 0) : VerticalLayout {
+                        width: 100%;
+                        spacing: 4px;
+
+                        Text {
+                            text: I18n.strings[420];
+                            color: Theme.text-primary;
+                            font-size: 13px;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+
+                        for item in root.update-notes : AboutRow {
+                            item: item;
+                            open_link(url) => { root.about_open_link(url); }
+                            width_reported(w) => { root.about_row_width(w); }
+                        }
+                    }
+
                     // 更新日志
                     Text {
                         text: I18n.strings[403];
                         color: Theme.text-primary;
                         font-size: 13px;
                         font-weight: 600;
+                        overflow: elide;
                     }
 
                     for note in root.about-notes : VerticalLayout {
@@ -2735,46 +2964,13 @@ export component SettingsPage inherits Rectangle {
                             color: note.current ? Theme.accent : Theme.text-primary;
                             font-size: 12.5px;
                             font-weight: 600;
+                            overflow: elide;
                         }
 
-                        for item in note.items : HorizontalLayout {
-                            spacing: 6px;
-                            alignment: start;
-
-                            if (item.badge != "") : Rectangle {
-                                width: badge-txt.preferred-width + 12px;
-                                height: 17px;
-                                y: (parent.height - self.height) / 2;
-                                border-radius: 4px;
-                                background: item.badge == I18n.strings[409]
-                                    ? Theme.accent.transparentize(0.84)
-                                    : (item.badge == I18n.strings[410]
-                                        ? #3E7BC4.transparentize(0.82)
-                                        : (item.badge == I18n.strings[412]
-                                            ? #D9694E.transparentize(0.84)
-                                            : Theme.text-secondary.transparentize(0.85)));
-                                badge-txt := Text {
-                                    text: item.badge;
-                                    color: item.badge == I18n.strings[409]
-                                        ? Theme.accent
-                                        : (item.badge == I18n.strings[410]
-                                            ? #3E7BC4
-                                            : (item.badge == I18n.strings[412] ? #D9694E : Theme.text-secondary));
-                                    font-size: 10px;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                    width: 100%;
-                                    height: 100%;
-                                }
-                            }
-
-                            item-text := Text {
-                                text: item.text;
-                                color: Theme.text-primary;
-                                font-size: 12px;
-                                wrap: word-wrap;
-                                horizontal-stretch: 1;
-                            }
+                        for item in note.items : AboutRow {
+                            item: item;
+                            open_link(url) => { root.about_open_link(url); }
+                            width_reported(w) => { root.about_row_width(w); }
                         }
                     }
 
@@ -2784,6 +2980,7 @@ export component SettingsPage inherits Rectangle {
                         color: Theme.text-primary;
                         font-size: 13px;
                         font-weight: 600;
+                        overflow: elide;
                     }
 
                     for comp in root.about-components : HorizontalLayout {
@@ -2793,6 +2990,7 @@ export component SettingsPage inherits Rectangle {
                             width: 120px;
                             color: Theme.text-primary;
                             font-size: 12px;
+                            overflow: elide;
                         }
                         Text {
                             text: comp.license;
@@ -2809,6 +3007,7 @@ export component SettingsPage inherits Rectangle {
                         color: Theme.text-primary;
                         font-size: 13px;
                         font-weight: 600;
+                        overflow: elide;
                     }
 
                     Text {
@@ -2857,6 +3056,7 @@ export component SettingsPage inherits Rectangle {
                     color: Theme.text-primary;
                     font-size: 12px;
                     vertical-alignment: center;
+                    overflow: elide;
                 }
 
                 mi-reset-ta := TouchArea {
@@ -2881,6 +3081,7 @@ export component SettingsPage inherits Rectangle {
                     color: Theme.text-primary;
                     font-size: 12px;
                     vertical-alignment: center;
+                    overflow: elide;
                 }
 
                 mi-unbind-ta := TouchArea {
@@ -2905,6 +3106,7 @@ export component SettingsPage inherits Rectangle {
                     color: Theme.text-primary;
                     font-size: 12px;
                     vertical-alignment: center;
+                    overflow: elide;
                 }
 
                 mi-alt-ta := TouchArea {
@@ -2928,6 +3130,7 @@ export component SettingsPage inherits Rectangle {
                     color: Theme.danger;
                     font-size: 12px;
                     vertical-alignment: center;
+                    overflow: elide;
                 }
 
                 mi-rm-ta := TouchArea {
