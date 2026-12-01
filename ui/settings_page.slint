@@ -613,7 +613,9 @@ component ComboRow inherits Rectangle {
     /// 弹出列表的可用竖直范围（窗口坐标，由所在滚动容器传入）。
     in property <length> viewport-top: -100000px;
     in property <length> viewport-bottom: 100000px;
-    private property <length> list-h: min(140px, root.options.length * 30px + 8px);
+    // 弹出面板高度：按条数算，上限 6 条（压缩软件下拉现在有 5 项，
+    // 上限 140px 会把最后一条 NanaZip 画到面板外面）。
+    private property <length> list-h: min(188px, root.options.length * 30px + 8px);
     /// 下方装不下、上方装得下时，列表改成往上弹。
     ///
     /// 早先是"滚动容器自动上滚让位"，但滚动条位置跟着跳，体验更差；
@@ -799,7 +801,7 @@ export component SettingsPage inherits Rectangle {
     /// 显示语言：0 跟随系统 / 1 简体中文 / 2 English。
     in-out property <int> language-index: 0;
     callback language_changed(int);
-    /// 默认压缩软件：0 WinRAR / 1 7-Zip / 2 Bandizip（缺省 0）。
+    /// 默认压缩软件：0 WinRAR / 1 7-Zip / 2 Bandizip / 3 PeaZip / 4 NanaZip（缺省 0）。
     in-out property <int> archive-tool-index: 0;
     callback archive_tool_changed(int);
     /// 「低内存模式」开关（来自 config.low_memory_mode，默认开启）。
@@ -1572,7 +1574,7 @@ export component SettingsPage inherits Rectangle {
                     combo-archive-tool := ComboRow {
                         z: self.open ? 10 : 0;
                         label: I18n.strings[340];
-                        options: ["WinRAR", "7-Zip", "Bandizip"];
+                        options: ["WinRAR", "7-Zip", "Bandizip", "PeaZip", "NanaZip"];
                         selected: root.archive-tool-index;
                         viewport-top: gen-scroll.absolute-position.y;
                         viewport-bottom: gen-scroll.absolute-position.y + gen-scroll.height;

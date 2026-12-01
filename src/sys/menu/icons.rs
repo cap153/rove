@@ -119,6 +119,8 @@ pub(super) fn mask_for(key: &str) -> Option<&'static [u8]> {
         "act:builtin.pin_quick" => Some(PIN),
         // 压缩：压缩包一项，三种解压用同一个「打开包裹」。
         "act:builtin.archive_add" => Some(ARCHIVE_ADD),
+        // 「添加到压缩文件」（弹软件自己的打包界面）与上面那条同一个图标。
+        "act:builtin.archive_add_dialog" => Some(ARCHIVE_ADD),
         "act:builtin.archive_extract_files" => Some(ARCHIVE_OPEN),
         "act:builtin.archive_extract_here" => Some(ARCHIVE_OPEN),
         "act:builtin.archive_extract" => Some(ARCHIVE_OPEN),

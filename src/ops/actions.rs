@@ -42,27 +42,30 @@ pub struct ActionEntry {
     pub builtin: bool,
 }
 
-/// 「添加到压缩文件」的动作 id（压缩软件关联项）。
+/// 「压缩到zip」的动作 id（压缩软件关联项，静默建包）。
 pub const ARCHIVE_ADD_ID: &str = "builtin.archive_add";
+/// 「添加到压缩文件」的动作 id：弹压缩软件自己的打包界面（调压缩等级等）。
+pub const ARCHIVE_ADD_DIALOG_ID: &str = "builtin.archive_add_dialog";
 /// 「解压文件」的动作 id（弹工具自己的「解压路径和选项」对话框）。
 pub const ARCHIVE_EXTRACT_FILES_ID: &str = "builtin.archive_extract_files";
 /// 「解压到当前文件夹」的动作 id。
 pub const ARCHIVE_EXTRACT_HERE_ID: &str = "builtin.archive_extract_here";
-/// 「解压到"{name}"\」的动作 id。
+/// 「解压到"{name}\"」的动作 id。
 pub const ARCHIVE_EXTRACT_ID: &str = "builtin.archive_extract";
 /// 设置页里这几条单独成一组用的组名（菜单里它们仍是一级项）。
 pub const ARCHIVE_GROUP: &str = "一级菜单(压缩)";
 
 /// 压缩关联项的动作 id，按菜单里的固定顺序排列。
-pub const ARCHIVE_IDS: [&str; 4] = [
+pub const ARCHIVE_IDS: [&str; 5] = [
     ARCHIVE_ADD_ID,
+    ARCHIVE_ADD_DIALOG_ID,
     ARCHIVE_EXTRACT_FILES_ID,
     ARCHIVE_EXTRACT_HERE_ID,
     ARCHIVE_EXTRACT_ID,
 ];
 
 /// 压缩关联项布局的代数：改了条数/默认参数就 +1，老配置会按新模板补齐。
-pub const ARCHIVE_GEN: i64 = 7;
+pub const ARCHIVE_GEN: i64 = 9;
 
 fn ext_lower(p: &Path) -> String {
     p.extension()
@@ -214,24 +217,31 @@ pub const ARCHIVE_EXTS: &[&str] = &[
 pub fn archive_actions(tool: Option<&crate::sys::archive::Tool>) -> Vec<ActionEntry> {
     use crate::sys::archive::ToolKind;
 
-    let (add_program, extract_program, templates) = match tool {
+    let (add_program, dialog_program, extract_program, templates) = match tool {
         Some(t) => {
             let add_program = t.add_program().to_string_lossy().into_owned();
+            let dialog_program = t.dialog_program().to_string_lossy().into_owned();
             let extract_program = t.extract_program().to_string_lossy().into_owned();
             // 参数模板约定：模板自带引号，占位符替换成裸路径。
             // 「解压到当前文件夹」这类要显式给目标目录时，WinRAR 的目录参数
             // 必须以 `\` 收尾，否则它报「诊断信息」并且什么都不解。
             // `{dest}` 只出现在「解压文件」里，运行前换成用户挑的目录。
-            let templates: [String; 4] = match t.kind {
-                // 三款都没有「命令行弹对话框」的开关（WinRAR 试了空档案名 / `?` /
-                // `--` / `-ieml`，7zG 试了 `a` 不给档案名 / `-o?`，Bandizip 试了
-                // `x` 不给 `-o:`，全都不弹，只报错或直接按默认干）：
-                // 所以「添加到压缩文件」直接用默认配置建 `名字.<ext>`，
-                // 「解压文件」由 Rove 自己问一个目标目录（模板里的 `{dest}`）。
+            let templates: [String; 5] = match t.kind {
+                // 顺序：压缩到zip / 添加到压缩文件(弹界面) / 解压文件 / 解压到当前 /
+                // 解压到"名字"\。
+                // 五款的「弹打包界面」命令都是实测出来的（见 docs/tools）：
+                // WinRAR 靠 `-iext` + `-- .`、7-Zip 系靠 `-ad`、Bandizip 靠
+                // `/archive_dlg`、PeaZip 靠 `-add2archive`。
                 ToolKind::WinRar => [
                     // -ep1：不把选中项的路径一起存进包里，否则包里会多出
                     // 一层层目录（用户说的「像洋葱」）。包里只留文件名。
-                    r#"a -ep1 "{target_dir}\{archive_name}.rar" {target_paths}"#.to_string(),
+                    // 统一建 zip：WinRAR 看扩展名，`.zip` 就是 ZIP 包。
+                    r#"a -ep1 "{target_dir}\{archive_name}.zip" {target_paths}"#.to_string(),
+                    // 弹「压缩文件名和参数」对话框：`-iext` 是它 shell 扩展内部用的
+                    // 标记，配套的 `-- .`（当前目录）让它算不出包名，于是退成对话框。
+                    // 少写 `.` 就一条命令都不弹（实测）。工作目录 = `{target_dir}`。
+                    // 代价：对话框默认格式是 RAR，格式由用户在界面里选。
+                    r#"a -iext -- . {target_paths}"#.to_string(),
                     // 解压类每次只处理一个包（多选由调用方逐个跑）：三款工具都
                     // 不接受「一次给多个包」，多出来的参数会被当成包内文件名。
                     r#"x {target_paths} "{dest}\""#.to_string(),
@@ -240,23 +250,64 @@ pub fn archive_actions(tool: Option<&crate::sys::archive::Tool>) -> Vec<ActionEn
                 ],
                 // 7zG：`a` 直接建包，`x` 靠 `-o` 指定落点。
                 ToolKind::SevenZip => [
-                    r#"a "{target_dir}\{archive_name}.7z" {target_paths}"#.to_string(),
+                    // `.zip` 扩展名就是让 7zG 走 ZIP 处理器，不用再加 `-tzip`。
+                    r#"a "{target_dir}\{archive_name}.zip" {target_paths}"#.to_string(),
+                    // `-ad`：7zG 的「弹 Add to archive 对话框」开关（作者本人给的
+                    // 写法），包名照给，对话框里预填我们算好的 zip 名。
+                    r#"-ad a "{target_dir}\{archive_name}.zip" {target_paths}"#.to_string(),
                     r#"x {target_paths} -o"{dest}""#.to_string(),
                     r#"x {target_paths} -o"{target_dir}""#.to_string(),
                     r#"x {target_paths} -o"{target_dir}\{stem}""#.to_string(),
+                ],
+                // PeaZip：**自己的开关**，不是 7-Zip 语法，而且它没有「解压到指定
+                // 目录」的命令行开关（11.4 实测：`-o"目录"`、`-o:"目录"` 放开关前后
+                // 都被当成普通参数忽略，`-ext2here` 只认压缩包所在的目录，改工作目录
+                // 也没用）。所以只能用它自带的四种出口：
+                //   -add2zip      静默建 `<第一项名>.zip`（放在该项所在目录，撞名自己
+                //                 改成 `名字 - 1.zip`，实测不弹窗）
+                //   -add2archive  带选中项打开打包界面
+                //   -ext2main     打开解压对话框（目标目录由用户在 PeaZip 里选）
+                //   -ext2here     解到压缩包所在目录
+                //   -ext2newfolder 在压缩包旁边强制建一个同名文件夹
+                // 开关名取自它安装目录里的 SendTo 脚本和 res/share/batch/*.bat。
+                ToolKind::PeaZip => [
+                    r#"-add2zip {target_paths}"#.to_string(),
+                    r#"-add2archive {target_paths}"#.to_string(),
+                    r#"-ext2main {target_paths}"#.to_string(),
+                    r#"-ext2here {target_paths}"#.to_string(),
+                    r#"-ext2newfolder {target_paths}"#.to_string(),
+                ],
+                // NanaZip：7-Zip 的 fork，CLI 就是 7-Zip 语法（官方答复「NanaZipC
+                // 用法与 7-Zip 命令行版一致」），程序用 NanaZipC.exe。`-y` 必须带：
+                // 目标里已有同名文件时 7-Zip 会等一个回车，而我们的启动方式是
+                // CREATE_NO_WINDOW + 无 stdin，等下去就是永远卡住。
+                ToolKind::NanaZip => [
+                    r#"a -y "{target_dir}\{archive_name}.zip" {target_paths}"#.to_string(),
+                    // 同 7zG 的 `-ad`；必须用 NanaZipG.exe（控制台版忽略 `-ad`）。
+                    r#"-ad a "{target_dir}\{archive_name}.zip" {target_paths}"#.to_string(),
+                    r#"x -y {target_paths} -o"{dest}""#.to_string(),
+                    r#"x -y {target_paths} -o"{target_dir}""#.to_string(),
+                    r#"x -y {target_paths} -o"{target_dir}\{stem}""#.to_string(),
                 ],
                 // Bandizip：开关必须写在压缩包**前面**，否则 `-o:` 被忽略、
                 // 直接解到当前目录（实测）。
                 ToolKind::Bandizip => [
                     r#"c "{target_dir}\{archive_name}.zip" {target_paths}"#.to_string(),
+                    // 弹它自己的「新建压缩文件」界面：必须是**斜杠**（`-archive_dlg`
+                    // 不认，只会开主窗口），而且**紧跟一个包名参数**：不给的话
+                    // Bandizip 会把这个参数位置上的第一个选中项吃掉，界面里就少
+                    // 一个文件（实测：选 3 个只进 2 个）。给了包名顺带把名字和
+                    // zip 格式也预填上。
+                    r#"/archive_dlg "{target_dir}\{archive_name}.zip" {target_paths}"#.to_string(),
                     r#"x -o:"{dest}" {target_paths}"#.to_string(),
                     r#"x -o:"{target_dir}" {target_paths}"#.to_string(),
                     r#"x -o:"{target_dir}\{stem}" {target_paths}"#.to_string(),
                 ],
             };
-            (add_program, extract_program, templates)
+            (add_program, dialog_program, extract_program, templates)
         }
         None => (
+            String::new(),
             String::new(),
             String::new(),
             std::array::from_fn(|_| String::new()),
@@ -277,11 +328,19 @@ pub fn archive_actions(tool: Option<&crate::sys::archive::Tool>) -> Vec<ActionEn
         builtin: true,
     };
 
-    let [add_args, files_args, here_args, extract_args] = templates;
+    let [add_args, dialog_args, files_args, here_args, extract_args] = templates;
     vec![
         // 压缩：文件和文件夹都收，压缩包本身不收。包名走 `{archive_name}`
         // （单选 = 那一项的主名；多选 = 当前文件夹名，盘根用盘符）。
-        make(ARCHIVE_ADD_ID, "添加到压缩文件", &add_program, &add_args),
+        make(ARCHIVE_ADD_ID, "压缩到zip", &add_program, &add_args),
+        // 同一条压缩流程，但把「压缩等级 / 分卷 / 密码」这些留给软件自己的
+        // 打包界面去调。图标与上面那条相同。
+        make(
+            ARCHIVE_ADD_DIALOG_ID,
+            "添加到压缩文件",
+            &dialog_program,
+            &dialog_args,
+        ),
         make(
             ARCHIVE_EXTRACT_FILES_ID,
             "解压文件",
@@ -296,9 +355,10 @@ pub fn archive_actions(tool: Option<&crate::sys::archive::Tool>) -> Vec<ActionEn
         ),
         make(
             ARCHIVE_EXTRACT_ID,
-            // 必须与 `i18n.rs` 里的键一字不差（`解压到"{name}"\`），否则英文界面
-            // 会原样显示中文 —— 反斜杠在引号**后面**，不是前面。
-            r#"解压到"{name}"\"#,
+            // 必须与 `i18n.rs` 里的键一字不差（`解压到"{name}\"`），否则英文界面
+            // 会原样显示中文 —— 反斜杠在引号**里面**，跟 WinRAR 自己的菜单一致
+            // （`解压到"照片\"`）。
+            r#"解压到"{name}\""#,
             &extract_program,
             &extract_args,
         ),
@@ -633,7 +693,7 @@ impl ActionEntry {
             };
             let packed = |ext: &str| ARCHIVE_EXTS.iter().any(|e| *e == ext);
             // 扩展名留空 = 用内置默认；用户在设置页填了扩展名就按他填的来。
-            if self.id == ARCHIVE_ADD_ID {
+            if self.id == ARCHIVE_ADD_ID || self.id == ARCHIVE_ADD_DIALOG_ID {
                 // 压缩：文件和文件夹都收（文件夹本身没有扩展名，永远算「不是压缩包」），
                 // 只要选中项里还有能压的东西就露出来。
                 return paths.iter().any(|p| {
@@ -1268,10 +1328,19 @@ pub fn build_substituted(template: &str, targets: &[PathBuf]) -> String {
         .map(|p| format!("\"{}\"", p.display()))
         .collect::<Vec<_>>()
         .join(" ");
-    let archive_name = if targets.len() > 1 {
-        folder_archive_name(&target_dir)
-    } else {
-        stem.clone()
+    let archive_name = {
+        let base = if targets.len() > 1 {
+            folder_archive_name(&target_dir)
+        } else {
+            archive_stem(&targets[0])
+        };
+        // 撞名自动改名（`照片.zip` → `照片 (2).zip`），跟资源管理器一个写法。
+        // 只有带 `{archive_name}` 的模板才归我们取名，其它（PeaZip 自己命名）不管。
+        if template.contains("{archive_name}") {
+            unique_archive_name(&target_dir, &base, &placeholder_ext(template))
+        } else {
+            base
+        }
     };
     template
         .replace("{archive_name}", &archive_name)
@@ -1280,6 +1349,77 @@ pub fn build_substituted(template: &str, targets: &[PathBuf]) -> String {
         .replace("{target_dir}", &target_dir.to_string_lossy().into_owned())
         .replace("{name}", &name)
         .replace("{stem}", &stem)
+}
+
+/// `{archive_name}` 后面的那段扩展名（模板里写死的 `.zip`），用于撞名检测。
+///
+/// 从模板里读而不是写死 `.zip`：用户改过模板的话（比如 `{archive_name}.7z`），
+/// 撞名判断得跟着他写的扩展名走。
+fn placeholder_ext(template: &str) -> String {
+    const P: &str = "{archive_name}";
+    let Some(pos) = template.find(P) else {
+        return String::new();
+    };
+    let rest = &template[pos + P.len()..];
+    let Some(after_dot) = rest.strip_prefix('.') else {
+        return String::new();
+    };
+    let mut ext = String::from(".");
+    // 字母数字和内部的点都收（`{archive_name}.tar.gz` 要能识别成 `.tar.gz`），
+    // 遇到引号 / 反斜杠 / 空格就停。
+    for c in after_dot.chars().take(16) {
+        if c.is_ascii_alphanumeric() || c == '.' {
+            ext.push(c);
+        } else {
+            break;
+        }
+    }
+    while ext.ends_with('.') {
+        ext.pop();
+    }
+    ext
+}
+
+/// 目标目录里已经有同名包时，往后找第一个空位：`名字`、`名字 (2)`、`名字 (3)`……
+///
+/// 不能让压缩软件自己去覆盖：7z / WinRAR 在已有文件时会弹确认，而我们是
+/// `CREATE_NO_WINDOW` + 没有 stdin，弹出来就是一条永远等不到输入的进程。
+fn unique_archive_name(dir: &Path, base: &str, ext: &str) -> String {
+    // 模板里没写扩展名就无从判断「什么算同名」（`{archive_name}` 单独用时，
+    // 名字和源文件夹本身一样，会误判成撞名），此时不做改名。
+    if base.is_empty() || ext.is_empty() {
+        return base.to_string();
+    }
+    let taken = |name: &str| dir.join(format!("{name}{ext}")).exists();
+    if !taken(base) {
+        return base.to_string();
+    }
+    for n in 2..=999 {
+        let candidate = format!("{base} ({n})");
+        if !taken(&candidate) {
+            return candidate;
+        }
+    }
+    base.to_string()
+}
+
+/// 单选时的压缩包名：**文件取主名（去掉扩展名），文件夹取全名**。
+///
+/// 不能一律用 `file_stem`：它是按「最后一个点之前」切的，文件夹
+/// `NanaZip_7.0.1882.0` 会被切成 `NanaZip_7.0.1882`，压出来的包名少一截。
+/// 文件夹本身就当名字用，点再多也是名字的一部分。
+fn archive_stem(target: &Path) -> String {
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if target.is_dir() {
+        return name;
+    }
+    target
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or(name)
 }
 
 /// 多选时给压缩包取的名字：当前文件夹名；盘根（`D:\`）没有文件夹名，
@@ -1393,7 +1533,7 @@ tool = "winrar"
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 没装压缩软件时也要生成这四条（关闭状态），否则设置页里没有入口可更新。
+    /// 没装压缩软件时也要生成这五条（关闭状态），否则设置页里没有入口可更新。
     #[test]
     fn archive_actions_exist_even_without_tool() {
         let entries = archive_actions(None);
@@ -1420,11 +1560,69 @@ tool = "winrar"
         }
         let add = &entries[0];
         assert!(add.args.contains("{target_paths}"));
-        let whole = &entries[3];
+        // 第二条是「添加到压缩文件」：弹软件自己的打包界面，同样收选中项。
+        let dialog = &entries[1];
+        assert_eq!(dialog.id, ARCHIVE_ADD_DIALOG_ID);
+        assert!(dialog.args.contains("{target_paths}"), "{}", dialog.args);
+        let whole = entries.iter().find(|a| a.id == ARCHIVE_EXTRACT_ID).unwrap();
         assert!(whole.label.contains("{name}"));
         assert!(whole.args.contains("{target_paths}"));
         // WinRAR 的目标目录必须带尾反斜杠，否则它只报「诊断信息」。
-        assert!(entries[2].args.ends_with(r#"\""#), "{}", entries[2].args);
+        let here = entries
+            .iter()
+            .find(|a| a.id == ARCHIVE_EXTRACT_HERE_ID)
+            .unwrap();
+        assert!(here.args.ends_with(r#"\""#), "{}", here.args);
+    }
+
+    /// 「添加到压缩文件」各款的坑：NanaZip 要 GUI 版程序、Bandizip 要给包名参数。
+    #[test]
+    fn add_dialog_uses_gui_program_and_named_parameter() {
+        use crate::sys::archive::{Tool, ToolKind};
+
+        // Bandizip：`/archive_dlg` 后面必须紧跟包名，否则第一个选中项被当参数吃掉。
+        let bz = Tool {
+            kind: ToolKind::Bandizip,
+            program: PathBuf::from("C:/Bandizip/Bandizip.exe"),
+        };
+        let entries = archive_actions(Some(&bz));
+        let dialog = entries
+            .iter()
+            .find(|a| a.id == ARCHIVE_ADD_DIALOG_ID)
+            .unwrap();
+        assert!(
+            dialog.args.starts_with(r#"/archive_dlg "{target_dir}\{archive_name}.zip""#),
+            "{}",
+            dialog.args
+        );
+
+        // NanaZip：`-ad` 只有 NanaZipG.exe 认，控制台版会直接建包。
+        let dir = std::env::temp_dir().join("rove_nanazip_dialog_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("NanaZipG.exe"), b"x").unwrap();
+        let nz = Tool {
+            kind: ToolKind::NanaZip,
+            program: dir.join("NanaZipC.exe"),
+        };
+        assert_eq!(
+            nz.dialog_program().file_name().unwrap(),
+            std::ffi::OsStr::new("NanaZipG.exe")
+        );
+        let entries = archive_actions(Some(&nz));
+        let add = entries
+            .iter()
+            .find(|a| a.id == ARCHIVE_ADD_ID)
+            .unwrap();
+        let dialog = entries
+            .iter()
+            .find(|a| a.id == ARCHIVE_ADD_DIALOG_ID)
+            .unwrap();
+        // 静默那条仍走控制台版，弹界面那条换成 GUI 版。
+        assert!(add.program.ends_with("NanaZipC.exe"), "{}", add.program);
+        assert!(dialog.program.ends_with("NanaZipG.exe"), "{}", dialog.program);
+        assert!(dialog.args.contains("-ad a "), "{}", dialog.args);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 压缩包名走 `{archive_name}`，不能带扩展名：`{name}` 是含扩展名的
@@ -1451,6 +1649,63 @@ tool = "winrar"
         assert_eq!(many, "work");
         let root = build_substituted("{archive_name}", &[file("/D:/a.txt"), file("/D:/b.txt")]);
         assert_eq!(root, "D");
+    }
+
+    /// 文件夹名里的点不能被当成扩展名吃掉：`NanaZip_7.0.1882.0` 压出来必须
+    /// 还是 `NanaZip_7.0.1882.0.7z`，不是 `NanaZip_7.0.1882.7z`。
+    #[test]
+    fn folder_archive_name_keeps_dotted_names() {
+        let base = std::env::temp_dir().join("rove_arc_stem_test");
+        let dir = base.join("NanaZip_7.0.1882.0");
+        let _ = std::fs::create_dir_all(&dir);
+        let name = build_substituted("{archive_name}", &[dir.clone()]);
+        assert_eq!(name, "NanaZip_7.0.1882.0");
+        // 文件仍然去扩展名。
+        let plain = build_substituted("{archive_name}", &[dir.join("a.b.txt")]);
+        assert_eq!(plain, "a.b");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 撞名自动改名：`照片.zip` 已存在就取 `照片 (2)`，再撞就 `(3)`。
+    #[test]
+    fn archive_name_avoids_collisions() {
+        let base = std::env::temp_dir().join("rove_arc_unique_test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let src = base.join("照片");
+        std::fs::write(&src, b"x").unwrap();
+        let tpl = r#"a "{target_dir}\{archive_name}.zip" {target_paths}"#;
+
+        assert_eq!(build_substituted(tpl, &[src.clone()]), format!("a \"{}\\照片.zip\" \"{}\"", base.display(), src.display()));
+
+        std::fs::write(base.join("照片.zip"), b"x").unwrap();
+        let second = build_substituted(tpl, &[src.clone()]);
+        assert!(second.contains("照片 (2).zip"), "{second}");
+
+        std::fs::write(base.join("照片 (2).zip"), b"x").unwrap();
+        let third = build_substituted(tpl, &[src.clone()]);
+        assert!(third.contains("照片 (3).zip"), "{third}");
+
+        // 模板里没有 `{archive_name}` 时一个字都不动（PeaZip 自己命名）。
+        let pea = build_substituted("-add2zip {target_paths}", &[src.clone()]);
+        assert_eq!(pea, format!("-add2zip \"{}\"", src.display()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 扩展示意从模板里读：用户把模板改成 `.7z` 就按 `.7z` 判撞名。
+    #[test]
+    fn placeholder_ext_reads_template() {
+        assert_eq!(placeholder_ext(r#"a "{d}\{archive_name}.zip""#), ".zip");
+        assert_eq!(placeholder_ext(r#"a "{archive_name}.7z" {target_paths}"#), ".7z");
+        assert_eq!(placeholder_ext("{archive_name}"), "");
+        assert_eq!(placeholder_ext("{target_paths}"), "");
+        // 双扩展名整段吃掉；后面跟着引号/反斜杠不会混进来。
+        assert_eq!(
+            placeholder_ext(r#"a "{target_dir}\{archive_name}.tar.gz" {target_paths}"#),
+            ".tar.gz"
+        );
+        // 孤零零一个点不算扩展名。
+        assert_eq!(placeholder_ext(r#"a "{archive_name}." {target_paths}"#), "");
     }
 
     /// 三款压缩软件全没了：所有压缩项一起关掉（含「更新」只刷一项的情况）。
@@ -1603,7 +1858,9 @@ tool = "winrar"
         // 混合选择里只要还有能压的文件就露出来。
         assert!(add.matches_selection(&[file("a.rar"), file("b.txt")], not_dir));
 
-        for e in &entries[1..] {
+        // 两条压缩项：第二条（弹界面）同规则。
+        assert!(add.matches_selection(&[file("a.txt")], not_dir) == entries[1].matches_selection(&[file("a.txt")], not_dir));
+        for e in &entries[2..] {
             assert!(e.matches_selection(&[file("a.rar")], not_dir));
             assert!(e.matches_selection(&[file("a.ZIP")], not_dir));
             assert!(!e.matches_selection(&[file("a.txt")], not_dir));

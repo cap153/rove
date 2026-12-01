@@ -343,13 +343,13 @@ pub const ZH: &[&str] = &[
     "添加到压缩文件",         // 328
     "解压文件",               // 329
     "解压到当前文件夹",       // 330
-    "解压到\"{name}\"\\",    // 331
+    "解压到\"{name}\\\"",    // 331
     "已更新压缩软件关联：{}", // 332
-    "未检测到压缩软件（WinRAR / 7-Zip / Bandizip）", // 333
+    "未检测到压缩软件（WinRAR / 7-Zip / Bandizip / PeaZip / NanaZip）", // 333
     "正在查找压缩软件…",      // 334
     "选中的分卷缺少第一卷，没法解压", // 335
     "已跳过 {} 个后续分卷",   // 336
-    "点「更新」会重新扫描 WinRAR / 7-Zip / Bandizip 并填写动作。", // 337
+    "点「更新」会重新扫描 WinRAR / 7-Zip / Bandizip / PeaZip / NanaZip 并填写动作。", // 337
     "系统菜单",               // 338
     "关闭后不再读取系统和第三方菜单项，右键只显示 Rove 内建项", // 339
     "默认压缩软件",           // 340
@@ -436,6 +436,7 @@ pub const ZH: &[&str] = &[
     "自动检查更新",       // 418
     "启动后查一次 GitHub 上的正式版；失败不重试，也可以手动检查", // 419
     "新版本更新内容",     // 420
+    "压缩到zip",          // 421
 ];
 
 pub const EN: &[&str] = &[
@@ -770,13 +771,13 @@ pub const EN: &[&str] = &[
     "Add to archive",
     "Extract files",
     "Extract here",
-    "Extract to \"{name}\"\\",
+    "Extract to \"{name}\\\"",
     "Archive tool updated: {}",
-    "No archive tool found (WinRAR / 7-Zip / Bandizip)",
+    "No archive tool found (WinRAR / 7-Zip / Bandizip / PeaZip / NanaZip)",
     "Looking for an archive tool…",
     "The first volume of the selected split archive is missing",
     "Skipped {} follow-up volumes",
-    "Update rescans WinRAR / 7-Zip / Bandizip and fills in the archive actions.",
+    "Update rescans WinRAR / 7-Zip / Bandizip / PeaZip / NanaZip and fills in the archive actions.",
     "System menu",
     "When off, system and third-party items are not loaded; the menu shows only Rove's own items",
     "Default archive tool",
@@ -861,6 +862,7 @@ pub const EN: &[&str] = &[
     "Check for updates automatically", // 418
     "Checks GitHub once per launch; no retry on failure, and you can always check manually", // 419
     "What's new",         // 420
+    "Compress to zip",    // 421
 ];
 
 /// 把设置里的语言选项解析成实际使用的字典。
@@ -964,8 +966,9 @@ mod tests {
 
     /// 压缩关联项的标签必须能在字典里查到。
     ///
-    /// 真实踩过的坑：`解压到"{name}\"` 与字典里的 `解压到"{name}"\` 反斜杠位置
-    /// 差一个字符，`tr()` 查不到就原样返回中文 —— 英文界面里那一项永远是中文。
+    /// 真实踩过的坑：动作标签与字典键的反斜杠位置曾经差一个字符（`"{name}"\`
+    /// 对上 `"{name}\"`），`tr()` 查不到就原样返回中文 —— 英文界面里那一项
+    /// 永远是中文。标签的写法跟 WinRAR 自己的菜单一致：反斜杠在引号里面。
     #[test]
     fn archive_labels_are_translated() {
         for a in crate::ops::actions::archive_actions(None) {
@@ -1056,8 +1059,10 @@ mod tests {
         assert_eq!(EN[329], "Extract files");
         assert_eq!(ZH[330], "解压到当前文件夹");
         assert_eq!(EN[330], "Extract here");
-        assert_eq!(ZH[331], "解压到\"{name}\"\\");
-        assert_eq!(EN[331], "Extract to \"{name}\"\\");
+        assert_eq!(ZH[421], "压缩到zip");
+        assert_eq!(EN[421], "Compress to zip");
+        assert_eq!(ZH[331], "解压到\"{name}\\\"");
+        assert_eq!(EN[331], "Extract to \"{name}\\\"");
         assert_eq!(ZH[332], "已更新压缩软件关联：{}");
         assert_eq!(EN[332], "Archive tool updated: {}");
         assert_eq!(ZH[334], "正在查找压缩软件…");

@@ -11040,6 +11040,11 @@ impl App {
                 // → 解压到"{name}"\），与探测到的是哪一款无关；某一项不适用时
                 // 由 matches_selection 挡掉。
                 let mut packed: Vec<MenuNode> = Vec::new();
+                // 压缩组和解压组之间补一条分隔线：两组的「能压的东西」判断不同，
+                // 选中的是普通文件时上面两条在、下面三条不在，没有线的话
+                // 「压缩到zip」紧挨着「解压文件」容易看串。
+                let mut pushed_compress = false;
+                let mut compress_sep = false;
                 for id in crate::ops::actions::ARCHIVE_IDS {
                     let Some(a) = self.actions.iter().find(|a| a.id == id) else {
                         continue;
@@ -11047,6 +11052,14 @@ impl App {
                     if !a.enabled || !a.matches_selection(paths, |p| self.loaded_is_dir(p)) {
                         continue;
                     }
+                    let compress = id == crate::ops::actions::ARCHIVE_ADD_ID
+                        || id == crate::ops::actions::ARCHIVE_ADD_DIALOG_ID;
+                    // 只插一次：不然后面每一条解压项前面都会多一根线。
+                    if !compress && pushed_compress && !compress_sep {
+                        packed.push(MenuNode::Separator);
+                        compress_sep = true;
+                    }
+                    pushed_compress |= compress;
                     packed.push(MenuNode::Item {
                         key: format!("act:{}", a.id),
                         label: action_label(a, paths),
@@ -11389,11 +11402,14 @@ impl App {
             .unwrap_or(crate::sys::archive::ToolKind::WinRar)
     }
 
-    /// 默认压缩软件在设置页下拉框里的下标（0 WinRAR / 1 7-Zip / 2 Bandizip）。
+    /// 默认压缩软件在设置页下拉框里的下标
+    /// （0 WinRAR / 1 7-Zip / 2 Bandizip / 3 PeaZip / 4 NanaZip）。
     fn archive_tool_index(&self) -> i32 {
         match self.config.archive_tool.as_str() {
             "7zip" => 1,
             "bandizip" => 2,
+            "peazip" => 3,
+            "nanazip" => 4,
             _ => 0,
         }
     }
@@ -19581,6 +19597,8 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
             let id = match index {
                 1 => "7zip",
                 2 => "bandizip",
+                3 => "peazip",
+                4 => "nanazip",
                 _ => "winrar",
             };
             {

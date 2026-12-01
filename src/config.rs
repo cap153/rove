@@ -199,7 +199,8 @@ pub struct Config {
     /// 就多一个字段的写法撑不了多久。
     pub context_menu_hide_gen: u32,
 
-    /// 默认压缩软件（`winrar` / `7zip` / `bandizip`）：装了多款时优先用这一款。
+    /// 默认压缩软件（`winrar` / `7zip` / `bandizip` / `peazip` / `nanazip`）：
+    /// 装了多款时优先用这一款。
     ///
     /// 空串按 `winrar` 处理；用户选的那一款没装时退回默认优先级。
     pub archive_tool: String,
@@ -673,7 +674,7 @@ impl Config {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         if let Some(t) = json.get("archive_tool").and_then(|v| v.as_str()) {
-            if matches!(t, "winrar" | "7zip" | "bandizip") {
+            if matches!(t, "winrar" | "7zip" | "bandizip" | "peazip" | "nanazip") {
                 config.archive_tool = t.to_string();
             }
         }
