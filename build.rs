@@ -208,6 +208,16 @@ mod release_notes {
         println!("cargo:rerun-if-changed=.git/refs");
         println!("cargo:rerun-if-changed=src");
 
+        // 当前版本已经有固化的 `docs/releases/<版本>.md`（发布前 `just notes`
+        // 生成、跟 tag 一起提交）就直接用它。CI 是浅克隆检出 tag（`actions/
+        // checkout` 默认 fetch-depth: 1，且不带 tag），`git log` 只能看到一条
+        // 提交，现算的结果就是「一行发布说明」—— 本机有完整历史所以看不出问题。
+        let pinned = Path::new("docs/releases").join(format!("{version}.md"));
+        if let Ok(text) = std::fs::read_to_string(&pinned) {
+            println!("cargo:rerun-if-changed={}", pinned.display());
+            return collapse(&text);
+        }
+
         // 起点：比目标版本小的那些 tag 里最大的一个（版本号数值比较，不是字典序）。
         let tags = git(&["tag", "--sort=-v:refname"]).unwrap_or_default();
         let base = tags

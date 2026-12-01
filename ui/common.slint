@@ -366,10 +366,13 @@ export component IconClose inherits Rectangle {
 }
 
 // 垃圾桶（清空暂存盘）：盖子 + 提手 + 桶身，纯描边。
-export component IconTrash inherits Rectangle {
+/// 「清空回收站」右键项用的那枚图标（Lucide `brush-cleaning`：扫帚 + 簸箕）。
+/// 暂存托盘的「清空」也用它，两处语义一致：把东西清理掉，而不是丢进垃圾桶。
+export component IconEmptyTrash inherits Rectangle {
     in property <length> size: 13px;
     in property <color> icon-color: Theme.text-secondary;
-    in property <length> stroke-width: 1.15px;
+    /// 与 24 网格配套：13px 画出来约 1px 粗细，跟旁边的小图标一致。
+    in property <length> stroke-width: 2px;
     width: root.size;
     height: root.size;
     background: transparent;
@@ -377,13 +380,14 @@ export component IconTrash inherits Rectangle {
     Path {
         width: 100%;
         height: 100%;
-        viewbox-width: 13;
-        viewbox-height: 13;
+        viewbox-width: 24;
+        viewbox-height: 24;
         stroke: root.icon-color;
         stroke-width: root.stroke-width;
         stroke-line-cap: round;
         stroke-line-join: round;
-        commands: "M 2.2 3.6 H 10.8 M 5.1 3.6 V 2.2 H 7.9 V 3.6 M 3.4 3.6 L 4.1 11 H 8.9 L 9.6 3.6 M 5.6 6 V 8.9 M 7.4 6 V 8.9";
+        // 与 `assets/menu-icons/empty-trash.svg` 同一份 path（隐式 lineto 已展开）。
+        commands: "M16 22L15 18 M19 14a1 1 0 0 0 1-1v-1a2 2 0 0 0-2-2h-3a1 1 0 0 1-1-1V4a2 2 0 0 0-4 0v5a1 1 0 0 1-1 1H6a2 2 0 0 0-2 2v1a1 1 0 0 0 1 1 M19 14H5l-1.973 6.767A1 1 0 0 0 4 22h16a1 1 0 0 0 0.973-1.233z M8 22L9 18";
     }
 }
 
