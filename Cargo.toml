@@ -1,6 +1,6 @@
 [package]
 name = "rove"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 description = "Rove — 极速响应、极低内存的 Windows 文件管理器 (Rust + Slint)"
 license = "GPL-3.0-only"
