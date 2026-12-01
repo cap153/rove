@@ -515,7 +515,7 @@ const CMD_OPEN_LOCATION: &str = "open_location";
 const CMD_REVEAL_EXPLORER: &str = "reveal_explorer";
 
 /// 右键菜单作用范围（决定挂哪些项、以及结果要作用于谁）。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum MenuScope {
     /// 选中的项（非空）。
     Selection(Vec<PathBuf>),
@@ -1411,6 +1411,9 @@ pub struct App {
     deferred_bg_menu: Option<MenuScope>,
     /// 行内右键：按下时只记下要弹的菜单，抬手才真的弹（见 `row_pointer_event`）。
     pending_row_menu: Option<MenuScope>,
+    /// 那次右键按下的时刻。抬手事件丢了、只等到 Cancel 时用它判断「这是不是
+    /// 刚按下的那一下」（行模型重建会让 Slint 把这次手势判成 Cancel）。
+    pending_row_menu_at: Option<std::time::Instant>,
     /// 双击激活：和第二下「按下」分开，等**抬手**再打开文件。见按下处的说明。
     pending_activate: Option<(usize, PathBuf)>,
     /// 空白处左键按下的位置（视口坐标）：抬手时用来区分「点一下」和「拖着框选」。
@@ -1505,6 +1508,8 @@ pub struct App {
     list_geom: (f32, usize, f32, bool, f32, f32, usize, f32),
     /// 上次查到的 Release 条目：窗口尺寸变化后要按新宽度重排一遍。
     update_items: Vec<crate::about::Item>,
+    /// 正在等菜单收起时的嵌套层数（见 `open_menu` 末尾的补开逻辑）。
+    menu_depth: u8,
     /// 状态栏那条「发现新版本…」的原文。点状态栏时拿它判断该跳关于页
     /// 还是复制文本：其它任务反馈一律复制，只有这一条是导航。
     update_notice: String,
@@ -1816,6 +1821,7 @@ impl App {
             bg_hit_row: false,
             deferred_bg_menu: None,
             pending_row_menu: None,
+            pending_row_menu_at: None,
             pending_activate: None,
             pending_global_search: None,
             autofit_key: [None, None],
@@ -1829,6 +1835,7 @@ impl App {
             list_geom: (-1.0, 0, -1.0, false, -1.0, -1.0, 0, -1.0),
             update_items: Vec::new(),
             update_notice: String::new(),
+            menu_depth: 0,
             recording_shortcut: None,
             path_probe_tx,
             path_probe_rx,
@@ -11201,6 +11208,16 @@ impl App {
 
     /// 打开右键菜单：Shell 菜单（系统项）+ Rove 自己的项。
     fn open_menu(&mut self, target: MenuScope) {
+        // 菜单是模态的子进程：它开着的时候发生的右键，抬手事件到不了主窗口，
+        // 那次右键就什么都弹不出来。末尾会把这种「待弹」的右键补开一次，
+        // 这里限制嵌套层数，免得用户连点时空转。
+        if self.menu_depth >= 2 {
+            self.pending_row_menu = None;
+            self.pending_row_menu_at = None;
+            self.deferred_bg_menu = None;
+            return;
+        }
+        self.menu_depth += 1;
         #[cfg(windows)]
         {
             match &target {
@@ -11248,9 +11265,26 @@ impl App {
                 // 最常见的成因是可执行文件被移走/删掉（current_exe() 会变成死路径）。
                 self.set_status_job(self.tr("右键菜单不可用：请重启 Rove（可执行文件已被移动或删除）"));
             }
+            // 菜单收起后再看有没有「菜单开着时按下的右键」：那种右键的抬手被
+            // 模态菜单吃掉，不补这一下就表现成「右键菜单有时候弹不出来」。
+            // 同一范围内的右键视为「按一下把菜单关掉」，不重开。
+            let follow = self
+                .pending_row_menu
+                .take()
+                .filter(|next| *next != target)
+                .or_else(|| self.deferred_bg_menu.take());
+            self.menu_depth -= 1;
+            if let Some(next) = follow {
+                logln!("[menu] 菜单期间又右键了一次，补开");
+                self.open_menu(next);
+            }
+            return;
         }
         #[cfg(not(windows))]
-        let _ = target;
+        {
+            self.menu_depth -= 1;
+            let _ = target;
+        }
     }
 
     /// 菜单范围 → Shell 菜单目标（哪些交给 Shell，哪些只显示应用项）。
@@ -14004,6 +14038,7 @@ impl App {
         self.deferred_bg_menu = Some(MenuScope::Background);
         // 行内右键挂起的那份也作废：两种菜单不可能同时算数。
         self.pending_row_menu = None;
+        self.pending_row_menu_at = None;
     }
 
     /// 某一栏第 `index` 个显示条目对应的路径。
@@ -14035,6 +14070,7 @@ impl App {
         // 否则它会在下一次空白抬手时冒出来。挂着的行内右键同理。
         self.deferred_bg_menu = None;
         self.pending_row_menu = None;
+        self.pending_row_menu_at = None;
         self.last_left_press_row = None;
         if !self.state.active().active().selection.contains(&path) {
             let tab = self.state.active_mut().active_mut();
@@ -16118,12 +16154,29 @@ impl App {
         // （右键 A 却弹出 B 的菜单，而且换哪一行都一样）。
         if event.kind == PointerEventKind::Up && event.button == PointerEventButton::Right {
             if let Some(target) = self.pending_row_menu.take() {
+                self.pending_row_menu_at = None;
                 logln!("[menu] row right-up open");
                 self.open_menu(target);
             }
             return;
         }
         if event.kind == PointerEventKind::Cancel {
+            // 大幅滚动后行模型会整批重建，按下时命中的那个 TouchArea 被销毁，
+            // Slint 于是把这次手势判成 Cancel 而不是 Up —— 抬手永远等不到，
+            // 菜单就不弹了（表现：文件被选中了，菜单没出来）。只要按下就在
+            // 刚刚，照常把那份菜单弹出来。
+            let recent = self
+                .pending_row_menu_at
+                .take()
+                .map(|at| at.elapsed() < std::time::Duration::from_millis(1200))
+                .unwrap_or(false);
+            if recent {
+                if let Some(target) = self.pending_row_menu.take() {
+                    logln!("[menu] 右键抬手被吃成 Cancel（行模型刚重建），照常弹菜单");
+                    self.open_menu(target);
+                    return;
+                }
+            }
             self.pending_row_menu = None;
         }
         if event.kind != PointerEventKind::Down {
@@ -16146,7 +16199,8 @@ impl App {
                 // 按下，不会直接进重命名。
                 self.last_left_press_row = None;
                 // 未选中则先选中它，再弹菜单。
-                if !self.state.active().active().selection.contains(&path) {
+                let selection_changed = !self.state.active().active().selection.contains(&path);
+                if selection_changed {
                     let tab = self.state.active_mut().active_mut();
                     tab.selection.clear();
                     tab.selection.insert(path.clone());
@@ -16157,11 +16211,18 @@ impl App {
                 self.menu_anchor_path = Some(path.clone());
                 let target = MenuScope::Selection(self.state.active().active().selected_paths());
                 self.menu_scope = Some(target.clone());
-                self.visible_cache = None;
-                self.visible_cache_right = None;
-                self.refresh_visible_rows();
+                // 只有选中集真的变了才重建行模型：重建会把光标下这个 TouchArea
+                // 换掉，Slint 随即把本次手势判成 Cancel，抬手事件就等不到了 ——
+                // 大幅滚动后（行模型本来就整批变）最容易撞上，表现是「右键文件
+                // 被选中了，菜单却没弹」。
+                if selection_changed {
+                    self.visible_cache = None;
+                    self.visible_cache_right = None;
+                    self.refresh_visible_rows();
+                }
                 self.sync_status();
                 self.pending_row_menu = Some(target);
+                self.pending_row_menu_at = Some(std::time::Instant::now());
             }
             PointerEventButton::Left => {
                 // 坐标自检（只在详细信息视图做：那里行固定 1 格高、上面有 30px 表头）。
@@ -16191,10 +16252,12 @@ impl App {
                         self.ui.invoke_set_drag_armed(false);
                         self.last_click = None;
                         self.pending_row_menu = None;
+                        self.pending_row_menu_at = None;
                         return;
                     }
                 }
                 self.pending_row_menu = None;
+                self.pending_row_menu_at = None;
                 // 这一下是不是「同一行的连续第二次按下」（见 `last_left_press_row`）。
                 let second_press_on_row =
                     self.last_left_press_row.as_deref() == Some(path.as_path());
