@@ -11773,7 +11773,25 @@ impl App {
                             }
                         });
                         ui.set_update_available(true);
-                        ui.set_update_status(found.replace("{}", &release.version).into());
+                        let msg: SharedString = found.replace("{}", &release.version).into();
+                        ui.set_update_status(msg.clone());
+                        // 状态栏也要说一声：自动检查是后台触发的，用户不会主动去
+                        // 「设置 → 关于」看，只在那一页写状态等于没提示。
+                        ui.set_status_danger(false);
+                        ui.set_status_job(msg.clone());
+                        // 状态栏是「最近一次操作反馈」，不该让这条一直挂着：
+                        // 8 秒后自动撤掉（期间有别的消息就保留新的那条）。
+                        slint::Timer::single_shot(std::time::Duration::from_secs(8), move || {
+                            SESSION.with(|slot| {
+                                if let Some(app) = slot.borrow().as_ref() {
+                                    if let Ok(app) = app.try_borrow() {
+                                        if app.ui.get_status_job() == msg {
+                                            app.ui.set_status_job(SharedString::default());
+                                        }
+                                    }
+                                }
+                            });
+                        });
                     }
                     Ok(None) => {
                         ui.set_update_url(SharedString::default());
