@@ -118,13 +118,14 @@ Windows 的打开、另存为对话框里找一个文件夹要一层层点。Rov
 
 ## 数据放在哪
 
-| 内容                               | 位置                                    |
-|------------------------------------|-----------------------------------------|
-| 设置、网络位置                     | `%APPDATA%\Rove\config.json`            |
-| 右键菜单动作（可手改，注释会保留） | `%APPDATA%\Rove\actions.toml`           |
-| 搜索结果索引                       | `%LOCALAPPDATA%\Rove\index.bin`         |
-| 「独立视图和排序」开启时的记忆     | `%APPDATA%\Rove\views.json`             |
-| 接管前的注册表备份                 | `%APPDATA%\Rove\shell_integration.json` |
+| 内容                                 | 位置                                    |
+|--------------------------------------|-----------------------------------------|
+| 设置、网络位置                       | `%APPDATA%\Rove\config.json`            |
+| 右键菜单动作（可手改，注释会保留）   | `%APPDATA%\Rove\actions.toml`           |
+| 搜索结果索引                         | `%LOCALAPPDATA%\Rove\index.bin`         |
+| 「独立视图和排序」开启时的记忆       | `%APPDATA%\Rove\views.json`             |
+| 接管前的注册表备份                   | `%APPDATA%\Rove\shell_integration.json` |
+| 查到的新版本信息（未升级时用于提示） | `%APPDATA%\Rove\update.json`            |
 
 删掉这些文件等于恢复出初始状态。（接管资源管理器、开机自启动开关关闭后自动删除对应注册表）
 

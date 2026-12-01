@@ -16,7 +16,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LUCIDE_LICENSE: &str = include_str!("../assets/menu-icons/LICENSE.txt");
 
 /// 条目类型：决定徽章文案与配色。
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Tag {
     New,
     Setting,
@@ -60,14 +60,14 @@ impl Tag {
 }
 
 /// 一行里的一段：`link` 非空表示这段文字是链接。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Segment {
     pub text: String,
     pub link: Option<String>,
 }
 
 /// 表格里的一个单元格。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Cell {
     pub text: String,
     /// 单元格里的 markdown 链接（`[rove.exe](https://…)`），点一下开浏览器。
@@ -97,7 +97,7 @@ pub fn text_weight(text: &str) -> i32 {
 }
 
 /// 一条更新日志（普通行或表格行）。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Item {
     pub tag: Option<Tag>,
     /// 纯文本（剥掉 markdown 标记），复制到剪贴板用。

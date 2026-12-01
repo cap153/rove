@@ -131,7 +131,7 @@ export component MainWindow inherits Window {
     in-out property <string> about-build: "";
     in-out property <[AboutNote]> about-notes: [];
     // 关于页正文的实际行宽（由设置页里的行元素上报，关于页折行/列宽按它算）。
-    callback about_row_width(length);
+
     in-out property <[AboutComponent]> about-components: [];
     in-out property <string> about-license: "";
     callback about_copy_clicked();
@@ -1773,7 +1773,6 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     update-available: root.update-available;
                     update-notes: root.update-notes;
                     about_open_link(url) => { root.about_open_link(url); }
-                    about_row_width(w) => { root.about_row_width(w); }
                     check_update_clicked() => { root.check_update_clicked(); }
                     open_release_clicked() => { root.open_release_clicked(); }
                     about-version: root.about-version;

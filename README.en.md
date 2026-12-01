@@ -125,6 +125,7 @@ It only writes the current user's registry (`HKCU`), needs no administrator righ
 | Search index                                          | `%LOCALAPPDATA%\Rove\index.bin`         |
 | The memory kept when "Per-folder view and sort" is on | `%APPDATA%\Rove\views.json`             |
 | Registry backup taken before Explorer takeover        | `%APPDATA%\Rove\shell_integration.json` |
+| Found update, kept until you upgrade                  | `%APPDATA%\Rove\update.json`            |
 
 Deleting these files resets Rove to a fresh state. (Turning off Explorer takeover or autostart deletes the corresponding registry values automatically.)
 

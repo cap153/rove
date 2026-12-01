@@ -1503,16 +1503,11 @@ pub struct App {
     /// 此时算出的可见窗口偏小，必须等布局落定后重算一次，否则只渲染前几行
     /// （表现为「此电脑」部分盘符空白，直到切标签/重开窗口才恢复）。
     list_geom: (f32, usize, f32, bool, f32, f32, usize, f32),
-    /// 关于页一行正文的实际宽度（Slint 上报）：折行和表格列宽都按它算。
-    about_row_px: f32,
     /// 上次查到的 Release 条目：窗口尺寸变化后要按新宽度重排一遍。
     update_items: Vec<crate::about::Item>,
     /// 状态栏那条「发现新版本…」的原文。点状态栏时拿它判断该跳关于页
     /// 还是复制文本：其它任务反馈一律复制，只有这一条是导航。
     update_notice: String,
-    /// 连续因为「行宽变化」触发的重排次数。滚动条出现/消失会让行宽反复在
-    /// W 和 W−15 之间跳，重排又会改变内容高度 —— 不设上限就可能来回抖。
-    about_resync_burst: u32,
     /// actions.toml 驱动的右键动作（内置动作开关 + 自定义）。
     actions: Vec<crate::ops::actions::ActionEntry>,
     /// 缩略图 LRU 缓存（Key 包含 mtime/size，防止旧图）。
@@ -1832,10 +1827,8 @@ impl App {
             undo: crate::ops::undo::UndoStack::new(),
             last_scroll: None,
             list_geom: (-1.0, 0, -1.0, false, -1.0, -1.0, 0, -1.0),
-            about_row_px: 0.0,
             update_items: Vec::new(),
             update_notice: String::new(),
-            about_resync_burst: 0,
             recording_shortcut: None,
             path_probe_tx,
             path_probe_rx,
@@ -11333,9 +11326,6 @@ impl App {
 impl App {
     /// 打开或切换到设置页标签。
     fn open_settings_tab(&mut self, subpage: crate::state::SettingsSubpage, force_subpage: bool) {
-        // 换页/重开设置页：关于页的重试与抖动计数都重新开始。
-        ABOUT_SYNC_RETRIES.with(|c| c.set(0));
-        self.about_resync_burst = 0;
         self.state.open_settings(subpage, force_subpage);
         self.ui.set_settings_open(true);
         self.ui.set_filter_text(SharedString::default());
@@ -11766,12 +11756,18 @@ impl App {
         let tr = |key: &str| self.tr(key).to_string();
         let checking = tr("检查中…");
         let up_to_date = tr("已是最新版本");
-        let found = tr("发现新版本 {}");
+        let found_page = tr("发现新版本 {}，点击打开发布页");
         let found_hint = tr("发现新版本 {}，点击查看更新");
         // 更新内容条目也按正文宽度折行（取查询发起那一刻的宽度）。
         let avail = self.about_avail();
         std::thread::spawn(move || {
             let result = crate::update::check();
+            // 结果落盘：窗口关掉后会话会被销毁，内存里的「发现新版本」跟着没。
+            match &result {
+                Ok(Some(release)) => crate::update::save_cached(release),
+                Ok(None) => crate::update::clear_cached(),
+                Err(_) => {} // 网络抖动不清旧缓存，下次还能提示
+            }
             let _ = slint::invoke_from_event_loop(move || {
                 // 无论成败都要放掉「检查中」标记，否则这一会话再也不能手动查。
                 UPDATE_CHECKING.store(false, std::sync::atomic::Ordering::Release);
@@ -11800,27 +11796,20 @@ impl App {
                             }
                         });
                         ui.set_update_available(true);
-                        let msg: SharedString = found.replace("{}", &release.version).into();
+                        // 关于页那句自己就是打开发布页的入口（发布页按钮没了）。
+                        let msg: SharedString = found_page.replace("{}", &release.version).into();
                         ui.set_update_status(msg.clone());
                         // 状态栏也要说一声：自动检查是后台触发的，用户不会主动去
                         // 「设置 → 关于」看，只在那一页写状态等于没提示。
-                        ui.set_status_danger(false);
-                        ui.set_status_job(toast.clone());
-                        // 状态栏是「最近一次操作反馈」，不该让这条一直挂着：
-                        // 8 秒后自动撤掉（期间有别的消息就保留新的那条）。
-                        slint::Timer::single_shot(std::time::Duration::from_secs(8), move || {
-                            SESSION.with(|slot| {
-                                if let Some(app) = slot.borrow().as_ref() {
-                                    if let Ok(mut app) = app.try_borrow_mut() {
-                                        if app.ui.get_status_job() == toast {
-                                            app.ui.set_status_job(SharedString::default());
-                                        }
-                                        // 提示撤了，点状态栏就没导航的意思了。
-                                        app.update_notice.clear();
-                                    }
-                                }
-                            });
-                        });
+                        //
+                        // 不设自动消失：检查本来就在启动 10 秒后才跑，再给 8 秒
+                        // 就撤掉，用户大概率没看见。这条就一直挂在状态栏，直到被
+                        // 别的消息顶掉；`--background`（静默自启动）时窗口是隐藏的，
+                        // 状态栏根本看不到，留到托盘打开时再补（见 push_update_notice）。
+                        if ui.window().is_visible() {
+                            ui.set_status_danger(false);
+                            ui.set_status_job(toast.clone());
+                        }
                     }
                     Ok(None) => {
                         ui.set_update_url(SharedString::default());
@@ -11829,6 +11818,13 @@ impl App {
                             if let Some(app) = slot.borrow().as_ref() {
                                 if let Ok(mut app) = app.try_borrow_mut() {
                                     app.update_items.clear();
+                                    // 状态栏那条如果还挂着「发现新版本…」，一起撤掉：
+                                    // 刚查过，远端确实没有更新版了，留着是假消息。
+                                    if !app.update_notice.is_empty()
+                                        && app.ui.get_status_job().to_string() == app.update_notice
+                                    {
+                                        app.ui.set_status_job(SharedString::default());
+                                    }
                                     app.update_notice.clear();
                                 }
                             }
@@ -11848,6 +11844,47 @@ impl App {
                 }
             });
         });
+    }
+
+    /// 会话建好后把缓存里的「发现新版本」读回来。
+    ///
+    /// 关窗口销毁会话会连 `update_items` / `update_notice` 一起丢，所以每次
+    /// 建会话都要从这里恢复；缓存的版本已经不新（用户自己升过）就直接删掉。
+    fn restore_update_cache(&mut self) {
+        let Some(release) = crate::update::load_cached() else {
+            return;
+        };
+        if !crate::update::is_newer(&release.version, crate::about::VERSION) {
+            crate::update::clear_cached();
+            return;
+        }
+        logln!("[update] 缓存里还有新版本 {}", release.version);
+        self.update_items = release.items.clone();
+        let avail = self.about_avail();
+        let notes = Self::about_items_model(release.items, &self.config.language, avail);
+        self.ui.set_update_url(release.url.clone().into());
+        self.ui.set_update_notes(notes);
+        self.ui.set_update_available(true);
+        let status = self
+            .tr("发现新版本 {}，点击打开发布页")
+            .replace("{}", &release.version);
+        self.ui.set_update_status(status.into());
+        self.update_notice = self
+            .tr("发现新版本 {}，点击查看更新")
+            .replace("{}", &release.version);
+    }
+
+    /// 把「发现新版本…」重新摆到状态栏。
+    ///
+    /// 用在每次从托盘点开窗口时：静默自启动（`--background`）那次检查时窗口
+    /// 是隐藏的，状态栏写了也白写；之后每次打开都再提一遍，直到它被别的
+    /// 状态栏消息顶掉。已经显示出错信息（红字）时不覆盖 —— 那是更要紧的东西。
+    fn push_update_notice(&self) {
+        if self.update_notice.is_empty() || self.ui.get_status_danger() {
+            return;
+        }
+        self.ui
+            .set_status_job(self.update_notice.clone().into());
     }
 
     /// 窗口尺寸变化后重排关于页（防抖 200ms：拖拽缩放会连发一串事件）。
@@ -11884,18 +11921,25 @@ impl App {
         });
     }
 
-    /// 关于页正文的实际行宽：由页面里的行元素上报（布局还没跑出来时是 0）。
+    /// 关于页正文的可用宽度。
     ///
-    /// 不用「窗口宽度 − 常数」去估：估出来的值和真实行宽差几十像素，
-    /// 表格最后一列就会压到滚动条上。行宽是唯一可靠的值。
+    /// 直接按窗口宽度算，**不再**采信页面里上报的行宽：那个值是布局中间态的产物，
+    /// 实测会周期性地报出一个只有正确值一半的数（435 与 233 交替），一采用文字就
+    /// 整体缩窄、下一帧又变回来，看起来就是"宽度跳变"。
+    ///
+    /// 公式来自布局本身：设置页 = 左导航 200px + 内容区左内边距 24px，
+    /// `about-layout` = `min(内容宽 − 28px, 700px)`，版心右内边距 28px。
+    /// 窗口 715.3 时算出来 435.3，与正确的那次上报值完全一致。
     fn about_avail(&self) -> f32 {
-        let reported = self.about_row_px;
-        if reported > 100.0 {
-            return reported;
-        }
         let scale = self.ui.window().scale_factor() as f32;
         let win_w = self.ui.window().size().width as f32 / scale.max(0.5);
-        (win_w - 300.0).max(200.0)
+        const NAV_W: f32 = 200.0;
+        const CONTENT_PAD_L: f32 = 24.0;
+        const SCROLL_PAD_R: f32 = 28.0;
+        const LAYOUT_MAX_W: f32 = 700.0;
+        const LAYOUT_PAD_R: f32 = 28.0;
+        let layout = (win_w - NAV_W - CONTENT_PAD_L - SCROLL_PAD_R).min(LAYOUT_MAX_W);
+        (layout - LAYOUT_PAD_R).max(160.0)
     }
 
     /// `about::Item` 列表 → Slint 模型（徽章文案跟随界面语言）。
@@ -11981,36 +12025,15 @@ impl App {
     /// 关于页：版本 / 构建号 / 更新日志 / 第三方组件 / 许可全文。
     fn sync_about_page(&self) {
         use crate::about;
-        // 首次进入关于页时布局还没跑完，设置页上报的宽度还是 0：这一遍先按估算排，
-        // 200ms 后再用真实宽度重排（否则文字折行/列宽会按偏小的宽度算）。
-        if self.about_row_px < 100.0 {
-            // 这一遍是兜底宽度：布局落定后行宽才上报（`init` + `changed width`），
-            // 所以要再排两遍（200ms / 700ms）。最多重试 3 轮 —— 页面一直隐藏时
-            // 行宽永远报不上来，没这个上限就会每 200ms 空转一次。
-            let retry = ABOUT_SYNC_RETRIES.with(|c| {
-                let n = c.get();
-                c.set(n + 1);
-                n
-            });
-            if retry < 3 {
-                self.resync_about_soon();
-                slint::Timer::single_shot(std::time::Duration::from_millis(700), || {
-                    SESSION.with(|slot| {
-                        if let Some(app) = slot.borrow().as_ref() {
-                            if let Ok(app) = app.try_borrow() {
-                                if app.about_row_px >= 100.0 {
-                                    app.sync_about_page();
-                                }
-                            }
-                        }
-                    });
-                });
-            }
-        }
         self.ui.set_about_version(about::VERSION.into());
         self.ui.set_about_build(about::build_id().into());
         let lang = self.config.language.as_str();
         let avail = self.about_avail();
+        let win_w = self.ui.window().size().width as f32 / self.ui.window().scale_factor().max(0.5);
+        logv!(
+            "[about] 排版：avail {avail:.1}（窗口 {win_w:.1}），更新条目 {}",
+            self.update_items.len()
+        );
         let notes: Vec<crate::app::AboutNote> = about::notes()
             .into_iter()
             .map(|note| crate::app::AboutNote {
@@ -17981,9 +18004,7 @@ fn setup_keyboard(app: &Rc<RefCell<App>>) {
                 evt_app.borrow_mut().list_geom = (-1.0, 0, -1.0, false, -1.0, -1.0, 0, -1.0);
                 // 关于页的文字换行 / 表格列宽是按窗口宽度算好的，尺寸一变就要重排。
                 {
-                    let mut app = evt_app.borrow_mut();
-                    app.about_resync_burst = 0;
-                    app.resync_about_soon();
+                    evt_app.borrow().resync_about_soon();
                 }
             }
             return EventResult::Propagate;
@@ -19219,38 +19240,6 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         });
     }
 
-    // 关于页行宽：Slint 那边 `changed width` 一上报就存下来，宽度变了重排一次。
-    //
-    // 不能直接 `app.borrow_mut()`：`changed width` 可能在 Slint 求值布局时同步回调，
-    // 那一刻 App 正被（不可变）借用，`borrow_mut` 会 panic。统一推迟到下一轮事件循环。
-    upgrade().on_about_row_width(|w| {
-        // 元素刚创建 / 页面隐藏时会报 0，直接把已经算好的宽度冲掉。
-        if (w as f32) < 100.0 {
-            return;
-        }
-        ABOUT_ROW_W.with(|c| c.set(w as f32));
-        slint::Timer::single_shot(std::time::Duration::ZERO, || {
-            let w = ABOUT_ROW_W.with(|c| c.get());
-            SESSION.with(|slot| {
-                if let Some(app) = slot.borrow().as_ref() {
-                    if let Ok(mut app) = app.try_borrow_mut() {
-                        if (app.about_row_px - w).abs() < 6.0 {
-                            return;
-                        }
-                        if app.about_resync_burst >= 6 {
-                            // 已经因为宽度抖动连续重排了 6 次：先停在当前排版上，
-                            // 等下一次真正的窗口缩放（会清零计数）再动。
-                            return;
-                        }
-                        app.about_row_px = w;
-                        app.about_resync_burst += 1;
-                        app.resync_about_soon();
-                    }
-                }
-            });
-        });
-    });
-
     // 关于页里点到的链接（Release 正文里的 markdown 链接，例如 rove.exe 下载地址）。
     upgrade().on_about_open_link(move |url| {
         if let Err(err) = crate::sys::shell::open_url(url.as_str()) {
@@ -19275,9 +19264,9 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
                 !app.update_notice.is_empty() && app.update_notice == text
             };
             if is_update_notice {
-                let mut app = app.borrow_mut();
-                app.update_notice.clear();
-                app.open_settings_tab(crate::state::SettingsSubpage::About, true);
+                // 不清 `update_notice`：这条还挂在状态栏上，再点就还是「去关于页」。
+                // 只有检查结果变了（已是最新）或者显示被别的消息顶掉才算结束。
+                app.borrow_mut().open_settings_tab(crate::state::SettingsSubpage::About, true);
                 return;
             }
             match ops::clipboard::set_text(&text) {
@@ -21327,10 +21316,6 @@ static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// 会话是否存在。给看门狗用：`SESSION` 是 thread_local，从别的线程读永远是空。
 static SESSION_ALIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 thread_local! {
-    /// Slint 上报的关于页行宽（先记下来，下一轮事件循环再动 App）。
-    static ABOUT_ROW_W: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
-    /// 「等行宽上报」的重试轮数（每次打开关于页清零）。
-    static ABOUT_SYNC_RETRIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// 关于页重排的防抖标记（尺寸变化的连发事件只排一次重排）。
     static ABOUT_RESYNC_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// 防抖窗口内又来了新的尺寸变化：本次重排做完再排一次。
@@ -23278,6 +23263,8 @@ fn create_session(
         app.sync_nav();
         app.sync_breadcrumbs();
         app.sync_status();
+        // 上次查到的新版本还在缓存里就恢复出来（关窗口会销毁会话，内存里的没了）。
+        app.restore_update_cache();
         app.sync_sidebar();
         // 盘符容量 / 回收站在后台线程取，结果到了再重绘一次侧栏。
         app.request_sidebar_probe();
@@ -23356,6 +23343,8 @@ fn create_session(
 
     logln!("[boot] showing window");
     app.borrow().ui.show().unwrap();
+    // 窗口可见了才提「发现新版本」：缓存里恢复出来的那条在这里才有人看得到。
+    app.borrow().push_update_notice();
     // 强制立即重绘：让首次 RedrawRequested 尽快触发，及时应用首次启动 75% 居中
     // （否则首屏列表/索引等工作会把首帧推迟到数秒后，出现“先默认位置、再居中”的闪烁）。
     app.borrow().ui.window().request_redraw();
@@ -23562,6 +23551,8 @@ pub fn wake_session(request: crate::daemon::WakeRequest) {
             ui.window().request_redraw();
         }
         focus_window(&ui);
+        // 窗口真出来了才提「发现新版本」（静默自启动那次检查时窗口是隐藏的）。
+        app.borrow().push_update_notice();
         logv!("woke existing session, path={:?} new_tab={}", request.path, request.new_tab);
         return;
     }
@@ -23593,6 +23584,7 @@ pub fn wake_session(request: crate::daemon::WakeRequest) {
             let _ = ui.show();
             ui.window().request_redraw();
             focus_window(&ui);
+            app.borrow().push_update_notice();
         }
     }
 }

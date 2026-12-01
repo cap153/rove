@@ -438,6 +438,7 @@ pub const ZH: &[&str] = &[
     "新版本更新内容",     // 420
     "压缩到zip",          // 421
     "发现新版本 {}，点击查看更新", // 422
+    "发现新版本 {}，点击打开发布页", // 423
 ];
 
 pub const EN: &[&str] = &[
@@ -865,6 +866,7 @@ pub const EN: &[&str] = &[
     "What's new",         // 420
     "Compress to zip",    // 421
     "Version {} is available, click for details", // 422
+    "Version {} is available, click to open the release page", // 423
 ];
 
 /// 把设置里的语言选项解析成实际使用的字典。
@@ -1065,6 +1067,8 @@ mod tests {
         assert_eq!(EN[421], "Compress to zip");
         assert_eq!(ZH[422], "发现新版本 {}，点击查看更新");
         assert_eq!(EN[422], "Version {} is available, click for details");
+        assert_eq!(ZH[423], "发现新版本 {}，点击打开发布页");
+        assert_eq!(EN[423], "Version {} is available, click to open the release page");
         assert_eq!(ZH[331], "解压到\"{name}\\\"");
         assert_eq!(EN[331], "Extract to \"{name}\\\"");
         assert_eq!(ZH[332], "已更新压缩软件关联：{}");

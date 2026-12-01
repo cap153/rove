@@ -22,7 +22,7 @@ const OWNER_REPO: &str = "cap153/rove";
 const TIMEOUT_MS: i32 = 5_000;
 
 /// 新版本信息。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Release {
     /// 去掉 `v` 前缀的版本号，例如 `0.1.6`。
     pub version: String,
@@ -34,6 +34,50 @@ pub struct Release {
 
 /// Release 正文最多展示多少条：GitHub 上那份正文可能夹着安装说明，画太长没意义。
 const MAX_ITEMS: usize = 40;
+
+/// 缓存文件：和 `config.json` 同目录的 `update.json`。
+///
+/// 为什么要落盘：主窗口关掉后会话被销毁，内存里的「发现新版本」跟着没了，
+/// 再点托盘就是一份全新的 App。写在这里，下次建会话时读回来。
+fn cache_path() -> Option<std::path::PathBuf> {
+    let dir = crate::config::Config::config_path()?.parent()?.to_path_buf();
+    Some(dir.join("update.json"))
+}
+
+/// 把查到的新版本写进缓存（失败只记日志：提示丢了不影响主流程）。
+pub fn save_cached(release: &Release) {
+    let Some(path) = cache_path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match serde_json::to_string_pretty(release) {
+        Ok(text) => {
+            if let Err(err) = std::fs::write(&path, text) {
+                crate::logln!("[update] 写缓存失败：{err}");
+            }
+        }
+        Err(err) => crate::logln!("[update] 序列化缓存失败：{err}"),
+    }
+}
+
+/// 读回缓存；文件不存在 / 坏了都当没有。
+pub fn load_cached() -> Option<Release> {
+    let path = cache_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// 删掉缓存（已是最新、或者缓存的版本已经不新了）。
+pub fn clear_cached() {
+    if let Some(path) = cache_path() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// `version` 比 `current` 新吗（缓存的版本还值不值得提示）。
+pub fn is_newer(version: &str, current: &str) -> bool {
+    compare_versions(version, current) == std::cmp::Ordering::Greater
+}
 
 /// 查一次。`Ok(None)` = 已是最新（或没有正式版发布）；`Err` = 网络/解析失败。
 pub fn check() -> Result<Option<Release>, String> {
@@ -278,6 +322,34 @@ mod tests {
         let body = json(r#"{"tag_name":"v0.1.6","prerelease":false,"draft":false,"html_url":"u"}"#);
         let found = newest_than(&body, "0.1.6-rc.2").unwrap().unwrap();
         assert_eq!(found.version, "0.1.6");
+    }
+
+    /// 缓存落盘靠 serde：字段（含行内链接分段、表格单元格）必须原样回来，
+    /// 否则从托盘重开时关于页的更新内容会缺段或丢链接。
+    #[test]
+    fn release_cache_round_trip() {
+        let release = Release {
+            version: "0.1.6".into(),
+            url: "https://example/x".into(),
+            items: crate::about::parse(
+                "- [新功能] 支持 `PeaZip` 与 [rove.exe](https://example/rove.exe)\n\
+                 | 项 | 说明 |\n| --- | --- |\n| A | B |",
+            ),
+        };
+        let text = serde_json::to_string(&release).unwrap();
+        let back: Release = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.version, release.version);
+        assert_eq!(back.url, release.url);
+        assert_eq!(back.items.len(), release.items.len());
+        for (a, b) in back.items.iter().zip(release.items.iter()) {
+            assert_eq!(a.text, b.text);
+            assert_eq!(a.segments.len(), b.segments.len());
+            assert_eq!(a.cells.len(), b.cells.len());
+        }
+        // 缓存的版本比当前新才提示。
+        assert!(is_newer("0.1.6", "0.1.5"));
+        assert!(!is_newer("0.1.5", "0.1.5"));
+        assert!(!is_newer("0.1.5", "0.1.6"));
     }
 
     #[test]
