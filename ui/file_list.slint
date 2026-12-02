@@ -1884,9 +1884,14 @@ export component FileList inherits Rectangle {
                 y: floor(row.index / root.cells-per-row) * root.cell-h + 4px;
                 width: root.item-w;
                 height: root.cell-h - 8px;
-                // 小图标的名称浮层会往右伸出格子；z 只在同一父级里排序，
-                // 所以要把「整个格子」抬到邻居之上，浮层才不会被右邻盖住。
-                z: (root.rename-path == row.path || row.selected || ta-icons.has-hover) ? 10 : 0;
+                // 小图标的名称浮层会伸出格子；z 只在同一父级里排序，所以要把
+                // 「整个格子」抬到邻居之上，浮层才不会被邻格盖住。
+                // 三档而不是两档：多选时左右邻格也是 selected，如果都算 10 就按
+                // 声明顺序定胜负 —— 后面声明的邻格压在悬停格上，浮层被盖掉。
+                // 悬停/重命名的那个格子必须比「只是被选中」的邻居更高一层。
+                z: (root.rename-path == row.path || ta-icons.has-hover)
+                    ? 20
+                    : (row.selected ? 10 : 0);
 
                 border-radius: 8px;
                 // 悬停与选中采用通透微光底色 + 细腻描边（深色主题下尤其需要这层边界）
@@ -2859,6 +2864,11 @@ export component FileList inherits Rectangle {
     // 索引就会“你出现我就消失”，鼠标一动两层互相顶掉，表现为两个浮层闪烁。
     if (root.hover-expand-active) : Rectangle {
         visible: root.hv-in-view;
+        // 显式抬到列表之上：这一层默认 z 是 0，和 Flickable 同级靠「后声明」压住它，
+        // 但只要哪天单元格（悬停/选中格子会抬到 z 10）或别的层也抬 z，顺序就会翻。
+        // 多选时悬停浮层被下面的文件格子挡住就是这么来的。25 高于列表（0）和展开
+        // 名称层（0），低于固定重命名框（30，重命名时输入框必须压住浮层）。
+        z: 25;
         x: root.hv-box-x;
         y: root.hv-box-y;
         width: root.hv-box-w;
