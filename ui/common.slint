@@ -366,13 +366,13 @@ export component IconClose inherits Rectangle {
 }
 
 // 垃圾桶（清空暂存盘）：盖子 + 提手 + 桶身，纯描边。
-/// 「清空回收站」右键项用的那枚图标（Lucide `brush-cleaning`：扫帚 + 簸箕）。
-/// 暂存托盘的「清空」也用它，两处语义一致：把东西清理掉，而不是丢进垃圾桶。
-export component IconEmptyTrash inherits Rectangle {
+/// 「清空回收站」用的那枚图标（Lucide `brush-cleaning`：扫帚 + 簸箕），
+/// 按 1px 描边的版本画：2px 描边在这套小尺寸下会把帚头和簸箕糊成一团。
+export component IconBrushCleaning inherits Rectangle {
     in property <length> size: 13px;
     in property <color> icon-color: Theme.text-secondary;
-    /// 与 24 网格配套：13px 画出来约 1px 粗细，跟旁边的小图标一致。
-    in property <length> stroke-width: 2px;
+    /// IconBrushCleaning 这枚用 1px 描边（24 网格里的 1 单位），别的图标不要照抄。
+    in property <length> stroke-width: 1px;
     width: root.size;
     height: root.size;
     background: transparent;

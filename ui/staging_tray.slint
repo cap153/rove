@@ -1,5 +1,5 @@
 import { I18n } from "i18n.slint";
-import { Theme, StagingItem, IconClose, IconEmptyTrash } from "common.slint";
+import { Theme, StagingItem, IconClose, IconBrushCleaning } from "common.slint";
 
 // 临时暂存托盘：跨标签收集文件，一键批量复制/移动到当前目录。
 // 支持折叠（仅剩标题栏）、单项移除、全部清空。
@@ -317,12 +317,9 @@ export component StagingTray inherits Rectangle {
                     y: (parent.height - self.height) / 2;
                     border-radius: 6px;
                     background: (root.items.length > 0 && clear-ta.has-hover) ? Theme.close-hover : transparent;
-                    // 用「清空回收站」那一项的图标（扫帚+簸箕），语义就是"清掉"。
-                    // 这枚图形在 24 网格里堆得满，13px 下帚头和簸箕会糊成一团，
-                    // 16px 才分得开（与右键菜单「清空回收站」那枚同为 16px）。
-                    IconEmptyTrash {
+                    // 用「清空回收站」那一项的图标（扫帚+簸箕），1px 描边版本。
+                    IconBrushCleaning {
                         size: 16px;
-                        stroke-width: 2px;
                         icon-color: root.items.length == 0 ? Theme.text-disabled : (clear-ta.has-hover ? #FFFFFF : Theme.text-secondary);
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
