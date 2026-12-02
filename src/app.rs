@@ -2582,7 +2582,8 @@ impl App {
         // 不经过 navigate 的路径，pane.sort 可能是从上一个视图（比如此电脑的盘符）
         // 继承来的，直接发出去会用错排序。这里把**这一栏**对齐到自己的状态；
         // 另一栏不碰（同路径两栏可以各是各的视图/排序）。
-        self.align_active_pane();
+        // repaint=false：紧接着就要发列举，结果回来时那一刷才是有效的。
+        self.align_active_pane(false);
         let tab_index = self.state.active_tab;
         let Some(tab) = self.state.tabs.get(tab_index) else {
             return;
@@ -3292,7 +3293,7 @@ impl App {
             .set_filter_from_search(text);
         let clearing = text.trim().is_empty();
         // 排序状态跟着视图走：搜索态与回收站共用一套，清空搜索回到该视图自己那套。
-        self.align_active_pane();
+        self.align_active_pane(true);
         // 「此电脑」视图：搜索框 = 全局拼音秒搜（Phase 5 索引）。
         if is_root {
             let query = text.trim().to_string();
@@ -6064,14 +6065,10 @@ impl App {
         // 2. 记录到待定状态，交给 refresh_visible_rows 去换算成新像素位置。
         self.pending_scroll_index = Some(first_index);
 
-        // 3. 更新视图（注意：不再这里清 scroll_y / 滚到顶部）
+        // 3. 更新视图（注意：不再这里清 scroll_y / 滚到顶部）。
+        //    `apply_view_mode` 自己负责收尾（清几何缓存 + 重刷行模型 + 表头），
+        //    这里不要再重复一遍。
         self.apply_view_mode(mode);
-        // 切视图后格子布局全变，旧的悬停浮层不能再指下去。
-        self.ui.invoke_clear_path_tip(0);
-        self.ui.invoke_clear_path_tip(1);
-        self.visible_cache = None;
-        self.visible_cache_right = None;
-        self.sync_file_list();
     }
 
     /// 把每一栏的视图模式推给 Slint（分屏时左右可以不同）。
@@ -6227,9 +6224,7 @@ impl App {
         // 切视图后格子布局全变，旧的悬停浮层不能再指下去。
         self.ui.invoke_clear_path_tip(0);
         self.ui.invoke_clear_path_tip(1);
-        self.visible_cache = None;
-        self.visible_cache_right = None;
-        self.sync_file_list();
+        self.repaint_after_state_change();
     }
 
     /// 全局应用排序并持久化。同时刷新所有已打开的面板，确保多标签/分屏统一。
@@ -6289,17 +6284,17 @@ impl App {
             }
         }
 
-        self.visible_cache = None;
-        self.visible_cache_right = None;
-        self.sync_file_list();
-        self.sync_status();
+        self.repaint_after_state_change();
     }
 
     /// 只把**某一栏**对齐到它当前路径的记忆（排序 + 视图）。
     ///
     /// 「重新进入目录」时才调用（导航 / 新建标签 / 开分屏）：同路径的另一栏
     /// 允许暂时不一样，绝不能因为这边进了一次就把那边也改掉。
-    fn align_pane(&mut self, tab_index: usize, pane_index: usize) {
+    /// `repaint`：排序/视图真的变了要不要立刻把行模型和表头也刷新掉。
+    /// 重新列举（`reload_active`）那条传 false —— 紧接着就会发列举，多刷一次是
+    /// 纯浪费；其余入口一律传 true，别让「改了状态但界面没跟」再出现。
+    fn align_pane(&mut self, tab_index: usize, pane_index: usize, repaint: bool) {
         let (path, searching, view_now) = match self
             .state
             .tabs
@@ -6310,25 +6305,32 @@ impl App {
             None => return,
         };
         let (want_sort, want_view) = self.want_view_sort(path.as_deref(), searching, &view_now);
-        let pane = &mut self.state.tabs[tab_index].panes[pane_index];
-        pane.view_mode = want_view;
-        let sort_differs =
-            pane.sort.key != want_sort.key || pane.sort.ascending != want_sort.ascending;
-        pane.sort = want_sort;
-        if sort_differs && !pane.loading && !pane.entries.is_empty() {
-            pane.resort();
-            pane.rebuild_display();
+        let (sort_differs, view_differs);
+        {
+            let pane = &mut self.state.tabs[tab_index].panes[pane_index];
+            view_differs = pane.view_mode != want_view;
+            pane.view_mode = want_view;
+            sort_differs =
+                pane.sort.key != want_sort.key || pane.sort.ascending != want_sort.ascending;
+            pane.sort = want_sort;
+            if sort_differs && !pane.loading && !pane.entries.is_empty() {
+                pane.resort();
+                pane.rebuild_display();
+            }
         }
         self.push_view_modes();
+        if repaint && (sort_differs || view_differs) {
+            self.repaint_after_state_change();
+        }
     }
 
     /// 把当前聚焦的那一栏对齐到记忆（导航 / 换搜索词 / 重新列举用）。
-    fn align_active_pane(&mut self) {
+    fn align_active_pane(&mut self, repaint: bool) {
         if self.state.active().kind != crate::state::TabKind::Explorer {
             return;
         }
         let (ti, pi) = (self.state.active_tab, self.state.active().active_pane);
-        self.align_pane(ti, pi);
+        self.align_pane(ti, pi, repaint);
     }
 
     /// 某一栏「应该」用的排序 + 视图：独立模式下查路径记忆，否则用全局配置。
@@ -6420,6 +6422,20 @@ impl App {
         }
     }
 
+    /// 排序 / 视图 / 搜索态变了之后的统一收尾：行布局缓存作废 → 重刷行模型 →
+    /// 表头箭头与状态栏。
+    ///
+    /// 这三步必须一起做：只重排行不回写，屏幕上还是旧顺序；只回写不清几何缓存，
+    /// 格子宽高会停在旧视图上；不同步表头，箭头和「排序方式」的勾选会指着别的列。
+    /// 「后退离开搜索页后排序方式一项不打勾、过几秒才跳回去」就是漏了最后一步。
+    /// 新代码凡是改 `pane.sort` / `view_mode` / `filter` 都走这里。
+    fn repaint_after_state_change(&mut self) {
+        self.visible_cache = None;
+        self.visible_cache_right = None;
+        self.sync_file_list();
+        self.sync_status();
+    }
+
     /// 把**所有**标签的所有面板对齐到各自路径的记忆。
     ///
     /// 只有两个时刻该用：启动恢复（每个窗格都是重新进入）和「独立视图和排序」
@@ -6460,12 +6476,13 @@ impl App {
                 changed = true;
             }
         }
-        if changed {
-            self.visible_cache = None;
-            self.visible_cache_right = None;
-        }
         // 视图模式是按栏下发的：这里统一推一次，省得每个调用点自己记得。
         self.push_view_modes();
+        if changed {
+            // 排序/视图真的变了才重刷。调用点不必再自己补 sync_file_list +
+            // sync_status —— 以前靠调用点记得，新调用点一漏就不同步。
+            self.repaint_after_state_change();
+        }
     }
 
     /// 全局拼音秒搜：查询后台索引，结果写入当前标签（此电脑视图）。
@@ -6846,7 +6863,7 @@ impl App {
         }
         // 状态改了、路径也换了：面包屑 / 导航按钮 / 标签标题必须跟着刷新，
         // 否则会出现「列表已经是此电脑、面包屑还挂着那条死路径」的错位。
-        self.align_active_pane();
+        self.align_active_pane(false);
         self.sync_nav();
         self.sync_breadcrumbs();
         self.sync_status();
@@ -15649,8 +15666,8 @@ impl App {
         self.cancel_rename_defer();
         // 进出「此电脑」/「回收站」时，把该视图自己的排序状态装回面板，
         // 普通目录则用全局排序。只对齐刚进入的这一栏，另一栏不动。
-        // 必须在下发列举请求（reload_active）之前做。
-        self.align_active_pane();
+        // 必须在下发列举请求（reload_active）之前做。repaint=false：那边列完会整表刷新。
+        self.align_active_pane(false);
         // 导航后退出地址栏编辑态。
         self.ui.set_path_editing(false);
         self.sync_tabs();
@@ -15763,7 +15780,18 @@ impl App {
             self.state.active().active().deep_generation
         );
         if same_path {
+            // 同一个目录里的「目录页 ↔ 搜索页」：排序/视图是两套状态（搜索与回收站
+            // 共用一套），jump_to 只换了 filter。不在这里对齐的话：
+            //  · 退出搜索页 → 排序停在搜索那套（可能正是「路径」），而菜单按目录页
+            //    列项、里面没有「路径」──「排序方式」一项都不打勾，要等下一次重新
+            //    列举才被纠正；
+            //  · 前进回搜索页 → 排序停在目录那套，和搜索页自己记的排序不一致。
+            logv!("[nav] 同一目录换页（搜索↔目录），对齐排序/视图 has_filter={has_filter}");
+            self.align_active_pane(false);
             self.restore_search_page(false);
+            // 这一刷不能省：filter 变了之后列表内容（深层命中/本地过滤）也变了，
+            // 排序没变的时候 align 不会刷，光靠下一次轮询会出现短暂的旧列表。
+            self.repaint_after_state_change();
         } else {
             self.sync_after_navigate();
             // 跨目录后退/前进落到「带搜索词的历史页」时，sync_after_navigate 只
@@ -19784,12 +19812,8 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
             if enabled {
                 app.seed_view_memory();
             }
+            // 收尾（行布局作废 + 重刷行模型 + 表头箭头）由 sync_view_sort 自己做。
             app.sync_view_sort();
-            // 视图可能变了（关掉时回到全局），行布局要整表重算。
-            app.visible_cache = None;
-            app.visible_cache_right = None;
-            app.sync_file_list();
-            app.sync_status();
         });
         // 硬件渲染：只写配置，真正切换必须重启（渲染后端在建窗口之前就定了）。
         let hw_app = app.clone();
