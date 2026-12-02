@@ -20593,7 +20593,8 @@ fn run_pending_drag() {
                 }
             }
 
-            // 文案：Ctrl = 复制，跨卷 = 复制，否则移动；回收站是删除。
+            // 文案：Ctrl = 复制，Shift = 移动（跨卷也移动），都不按则跨卷复制；
+            // 回收站是删除。
             // 三段分开交给 Slint：动词按动作上色，路径按主题强调色。
             let (verb, rest, path, kind) = match (&launch_program, &target) {
                 // 落到程序上：「打开 <程序名>」。
@@ -20619,14 +20620,21 @@ fn run_pending_drag() {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| dir.display().to_string());
-                    let (verb, kind) = if key_down(VK_CONTROL) || !same_volume(&first_path, dir) {
+                    // 与 `process_external_drop` 同一套规则：Ctrl 复制、Shift 强制
+                    // 移动（跨盘也算移动），都不按才看是不是同盘。以前这里漏了
+                    // Shift，按住 Shift 跨盘拖动时卡片写着「复制」，实际却搬走了。
+                    let (verb, kind) = if key_down(VK_CONTROL) {
                         // 复制出去不改变原位置，允许。
                         (verb_copy.clone(), 1)
-                    } else if drag_self {
-                        // 同盘拖动 = 移动：把 Rove 自己搬走，路径就废了。
-                        (verb_no_move.clone(), 3)
+                    } else if key_down(VK_SHIFT) || same_volume(&first_path, dir) {
+                        if drag_self {
+                            // 移动会把 Rove 自己搬走，路径就废了。
+                            (verb_no_move.clone(), 3)
+                        } else {
+                            (verb_move.clone(), 2)
+                        }
                     } else {
-                        (verb_move.clone(), 2)
+                        (verb_copy.clone(), 1)
                     };
                     if kind == 3 {
                         (verb, String::new(), String::new(), kind)
