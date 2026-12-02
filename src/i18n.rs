@@ -439,6 +439,7 @@ pub const ZH: &[&str] = &[
     "压缩到zip",          // 421
     "发现新版本 {}，点击查看更新", // 422
     "发现新版本 {}，点击打开发布页", // 423
+    "不能把整块磁盘拖进文件夹，请先进入磁盘再拖具体内容", // 424
 ];
 
 pub const EN: &[&str] = &[
@@ -867,6 +868,7 @@ pub const EN: &[&str] = &[
     "Compress to zip",    // 421
     "Version {} is available, click for details", // 422
     "Version {} is available, click to open the release page", // 423
+    "Can't drop a whole drive into a folder. Open the drive and drag its contents instead", // 424
 ];
 
 /// 把设置里的语言选项解析成实际使用的字典。

@@ -5569,6 +5569,16 @@ mod tests {
     }
 
     #[test]
+    /// 整块磁盘（`D:\`）算盘符根，盘上的普通目录不算 —— 拖放拦截只看前者。
+    #[test]
+    fn drive_root_is_only_the_letter_root() {
+        assert!(is_drive_root(std::path::Path::new("D:\\")));
+        assert!(!is_drive_root(std::path::Path::new("D:\\Videos")));
+        assert!(!is_drive_root(std::path::Path::new("C:\\Users\\captain")));
+        assert!(!is_drive_root(std::path::Path::new("\\server\\share")));
+    }
+
+    #[test]
     fn drag_gesture_none_when_no_pending() {
         assert!(drag_gesture_paths(&None, 10.0, 10.0).is_none());
     }
@@ -10383,6 +10393,10 @@ fn crumb_child_of(segments: &[String], target: Option<&std::path::Path>) -> Opti
 /// 落到面包屑上照样移动，和卡片承诺的「复制」对不上。
 #[cfg(windows)]
 fn drop_into_crumb(app: &mut App, paths: &[std::path::PathBuf], target: &std::path::Path) {
+    if paths.iter().any(|p| is_drive_root(p)) {
+        app.reject_drive_drop();
+        return;
+    }
     if paths.iter().all(|p| p.parent() == Some(target)) {
         return;
     }
@@ -16804,6 +16818,12 @@ impl App {
 
     /// 执行一次「落到面包屑 / 侧栏条目 / 回收站」的落下。
     #[cfg(windows)]
+    /// 整块磁盘拖进来的统一拒绝（卡片侧也会显示「没有可放置的位置」）。
+    fn reject_drive_drop(&mut self) {
+        logv!("[drag] 拒绝整盘拖放");
+        self.set_status_job(self.tr("不能把整块磁盘拖进文件夹，请先进入磁盘再拖具体内容"));
+    }
+
     fn apply_zone_drop(&mut self, paths: &[PathBuf], recycle: bool, target: Option<PathBuf>) {
         if recycle {
             // 拖到回收站上松手：走正常的删除流程（Shell 确认 + 撤销记录）。
@@ -16812,6 +16832,8 @@ impl App {
             if in_recycle {
                 // 回收站里的条目是虚拟路径，再「删除到回收站」没有意义。
                 logv!("[drag] 当前就在回收站，忽略退回回收站");
+            } else if paths.iter().any(|p| is_drive_root(p)) {
+                self.reject_drive_drop();
             } else if paths.iter().any(|p| is_self_path(p)) {
                 self.set_status_job(self.tr("禁止删除自己"));
             } else if !paths.is_empty() {
@@ -16829,6 +16851,11 @@ impl App {
     fn process_external_drop(&mut self) {
         let paths = std::mem::take(&mut self.drop_buffer);
         if paths.is_empty() || self.ui.get_settings_open() {
+            return;
+        }
+        // 整块磁盘不参与拖放：搬走 / 复制 / 删除一整块盘都不是这里该干的事。
+        if paths.iter().any(|p| is_drive_root(p)) {
+            self.reject_drive_drop();
             return;
         }
 
@@ -20582,6 +20609,17 @@ fn run_pending_drag() {
             // 放到自己身上、放到自己的子目录里、以及原地放下（父目录就是目标）
             // 都会被拒。以前这里不做这个判断，卡片会理直气壮地写「移动到 新建文件夹」
             // ——拖的正好就是那个文件夹自己（日志里 20:19:09 那一串 hover=0）。
+            // 拖的是整块磁盘（「此电脑」里的盘符行）：放哪儿都不成立 —— 等于
+            // 复制/移动/删除整盘。卡片直接说「没有可放置的位置」，放下侧同样直接拒。
+            if drag_srcs.iter().any(|p| is_drive_root(p)) {
+                target = None;
+                launch_row = None;
+                launch_program = None;
+                to_recycle = false;
+                hover_index = -1;
+                hover_index_right = -1;
+            }
+
             if let Some(dir) = &target {
                 let useless = drag_srcs.iter().any(|p| dir == p || dir.starts_with(p))
                     || drag_srcs
