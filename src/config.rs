@@ -558,7 +558,8 @@ impl Config {
         if let Some(vm) = json.get("view_mode").and_then(|v| v.as_str()) {
             if matches!(
                 vm,
-                "details" | "list" | "icons-small" | "icons-medium" | "icons-large" | "icons-xl"
+                "details" | "list" | "columns" | "icons-small" | "icons-medium" | "icons-large"
+                    | "icons-xl"
             ) {
                 config.view_mode = vm.to_string();
             }
@@ -1028,10 +1029,6 @@ mod tests {
         assert_eq!(c.save_json()["independent_view"], true);
     }
 
-    /// 硬件渲染：缺省开启（GPU）；关掉走软件渲染，配置要能往返。
-    /// 低内存模式默认开启（= 关窗时释放索引/工作集）。老配置里没有这个键时
-    /// 也必须落到 `true`，否则升级上来的用户会莫名其妙回到「常驻 ~100 MB」。
-    #[test]
     /// 检查更新默认开，且关掉后能落盘。
     #[test]
     fn check_updates_defaults_on() {
@@ -1042,6 +1039,9 @@ mod tests {
         assert_eq!(c.save_json()["check_updates"], false);
     }
 
+    /// 低内存模式默认开启（= 关窗时释放索引/工作集）。老配置里没有这个键时
+    /// 也必须落到 `true`，否则升级上来的用户会莫名其妙回到「常驻 ~100 MB」。
+    #[test]
     fn low_memory_mode_defaults_on() {
         assert!(Config::default().low_memory_mode);
         assert_eq!(Config::default().save_json()["low_memory_mode"], true);

@@ -45,3 +45,37 @@ shell 扩展（`RarExtPackage.msix` 里的 `desktop5:Verb Clsid="b41db860-64e4-1
 `capture-winrar-context-menu.ps1` 是纯 ASCII 的：Windows PowerShell 5.1 读无 BOM 的
 `.ps1` 时按 ANSI 解码，文件里带中文会把字符串字面量截断，直接报
 `The string is missing the terminator`。
+
+## 自动截图 / 自动化探测的坑（都是实测出来的）
+
+`probe-window.ps1` + `probe-geometry.py` 是给 UI 问题取证用的组合：前者起 app、
+截**全窗口**、可选滚轮；后者把截图量成「内容右边界 / 横向滑块 / 竖向滑块」，
+用来判断「右边空没空、滚到底没有」——肉眼看缩略图基本看不准。
+
+启动窗口、DPI、句柄这些「怎么拿到一张正确的截图」的坑写在脚本头注释里，不在这里
+重复。这一节只记**脚本之外**、会咬到合成输入或让人误判的几条：
+
+- **中文输入法（最坑的一条）**：输入法开启时，合成的 `SendKeys` / `keybd_event`
+  经常被输入法上下文吃掉 —— 键入的字母进不去、`Alt+Left` 也不触发（表现为
+  「日志里没有 `[nav] history jump`」）。必须先切美式键盘再发键：
+
+  ```powershell
+  $hkl = [User32]::LoadKeyboardLayout('00000409', 1)
+  [User32]::PostMessage($hwnd, 0x0050 /* WM_INPUTLANGCHANGEREQUEST */, [IntPtr]::Zero, $hkl)
+  [User32]::ActivateKeyboardLayout($hkl, 0)
+  [Imm32]::ImmAssociateContextEx($hwnd, [IntPtr]::Zero, 0)   // 摘掉 IME 上下文
+  ```
+
+  切完 Ctrl+F / 键入 / Alt+Left 一次就通。`Alt+Left` 用 `keybd_event(0x12/0x25)`
+  比 `SendKeys('%{LEFT}')` 稳，后者在焦点还停在搜索框时会被 TextInput 吞掉。
+- **窗口没真正前台**：`SetForegroundWindow` 会被系统拦下，滚轮/按键全部丢。先点一下
+  文件区（`mouse_event` 按下+抬起）再发输入，成功率高得多。
+- **视图/路径记忆**：app 有按路径的视图记忆（`%LOCALAPPDATA%\Rove\views.json`），
+  它优先于 `config.json` 的 `view_mode`。想让探针从指定视图开始，除了改 config
+  还要删掉 `views.json`。config.json 必须**无 BOM**。
+- **滚动位置注入**：合成滚轮仍不稳，所以 app 里留了探针钩子 —— `ROVE_PROBE_SCROLL_X`
+  / `ROVE_PROBE_SCROLL_Y`（列表就位后把视口摆到指定像素）、`ROVE_PROBE_SPLIT=1`
+  （自动开一次分屏）。普通启动时这些变量不存在，行为与线上一致。
+- **诊断日志**：`ROVE_LOG=2` 才出 `logv!`。布局相关的四组（均按值节流，不刷屏）：
+  `[state]`（视图 / y / x，重命名时带浮层现场）、`[collay]`（列布局）、
+  `[sizer]`（视口尺寸变化）、`[view]`（切视图时的 save/restore）。

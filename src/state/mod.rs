@@ -57,11 +57,15 @@ pub struct PaneState {
     pub history_filters: Vec<String>,
     /// 与 `history` 平行：每个页面各自的滚动位置。
     pub history_scroll: Vec<f32>,
+    /// 与 `history_scroll` 平行的横向滚动（仅多列视图用）。
+    pub history_scroll_x: Vec<f32>,
     /// 进入搜索前的滚动位置；清空搜索框时恢复到这里。
     pub pre_filter_scroll_y: f32,
     /// 记录每个目录的滚动位置。只要标签不关，不管用什么方式回到该目录，都能精准恢复。
     /// 用 `Option<PathBuf>` 作为 Key，是为了兼容“此电脑（None）”视图的滚动记忆。
     pub path_scroll_memo: std::collections::HashMap<Option<PathBuf>, f32>,
+    /// 与 `path_scroll_memo` 平行的横向滚动记忆（仅多列视图用）。
+    pub path_scroll_x_memo: std::collections::HashMap<Option<PathBuf>, f32>,
     pub history_index: usize,
     /// 是否正在恢复滚动位置（导航时，加载完成前不要被 clamp 逻辑清零）。
     /// 关键：打开子文件夹再后退时，jump_to 恢复了 scroll_y，但异步列表结果尚未来，
@@ -105,6 +109,15 @@ pub struct PaneState {
     pub anchor: Option<PathBuf>,
     /// 滚动偏移（逻辑像素），切换标签时恢复。
     pub scroll_y: f32,
+    /// 多列视图的**横向**滚动偏移（逻辑像素）。别的视图恒 0；记忆策略与
+    /// `scroll_y` 完全一致：按路径记忆 + 每个历史页各记一份。
+    pub scroll_x: f32,
+    /// 每个视图模式各自上次离开时的滚动位置 `(显示名, scroll_x, scroll_y)`。
+    ///
+    /// 光靠「条目下标」换算不够：多列视图竖直方向恒为 0，任何经过多列的往返
+    /// 都会把另一视图的竖直位置丢成「这一列的行首」—— 用户看到的就是滚动条
+    /// 回到顶部。所以切视图时先把离开的那一视图的精确像素记下来，回来时还原。
+    pub view_scroll_memo: Vec<(String, f32, f32)>,
     /// 上一次列举是「读失败」而不是「空目录」。切回这个标签时会自动重试一次，
     /// 见 App::retry_failed_panes。
     pub list_failed: bool,
@@ -183,8 +196,11 @@ impl PaneState {
             history: vec![path],
             history_filters: vec![String::new()],
             history_scroll: vec![0.0],
+            history_scroll_x: vec![0.0],
             pre_filter_scroll_y: 0.0,
             path_scroll_memo: std::collections::HashMap::new(), // 按路径记忆滚动位置
+            path_scroll_x_memo: std::collections::HashMap::new(), // 横向（多列视图）
+            view_scroll_memo: Vec::new(),
             history_index: 0,
             pending_scroll_restore: false,
             entries: Vec::new(),
@@ -200,6 +216,7 @@ impl PaneState {
             selection: HashSet::new(),
             anchor: None,
             scroll_y: 0.0,
+            scroll_x: 0.0,
             loading: false,
             list_failed: false,
             generation: 0,
@@ -277,10 +294,18 @@ impl PaneState {
 
     /// 导航到新路径（压入历史，丢弃前进记录）。
     pub fn navigate(&mut self, path: Option<PathBuf>) {
+        // 换了目录：按视图模式记的「精确位置」跟着作废 —— 那是**同一个目录**
+        // 内切视图用的，跨目录还留着会拿 A 的像素去套 B（深滚过就跳到末尾）。
+        self.view_scroll_memo.clear();
         // 离开当前页面时，按路径与按页面各保存一次滚动位置。
         self.path_scroll_memo.insert(self.path.clone(), self.scroll_y);
+        self.path_scroll_x_memo
+            .insert(self.path.clone(), self.scroll_x);
         if let Some(s) = self.history_scroll.get_mut(self.history_index) {
             *s = self.scroll_y;
+        }
+        if let Some(s) = self.history_scroll_x.get_mut(self.history_index) {
+            *s = self.scroll_x;
         }
         self.save_page_selection();
 
@@ -290,12 +315,19 @@ impl PaneState {
         self.history_types.truncate(n);
         self.history_selection.truncate(n);
         self.history_scroll.truncate(n);
+        self.history_scroll_x.truncate(n);
         self.history.push(path.clone());
         self.history_filters.push(String::new());
         self.history_types.push(Vec::new());
         self.history_selection.push(PageSelection::default());
         let restored = self.path_scroll_memo.get(&path).copied().unwrap_or(0.0);
         self.history_scroll.push(restored);
+        let restored_x = self
+            .path_scroll_x_memo
+            .get(&path)
+            .copied()
+            .unwrap_or(0.0);
+        self.history_scroll_x.push(restored_x);
         self.history_index = self.history.len() - 1;
         self.path = path.clone();
         self.selection.clear();
@@ -304,6 +336,7 @@ impl PaneState {
 
         // 检查是否有记忆，有则恢复，无则顶部
         self.scroll_y = restored;
+        self.scroll_x = restored_x;
         self.pending_scroll_restore = true; // 只要导航了，就等数据回来再推 UI
         self.generation += 1;
         self.loading = true;
@@ -321,9 +354,17 @@ impl PaneState {
         if index >= self.history.len() {
             return;
         }
+        // 历史跳转的落点自带 x/y（见下面 history_scroll_x），按视图模式的
+        // 「同一目录内切视图」记忆在这里只会打架，一并作废。
+        self.view_scroll_memo.clear();
         self.path_scroll_memo.insert(self.path.clone(), self.scroll_y);
+        self.path_scroll_x_memo
+            .insert(self.path.clone(), self.scroll_x);
         if let Some(s) = self.history_scroll.get_mut(self.history_index) {
             *s = self.scroll_y;
+        }
+        if let Some(s) = self.history_scroll_x.get_mut(self.history_index) {
+            *s = self.scroll_x;
         }
         self.save_page_selection();
 
@@ -355,6 +396,16 @@ impl PaneState {
             .get(index)
             .copied()
             .unwrap_or_else(|| self.path_scroll_memo.get(&self.path).copied().unwrap_or(0.0));
+        self.scroll_x = self
+            .history_scroll_x
+            .get(index)
+            .copied()
+            .unwrap_or_else(|| {
+                self.path_scroll_x_memo
+                    .get(&self.path)
+                    .copied()
+                    .unwrap_or(0.0)
+            });
         // 同一路径不会触发异步列举，别让 pending 标记永远挡住滚动回调。
         self.pending_scroll_restore = !same_path;
         if !same_path {
@@ -377,6 +428,9 @@ impl PaneState {
         let now_empty = text.is_empty();
         if let Some(s) = self.history_scroll.get_mut(self.history_index) {
             *s = self.scroll_y;
+        }
+        if let Some(s) = self.history_scroll_x.get_mut(self.history_index) {
+            *s = self.scroll_x;
         }
         if was_empty && !now_empty {
             // 记住搜索前的滚动位置，清空搜索框时回到这里。
@@ -417,6 +471,7 @@ impl PaneState {
                 self.history_types.truncate(i);
                 self.history_selection.truncate(i);
                 self.history_scroll.truncate(i);
+                self.history_scroll_x.truncate(i);
                 self.history_index = i - 1;
                 self.scroll_y = scroll;
                 if let Some(s) = self.history_scroll.get_mut(self.history_index) {
@@ -442,6 +497,7 @@ impl PaneState {
             self.history_types.truncate(n);
             self.history_selection.truncate(n);
             self.history_scroll.truncate(n);
+        self.history_scroll_x.truncate(n);
             if let Some(f) = self.history_filters.get_mut(self.history_index) {
                 *f = filter;
             }
@@ -464,6 +520,7 @@ impl PaneState {
         self.history_types.truncate(n);
         self.history_selection.truncate(n);
         self.history_scroll.truncate(n);
+        self.history_scroll_x.truncate(n);
         self.history.push(self.path.clone());
         self.history_filters.push(filter);
         self.history_types.push(types);
@@ -483,6 +540,9 @@ impl PaneState {
         let now_empty = keys.is_empty();
         if let Some(s) = self.history_scroll.get_mut(self.history_index) {
             *s = self.scroll_y;
+        }
+        if let Some(s) = self.history_scroll_x.get_mut(self.history_index) {
+            *s = self.scroll_x;
         }
         if was_empty && !now_empty {
             // 记住筛选前的滚动位置，清空筛选时回到这里。

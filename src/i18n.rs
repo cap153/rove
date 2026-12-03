@@ -113,7 +113,7 @@ pub const ZH: &[&str] = &[
     "大图标",
     "中等图标",
     "小图标",
-    "列表",
+    "单列",
     "详细信息",
     "修改日期",
     "递增",
@@ -440,6 +440,7 @@ pub const ZH: &[&str] = &[
     "发现新版本 {}，点击查看更新", // 422
     "发现新版本 {}，点击打开发布页", // 423
     "不能把整块磁盘拖进文件夹，请先进入磁盘再拖具体内容", // 424
+    "多列", // 425
 ];
 
 pub const EN: &[&str] = &[
@@ -550,7 +551,7 @@ pub const EN: &[&str] = &[
     "Large icons",
     "Medium icons",
     "Small icons",
-    "List",
+    "Single column",
     "Details",
     "Date modified",
     "Ascending",
@@ -869,6 +870,7 @@ pub const EN: &[&str] = &[
     "Version {} is available, click for details", // 422
     "Version {} is available, click to open the release page", // 423
     "Can't drop a whole drive into a folder. Open the drive and drag its contents instead", // 424
+    "Columns", // 425
 ];
 
 /// 把设置里的语言选项解析成实际使用的字典。

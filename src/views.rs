@@ -89,7 +89,9 @@ pub fn path_key(path: &Path) -> String {
 /// 中间态（看似图标视图、格宽却是小图标），排查起来很费劲。
 pub fn normalize_view(view: &str) -> &str {
     match view {
-        "details" | "list" | "icons-small" | "icons-medium" | "icons-large" | "icons-xl" => view,
+        "details" | "list" | "columns" | "icons-small" | "icons-medium" | "icons-large" | "icons-xl" => {
+            view
+        }
         _ => "details",
     }
 }

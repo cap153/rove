@@ -144,6 +144,8 @@ export component FileList inherits Rectangle {
     /// 条件由 Rust 判定：搜索态（搜索框非空）或回收站（站内条目来源各异，
     /// 路径是唯一的来源线索，所以不管搜不搜都显示）。
     in property <bool> show-path-tip: false;
+    /// 本实例是右分屏（Rust 回调需要 pane 号区分两栏）。
+    in property <bool> right-side: false;
     /// 搜索态或回收站：列表视图在每行下面多一行「所在目录」（列表没有列
     /// 可放路径）。详细信息视图不用它 —— 那里用 `路径` 列。
     in property <bool> show-path-row: false;
@@ -279,14 +281,17 @@ export component FileList inherits Rectangle {
     /// 若把表头算进视口，Rust 的 max_scroll 会少 30px 导致“永远滚不到最底”。
     out property <length> view-height: flick.height;
 
-    /// 视图模式（Pulse 式）：details | list | icons-small | icons-medium | icons-large | icons-xl。
+    /// 视图模式（Pulse 式）：details | list | columns | icons-small | icons-medium
+    /// | icons-large | icons-xl。`columns`（多列）是列优先的单行条目流，
+    /// 重命名/悬停/路径浮层都沿用「小图标」那套单行浮层。
     in-out property <string> view-mode: "details";
     /// 是否显示「路径」列（details 视图）。仅回收站开启：回收站里各条目
     /// 来源不同，路径列是判断来源的唯一途径；普通目录的路径与地址栏一致，
     /// 没有展示价值，隐藏后把该列宽度让给名称列。
     in-out property <bool> show-path-column: false;
     /// 单元格几何（icons 系视图）：宽 / 高 / 缩略图边长。
-    private property <length> cell-w: root.view-mode == "icons-xl" ? 196px
+    private property <length> cell-w: root.is-columns-view ? root.col-w
+        : root.view-mode == "icons-xl" ? 196px
         : root.view-mode == "icons-large" ? 132px
         : root.view-mode == "icons-medium" ? 96px
         : root.view-mode == "icons-small" ? 190px
@@ -311,7 +316,8 @@ export component FileList inherits Rectangle {
     private property <length> size-line-h: max(9px, fm-size-1.preferred-height);
     /// 文字区总高（仅用做浮层“4 行”阀值）
     private property <length> text-h: root.name-h + 1px + root.size-line-h + 4px;
-    private property <length> cell-h: root.view-mode == "icons-small" ? 52px
+    private property <length> cell-h: root.is-columns-view ? root.col-row-h
+        : root.view-mode == "icons-small" ? 52px
         : root.view-mode == "details" || root.view-mode == "list" ? 0px
         : root.cell-thumb + root.text-h + 20px;
     private property <length> cell-thumb: root.view-mode == "icons-xl" ? 132px
@@ -331,21 +337,25 @@ export component FileList inherits Rectangle {
     /// 列表视图原来是 24px，比详细信息紧 6px，每项上下几乎没有余量；现在与详细
     /// 信息一样高。**但挂了路径行的列表视图保持原样**（24 + 16 = 40px），
     /// 那套「名称 + 路径」整体居中的排版已经定稿，不要跟着变。
-    private property <length> view-row-h: root.view-mode == "details" ? 30px + root.path-line-h
+    private property <length> view-row-h: root.is-columns-view ? root.col-row-h
+        : root.view-mode == "details" ? 30px + root.path-line-h
         : root.view-mode == "list" ? (root.path-line-h > 0px ? 24px + root.path-line-h : 30px)
         : root.cell-h;
     /// 格子 AABB 宽度（可点击 / 高亮区），与下方 Repeater 的 width 一致。
-    private property <length> item-w: root.cell-w - 8px;
+    private property <length> item-w: root.is-columns-view ? root.col-w - root.col-gap
+        : root.cell-w - 8px;
     /// 图标间隙下限：原来格子之间只有 8px，鼠标很难从空白处起手框选。
     private property <length> min-gap: 16px;
     /// 每行单元格数：按「格子 + 最小间隙」取整，保证任一间隙都不小于 min-gap。
     /// 仍由 Slint 单一数据源算出，Rust 的虚拟窗口只读这个值。
-    out property <int> cells-per-row: root.view-mode == "details" || root.view-mode == "list"
+    out property <int> cells-per-row: root.is-columns-view
+        ? max(1, floor((flick.width + root.col-gap) / (root.col-w + root.col-gap)))
+        : root.view-mode == "details" || root.view-mode == "list"
         ? 1
         : max(1, floor((flick.width - root.min-gap) / max(40px, root.item-w + root.min-gap)));
     /// 放不下一个完整格子后剩下的宽度，均分成 N+1 份给
     ///「最左 + N-1 个列间 + 最右」，两侧与列间完全相等（space-evenly）。
-    private property <length> grid-gap: root.is-icons-view
+    private property <length> grid-gap: (root.is-icons-view && !root.is-columns-view)
         ? max(root.min-gap, (flick.width - root.cells-per-row * root.item-w) / (root.cells-per-row + 1))
         : 0px;
     /// 相邻格子原点的步进。
@@ -365,9 +375,103 @@ export component FileList inherits Rectangle {
     /// 避免用下发列宽估算导致「实际截断了却判定为没截断」。
     out property <length> name-area-w: root.view-mode == "details" || root.view-mode == "list"
         ? root.col-name-w
-        : (root.view-mode == "icons-small" ? root.item-w - 58px : root.item-w - 8px);
+        : (root.is-columns-view
+            ? max(40px, root.col-width(root.item-col(max(0, root.rename-row)))
+                - root.name-left + 4px)
+            : (root.view-mode == "icons-small" ? root.item-w - 58px : root.item-w - 8px));
+    /// 重命名浮层的视口坐标/宽度（诊断与自动验收用，不参与渲染逻辑）。
+    out property <length> rename-box-x: root.rf-x;
+    out property <length> rename-box-w: root.rf-w;
+    out property <length> rename-box-anchor-x: root.rf-cell-x;
+    /// 重命名框所属那一列的宽（多列视图；其它视图为 0），诊断用。
+    out property <length> rename-col-w: root.is-columns-view
+        ? root.col-width(root.item-col(max(0, root.rename-row)))
+        : 0px;
     /// 当前视图是否为图标网格。
     out property <bool> is-icons-view: root.view-mode != "details" && root.view-mode != "list";
+    /// 多列视图的判定与「一条列有多长」：Rust 侧框选命中要按列优先反算。
+    out property <bool> is-columns-view-out: root.is-columns-view;
+    /// 每列条目数：**由 Rust 下发**（唯一真相来源）。
+    ///
+    /// 曾经 Slint 按 `flick.height / col-row-h` 自己算、Rust 再读回去算列布局。
+    /// 两边只要有一帧不同步（窗口缩放、切视图、目录刚加载），条目就会被画到
+    /// 「另一列」的位置上：滚到右边只剩一两列内容、旁边全空，滚动条却还没到底。
+    in-out property <int> rows-per-col-out: 0;
+    out property <length> col-row-h-out: root.col-row-h;
+    out property <length> col-w-out: root.col-w;
+    /// 横向已滚动的像素（正数 = 向右滚了这么多）：Rust 按它 + 列边界表
+    /// 求「哪几列可见」（列宽不等，无法用整除）。
+    out property <length> scroll-x-out: root.is-columns-view ? -flick.content-x : 0px;
+    callback column-window-changed(x: length);
+    /// 视口尺寸变化（高度变化会让「每列几行」变，必须立刻重排）。
+    callback view-size-changed(h: length, w: length);
+    /// 滚到哪儿了要**带着值**回调：Rust 侧那一刻去读 `scroll-x-out` 读到的是
+    /// 上一帧的旧值（绑定传播比 changed 处理器晚一拍），会永远记成 0。
+    changed scroll-x-out => { root.column-window-changed(root.scroll-x-out); }
+    /// 视口高度变化（拖窗口 / 最大化 / 全屏）也要重算列布局与每列行数，
+    /// 否则 Slint 用新高度、Rust 还按旧高度分列 —— 又是一种「画到别的列上」。
+    changed view-height => { root.view-size-changed(root.view-height, root.view-width); }
+    /// 宽度变化同样要重排：列宽是「该列最长名称」算出来的、上限是**视口宽的
+    /// 2/3**，视口一变宽窄列宽就全部要重算。拖窗口改宽度、开/关分屏都只改
+    /// 宽度不改高度 —— 只挂 view-height 的话这些操作压根不触发（用户实测：
+    /// 「只有改窗口高度列宽才跟着变」「分屏后左栏列宽还是整窗时的」）。
+    changed view-width => { root.view-size-changed(root.view-height, root.view-width); }
+    /// 多列视图的命中测试放到 Rust 做：列宽不等，Slint 里没有循环可查表。
+    callback columns-hit-test(pane: int, x: length, y: length) -> int;
+
+    // ---- 多列视图（列优先：先竖着填满一列，再往右另起一列）----
+    // 条目是「16px 图标 + 单行名称」，比小图标更紧凑，一屏能看更多名字。
+    // 重命名 / 悬停 / 路径浮层都沿用「小图标」那套（单行浮层），见下面的
+    // `name-left` 与各浮层的几何。
+    out property <bool> is-columns-view: root.view-mode == "columns";
+    /// 单行条目高度（图标 16px + 上下留白），也是竖排步进。
+    private property <length> col-row-h: max(22px, fm-name-1.preferred-height + 9px);
+    /// 每列的左边界与宽度，由 Rust 按「该列最长名称」算好下发
+    /// （列宽不等，所以 x 只能查表，不能按固定步进算）。
+    in-out property <[length]> col-xs: [];
+    in-out property <[length]> col-ws: [];
+    /// 一列宽（列布局还没下发时的兜底）。
+    private property <length> col-w: root.view-mode == "columns" ? 220px : 0px;
+    pure function col-x(idx: int) -> length {
+        return (idx >= 0 && idx < root.col-xs.length) ? root.col-xs[idx] : 0px;
+    }
+    pure function col-width(idx: int) -> length {
+        return (idx >= 0 && idx < root.col-ws.length) ? root.col-ws[idx] : root.col-w;
+    }
+    /// 列间留白：和 Rust 的 `COL_GAP` 同值，也给「从空白处起手框选」留位置。
+    private property <length> col-gap: 15px;
+    /// 视口竖着能放几个条目 —— 决定「一条列有多长」。
+    /// 首帧（Rust 还没下发）时的兜底，之后一律用下发的值。
+    private property <int> rows-per-col-auto: max(1, floor((max(flick.height, 64px) - 2px) / root.col-row-h));
+    private property <int> rows-per-col: root.rows-per-col-out > 0 ? root.rows-per-col-out : root.rows-per-col-auto;
+    /// 条目属于第几列 / 列内第几行（列优先流）。
+    pure function item-col(idx: int) -> int {
+        return root.is-columns-view ? floor(idx / root.rows-per-col)
+            : Math.mod(idx, root.cells-per-row);
+    }
+    pure function item-row(idx: int) -> int {
+        return root.is-columns-view ? Math.mod(idx, root.rows-per-col)
+            : floor(idx / root.cells-per-row);
+    }
+    /// 条目左上角（内容坐标）：多列按列/行算，图标网格按格子算。
+    pure function item-x(idx: int) -> length {
+        return root.is-columns-view
+            ? root.col-x(root.item-col(idx))
+            : root.cell-x(root.item-col(idx));
+    }
+    pure function item-y(idx: int) -> length {
+        return root.is-columns-view
+            ? root.item-row(idx) * root.col-row-h
+            : root.item-row(idx) * root.cell-h + 4px;
+    }
+    pure function item-w-of(idx: int) -> length {
+        return root.is-columns-view ? root.col-width(root.item-col(idx)) : root.item-w;
+    }
+    pure function item-h-of(idx: int) -> length {
+        return root.is-columns-view ? root.col-row-h : root.cell-h - 8px;
+    }
+    /// 小图标 / 多列视图里名称区的左边界（图标宽 + 内边距）。
+    private property <length> name-left: root.is-columns-view ? 30px : 50px;
 
     // ---- 展开名称层（单个选中 / 重命名）----
     /// 本行是否正被“展开名称层”接管（接管时行内不画名字/容量，避免浮层下方漏字）
@@ -393,6 +497,7 @@ export component FileList inherits Rectangle {
     /// 是否需要浮层（名字超过 3 行）由 Rust 判定：只有那时才会给 expand-index。
     private property <bool> expand-active: root.is-icons-view
         && root.view-mode != "icons-small"
+        && !root.is-columns-view
         && root.expand-index >= 0;
 
     /// 悬停浮层的条目索引（-1 = 无）。
@@ -408,6 +513,7 @@ export component FileList inherits Rectangle {
     /// 悬停项与选中项是同一个格子时不再重复画（否则两个浮层叠在一起）。
     private property <bool> hover-expand-active: root.is-icons-view
         && root.view-mode != "icons-small"
+        && !root.is-columns-view
         && root.hover-expand-index >= 0
         && root.hover-expand-index != root.expand-index;
     private property <int> ex-col: Math.mod(max(0, root.expand-index), max(1, root.cells-per-row));
@@ -440,7 +546,8 @@ export component FileList inherits Rectangle {
     /// （行那边收不到按下），而它的可交互区域本来也只是「浮层框 ∩ 自己那一格」，
     /// 那块地方本来就属于下面那一行，删掉输入行为完全一样。
     /// 详细/列表/小图标的浮层只有一行、不伸出格子，保持原样。
-    private property <bool> ex-takes-input: !root.is-icons-view || root.view-mode == "icons-small";
+    private property <bool> ex-takes-input: !root.is-icons-view || root.view-mode == "icons-small"
+        || root.is-columns-view;
 
     /// 排查用：把“为什么截断 / 浮层为什么这样”的全部数字拼成一行。
     public function name-debug-info() -> string {
@@ -538,6 +645,12 @@ export component FileList inherits Rectangle {
             return -1;
         }
 
+        if (root.is-columns-view) {
+            if (root.col-row-h <= 0px) {
+                return -1;
+            }
+            return root.columns-hit-test(root.right-side ? 1 : 0, rel-x, rel-y);
+        }
         if (root.is-icons-view) {
             if (root.cell-w <= 0px || root.cell-h <= 0px || root.cells-per-row <= 0) {
                 return -1;
@@ -566,6 +679,10 @@ export component FileList inherits Rectangle {
     /// 获取指定单元格相对于 FileList 的坐标几何 [x, y, width, height]
     pure public function get-item-rect(idx: int) -> [length] {
         let header-h = root.view-mode == "details" ? 30px : 0px;
+        if (root.is-columns-view) {
+            return [root.item-x(idx), root.item-y(idx) + flick.content-y,
+                root.item-w-of(idx), root.item-h-of(idx)];
+        }
         if (root.is-icons-view) {
             let col = Math.mod(idx, root.cells-per-row);
             let r = floor(idx / root.cells-per-row);
@@ -615,7 +732,9 @@ export component FileList inherits Rectangle {
     /// 虚拟行数：icons 网格按每行 cells-per-row 折算。
     // 核心修复 1：容错总数，防止右分屏因未及时同步 total-count 而误判高度为 0 隐藏滚动条
     private property <int> effective-total: max(root.total-count, root.rows.length);
-    private property <int> total-rows: root.view-mode == "details" || root.view-mode == "list"
+    private property <int> total-rows: root.is-columns-view
+        ? root.rows-per-col
+        : root.view-mode == "details" || root.view-mode == "list"
         ? root.effective-total
         : ceil(root.effective-total / max(root.cells-per-row, 1));
     private property <length> w-icon: 40px;
@@ -705,9 +824,11 @@ export component FileList inherits Rectangle {
         && root.view-mode != "icons-medium"
         && root.view-mode != "icons-large"
         && root.view-mode != "icons-xl";
-    private property <bool> rf-small: root.view-mode == "icons-small";
+    private property <bool> rf-small: root.view-mode == "icons-small" || root.is-columns-view;
     private property <length> rf-font: root.rf-small ? 12px : 13px;
-    private property <length> rf-h: root.rf-small ? 30px : root.row-h;
+    private property <length> rf-h: root.rf-small
+        ? min(30px, root.col-row-h + 8px)
+        : root.row-h;
     /// 测量用（不显示）：固定重命名浮层的框宽随输入文本伸展/收缩。
     /// 必须声明在根层——`if` 块内部声明的 id 在块外不可访问。
     rename-measure-fixed := Text {
@@ -725,16 +846,24 @@ export component FileList inherits Rectangle {
     // 不再被「起点 → 视口右边缘」这段卡死（长名字右侧一满就停止变宽）。
     private property <length> rf-w: min(root.rf-want-w,
         root.rf-small
+            // 小图标 / 多列共用同一套：优先向右伸长（可以压过右边格子），
+            // 右边到视口边缘还不够时由 rf-x 把整框往左挪。
             ? max(80px, flick.width - 8px)
             : max(80px, flick.width - 8px - root.rf-cell-x));
     /// 小图标是多列网格：行号 = 条目索引 / 每行格子数（详细/列表每行 1 个，除下来就是它自己）。
     /// 直接用条目索引当行号会把浮层推到列表末尾之外（表现为跑到左下角）。
-    private property <int> rf-row-index: floor(max(0, root.rename-row) / max(1, root.cells-per-row));
-    private property <int> rf-col-index: Math.mod(max(0, root.rename-row), max(1, root.cells-per-row));
-    private property <length> rf-cell-x: root.rf-small ? root.cell-x(root.rf-col-index) : 0px;
+    private property <int> rf-row-index: root.is-columns-view
+        ? root.item-row(max(0, root.rename-row))
+        : floor(max(0, root.rename-row) / max(1, root.cells-per-row));
+    /// 起点（视口坐标）。多列的 `item-x` 是**内容坐标**，必须再叠加横向滚动
+    /// `flick.content-x`（向左滚时为负）；漏了这一步浮层会整体右移「滚了多少」，
+    /// 滚得越远偏得越多（用户实测报告过）。
+    private property <length> rf-cell-x: root.rf-small
+        ? root.item-x(max(0, root.rename-row)) + (root.is-columns-view ? flick.content-x : 0px)
+        : 0px;
     /// 起点：详细/列表 = 名称列（含横向滚动偏移）；小图标 = 本格子 + 图标 44px + 间距 6px。
     private property <length> rf-want-x: root.rf-small
-        ? root.rf-cell-x + 50px
+        ? root.rf-cell-x + root.name-left
         : root.col-name-x + flick.content-x;
     /// 横向：起点往右放得下就贴着起点；放不下整体左移（小图标可越过自己的
     /// 图标甚至左边格子），左边到 4px 为止，两头都满才封顶成视口宽度。
@@ -743,7 +872,7 @@ export component FileList inherits Rectangle {
         : max(4px, flick.width - 4px - root.rf-w);
     private property <length> rf-natural-y: flick.y + flick.content-y
         + root.rf-row-index * root.row-h
-        + (root.rf-small ? (root.row-h - 30px) / 2 : 0px);
+        + (root.rf-small ? max(0px, (root.row-h - root.rf-h) / 2) : 0px);
     /// 同 expand 浮层：只向上/下夹到可视区内，不翻面，滚动时连续滑动。
     private property <length> rf-y: max(flick.y + 2px,
         min(root.rf-natural-y, flick.y + flick.height - 2px - root.rf-h));
@@ -833,6 +962,12 @@ export component FileList inherits Rectangle {
         self.suppress-scroll-event = true;
         flick.content-y = -v;
         self.suppress-scroll-event = false;
+    }
+
+    /// 恢复多列视图的横向滚动位置（导航回来时用）。
+    /// Flickable 会自己把超出的值夹回合法范围，所以这里不预先 clamp。
+    public function set-scroll-x(v: length) {
+        flick.content-x = -v;
     }
 
     /// 防回环锁：程序主动修改滚动条时，屏蔽回调，防止污染数据
@@ -1253,9 +1388,16 @@ export component FileList inherits Rectangle {
             mouse-drag-pan-enabled: false;
             // 行被按下（可能拖出）时仍临时禁用交互滚动兜底。
             interactive: !root.drag-armed;
-            content-height: max(root.total-rows * root.row-h, self.height);
+            content-height: root.is-columns-view
+                ? self.height
+                : max(root.total-rows * root.row-h, self.height);
             // 横向：图标网格视图宽度严格等于视口自身（自动向下换行），只有详细/列表视图才使用 min-list-width
-            content-width: root.is-icons-view
+            content-width: root.is-columns-view
+                ? max(self.width, root.col-xs.length > 0
+                    ? root.col-xs[root.col-xs.length - 1]
+                        + root.col-ws[root.col-ws.length - 1] + root.col-gap
+                    : self.width)
+                : root.is-icons-view
                 ? self.width
                 : max(root.min-list-width + root.h-end-slack, self.width);
 
@@ -1880,10 +2022,10 @@ export component FileList inherits Rectangle {
             // ---- 图标网格（icons-* 视图）：单元格 = 缩略图 + 名称 ----
             for row[i] in root.rows : Rectangle {
                 visible: root.is-icons-view;
-                x: root.cell-x(Math.mod(row.index, root.cells-per-row));
-                y: floor(row.index / root.cells-per-row) * root.cell-h + 4px;
-                width: root.item-w;
-                height: root.cell-h - 8px;
+                x: root.item-x(row.index);
+                y: root.item-y(row.index);
+                width: root.item-w-of(row.index);
+                height: root.item-h-of(row.index);
                 // 小图标的名称浮层会伸出格子；z 只在同一父级里排序，所以要把
                 // 「整个格子」抬到邻居之上，浮层才不会被邻格盖住。
                 // 三档而不是两档：多选时左右邻格也是 selected，如果都算 10 就按
@@ -1984,7 +2126,7 @@ export component FileList inherits Rectangle {
                         // 核心修复：视口Y = 行的内容绝对Y + 鼠标在行内偏移 + 滚动偏移(加上负值) + 表头高度。
                         // flick.content-y 是负值（向下滚动为负），加它即把内容坐标折算回视口坐标。
                         let header-h = root.view-mode == "details" ? 30px : 0px;
-                        let viewport_y = floor(row.index / root.cells-per-row) * root.cell-h + 4px + self.mouse-y + flick.content-y + header-h;
+                        let viewport_y = root.item-y(row.index) + self.mouse-y + flick.content-y + header-h;
                         // 「单选后再点文件名重命名」在图标视图也生效：按落点判定是否点在名称区
                         // —— 中/大/超大图标竖排（缩略图在上、名在下）：y 越过缩略图高度即名称区；
                         // 小图标横排（图标左、名右）：x 越过 50px 即名称区。
@@ -2009,16 +2151,84 @@ export component FileList inherits Rectangle {
                         // 名字右半边点了没反应（实测宽度见 name-measure-small）。
                         let small_name_w = min(name-measure-small.preferred-width,
                             max(0px, self.width - 58px));
-                        let on_name = is_small
+                        let on_name = root.is-columns-view
+                            ? self.mouse-x >= 26px
+                            : is_small
                             ? self.mouse-x >= 50px
                                 && self.mouse-x <= 54px + small_name_w + 6px
                             : (rel-y >= 0px
                                 && rel-y <= min(root.name-h, row.name-line-ws.length * root.line-h) + 1px
                                 && abs(self.mouse-x - self.width / 2) <= line-w / 2 + 2px);
                         root.row-pointer-event(row.index, event,
-                            root.cell-x(Math.mod(row.index, root.cells-per-row)) + self.mouse-x,
-                            viewport_y, on_name);
+                            root.item-x(row.index) + self.mouse-x, viewport_y, on_name);
                         return EventResult.accept;
+                    }
+                }
+
+                // 多列：图标左 + 名称右，单行条目（名称超宽按字符省略）。
+                // 用绝对定位而不是 HorizontalLayout：重命名时名称元素被隐藏，
+                // 布局里只剩图标，`alignment: center` 会把图标推到格子中间（看起来
+                // 就是「一进重命名图标往右跳」）。绝对定位下图标永远钉在左边。
+                if (root.is-columns-view) : Rectangle {
+                    x: 4px;
+                    width: parent.width - 8px;
+                    height: parent.height;
+                    background: transparent;
+
+                    Rectangle {
+                        x: 4px;
+                        y: (parent.height - 16px) / 2;
+                        width: 16px;
+                        height: 16px;
+                        border-radius: 3px;
+                        background: transparent;
+
+                        if (row.thumb.width > 0) : Image {
+                            width: 100%;
+                            height: 100%;
+                            source: row.thumb;
+                            image-fit: contain;
+                        }
+                        if (row.thumb.width <= 0) : Rectangle {
+                            width: 100%;
+                            height: 100%;
+                            border-radius: 3px;
+                            background: row.icon-color.transparentize(row.is-dir ? 0.82 : 0.84);
+
+                            Text {
+                                text: row.icon-text;
+                                color: row.icon-color;
+                                font-size: 8px;
+                                font-weight: 700;
+                                font-family: Theme.mono-font-family;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                width: 100%;
+                                height: 100%;
+                            }
+                        }
+                    }
+
+                    if (root.rename-path != row.path && row.name-parts.length > 0) : HighlightName {
+                        x: root.name-left - 4px;
+                        y: 0px;
+                        width: parent.width - (root.name-left - 4px);
+                        height: parent.height;
+                        parts: row.name-parts;
+                        font-size: 11.5px;
+                        is-dir: row.is-dir;
+                    }
+                    if (root.rename-path != row.path && row.name-parts.length == 0) : Text {
+                        x: root.name-left - 4px;
+                        y: 0px;
+                        width: parent.width - (root.name-left - 4px);
+                        height: parent.height;
+                        text: row.name;
+                        color: Theme.text-primary;
+                        font-size: 11.5px;
+                        font-weight: row.is-dir ? 500 : 400;
+                        vertical-alignment: center;
+                        overflow: elide;
                     }
                 }
 
@@ -2102,7 +2312,7 @@ export component FileList inherits Rectangle {
                 //   · 浮层宽度 = min(完整名宽 + 内边距, 整行宽)，随文本伸展/收缩。
                 // 用格子层级而不是布局层级，才能突破格子宽度盖住左右邻居；
                 // 格子自身的 z 已在上面提升，因此负 x 的部分也在邻居之上。
-                if (root.view-mode == "icons-small"
+                if ((root.view-mode == "icons-small" || root.is-columns-view)
                     && !(root.rename-path == row.path && root.rename-fixed-active)
                     && (root.rename-path == row.path
                         || (!root.is-selecting
@@ -2113,27 +2323,28 @@ export component FileList inherits Rectangle {
                             // 行内名称文本框宽 = parent.width - 50px，用它做实测比较，
                             // 估算值只当兜底（任一成立就弹）。
                             && (row.name-truncated
-                                || name-measure-small.preferred-width > parent.width - 50px)))) : Rectangle {
+                                || name-measure-small.preferred-width > parent.width - root.name-left)))) : Rectangle {
                     // 本格子左上角相对「整行」的可用区间：
                     //   row-left 可为负（列表最左边在本格子左侧时），
                     //   row-right 是格子左边到列表右边界的距离。
-                    property <length> row-left: 4px - root.cell-x(Math.mod(row.index, root.cells-per-row));
+                    property <length> row-left: 4px - root.item-x(row.index);
                     property <length> row-right: max(120px,
-                        root.overlay-right-x - root.cell-x(Math.mod(row.index, root.cells-per-row)));
+                        root.overlay-right-x - root.item-x(row.index));
                     property <length> full-row-w: max(80px, self.row-right - self.row-left);
                     property <length> wanted: (root.rename-path == row.path)
                         ? max(60px, rename-measure-small.preferred-width + 18px)
                         : max(60px, name-measure-small.preferred-width + 16px);
                     // 上限改成整行宽（原来是 row-right-4px，等于禁止左伸展）。
                     property <length> box-w: min(self.wanted, self.full-row-w);
-                    property <length> box-x: (50px + self.box-w <= self.row-right)
-                        ? 50px
+                    property <length> box-x: (root.name-left + self.box-w <= self.row-right)
+                        ? root.name-left
                         : max(self.row-left, self.row-right - self.box-w);
 
                     x: self.box-x;
-                    y: (parent.height - 30px) / 2;
+                    // 多列的行比 30px 矮，浮层跟着行高收一点，上下不出格。
+                    y: (parent.height - min(30px, parent.height + 6px)) / 2;
                     width: self.box-w;
-                    height: 30px;
+                    height: min(30px, parent.height + 6px);
                     z: 20;
                     border-radius: 4px;
                     background: root.rename-path == row.path ? Theme.bg-input : Theme.bg-popup;
@@ -2194,7 +2405,8 @@ export component FileList inherits Rectangle {
                             running: true;
                             triggered => {
                                 self.running = false;
-                                if (root.rename-path == row.path && root.view-mode == "icons-small") {
+                                if (root.rename-path == row.path
+                                    && (root.view-mode == "icons-small" || root.is-columns-view)) {
                                     let keep-y = flick.content-y;
                                     rename-input-icon-small.focus-input();
                                     if (root.rename-text != row.name) {
@@ -2233,7 +2445,7 @@ export component FileList inherits Rectangle {
                 // 用布局时容量行会把自己的真实行高算进去，比预想的略高一点，
                 // Slint 就会从名字那里扣掉几个像素，导致第 3 行被挤成省略号。
                 // 绝对定位后名字区高度是写死的，谁也挤不掉。
-                if (root.view-mode != "icons-small") : Rectangle {
+                if (root.view-mode != "icons-small" && !root.is-columns-view) : Rectangle {
                     x: 4px;
                     y: 4px;
                     width: parent.width - 8px;
@@ -2360,15 +2572,17 @@ export component FileList inherits Rectangle {
                 && root.path-tip-text != "") : Rectangle {
                 property <int> pt-col: Math.mod(max(0, root.path-tip-row), max(1, root.cells-per-row));
                 property <int> pt-row: floor(max(0, root.path-tip-row) / max(1, root.cells-per-row));
-                property <length> cell-top: self.pt-row * root.cell-h;
-                property <length> cell-bottom: self.cell-top + root.cell-h;
+                property <length> cell-top: root.item-y(root.path-tip-row);
+                property <length> cell-bottom: self.cell-top
+                    + (root.is-columns-view ? root.col-row-h : root.cell-h);
                 property <length> vp-top: -flick.content-y;
                 property <length> vp-bottom: flick.height - flick.content-y;
                 // 宽度：贴着文字走（自然宽 + 左右内边距），不设下限 —— 短路径
                 // 撑到固定宽度只会在右侧留一大片空白。最长到可视区边缘（两端各留 4px）。
                 property <length> box-w: min(flick.width - 8px,
                     path-tip-measure.preferred-width + 20px);
-                property <length> want-x: root.cell-x(self.pt-col) + (root.cell-w - self.box-w) / 2;
+                property <length> want-x: root.item-x(root.path-tip-row)
+                    + (root.item-w-of(root.path-tip-row) - self.box-w) / 2;
                 // 换行后自然高度（上下各 5px 内边距）。
                 height: path-tip-body.preferred-height + 10px;
                 // ---- 与名称浮层（多行完整文件名）排在一起 ----
@@ -2403,7 +2617,12 @@ export component FileList inherits Rectangle {
                     && self.above-y >= self.vp-top;
                 property <length> want-y: self.flip-up ? self.above-y : self.below-y;
 
-                x: max(4px, min(self.want-x, flick.width - 4px - self.box-w));
+                // 横向边界必须用**内容坐标**里的可视区：左边界是 -content-x，
+                // 不是 0。多列视图横向滚到右边后 content-x 是负数，还按 0 夹
+                // 的话浮层会被硬拽到左边（表现为「滚右以后浮层偏到左侧」）。
+                property <length> vp-left: -flick.content-x;
+                x: max(self.vp-left + 4px,
+                    min(self.want-x, self.vp-left + flick.width - 4px - self.box-w));
                 // 两头都装不下时贴在视口里，绝不跑到列表外面。
                 y: max(self.vp-top + 2px,
                     min(self.want-y, self.vp-bottom - self.height - 2px));
@@ -2449,7 +2668,10 @@ export component FileList inherits Rectangle {
     // 右边让开竖向滚动条占的（边距 + 8px 宽度），保持 2px 间隙。
     width: parent.width - (scrollbar.visible ? (root.edge-inset + 8px) : 0px) - 4px;
     height: 8px;
-    visible: !root.is-icons-view && flick.content-width > flick.width + 1px;
+    // 多列视图会横向长出列来：它虽然是「图标系」，也必须放出横向滚动条，
+    // 否则右边的列没法滚到。
+    visible: (!root.is-icons-view || root.is-columns-view)
+        && flick.content-width > flick.width + 1px;
 
         property <length> track-w: self.width;
         property <length> thumb-w: max(32px, min(self.track-w, self.track-w * flick.width / max(flick.content-width, 1px)));

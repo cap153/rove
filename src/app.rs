@@ -1016,6 +1016,25 @@ fn user_sid() -> Option<&'static str> {
 ///
 /// 盘符根读不到几乎只有一个原因：盘刚被弹出 / 拔出，和「目录读失败」不是一类事，
 /// 不该按故障报 L0。
+/// 多列视图的列间留白（也留出「从空白起手框选」的地方）。
+const COL_GAP: f32 = 15.0;
+/// 第一列距左边界的留白：左边同样要能起手框选。
+const COL_PAD_X: f32 = 15.0;
+/// 图标列宽（16px 图标 + 间距）/ 名称右侧内边距。
+///
+/// 列宽下限只留「图标 + 一点点字」：要的是**贴着最长文件名**走，名字短列就窄
+/// （以前下限 160px，短名字的列也硬撑到 160，看上去列宽比名字宽一大截）。
+const COL_MIN_W: f32 = 56.0;
+const COL_ICON_W: f32 = 24.0;
+/// 名称右侧内边距。`est_name_w` 是估算，实测常宽 2–3 px，所以留 4px 余量
+/// （再多就会让「名字结尾 → 下一列图标」这段看着比列间 15px 宽一截）。
+const COL_TEXT_PAD: f32 = 8.0;
+/// 名称文字的左边距（= file_list.slint 里 columns 的 `name-left` − 4）。
+/// Slint 侧名称 `Text` 宽 = 列宽 − 这个值，Rust 判截断必须用同一份预算。
+const COL_NAME_LEFT: f32 = 26.0;
+/// 虚拟化时左右各多渲染的像素，避免快速横向拖动时看到空白列。
+const COL_OVERSCAN_PX: f32 = 320.0;
+
 fn is_drive_root(path: &std::path::Path) -> bool {
     path.parent().is_none() && path.as_os_str().to_string_lossy().len() <= 3
 }
@@ -1315,6 +1334,24 @@ pub struct App {
     ///
     /// 只按这两项节流：截断行数会随滚动来回抖，带上它等于每个滚动档都写一行。
     tip_log_sig: Option<(String, usize)>,
+    /// 视口高度变化（拖窗口 / 最大化）被推迟的刷新。
+    ///
+    /// Slint 在 `changed view-height` 里同步回调我们；而这个高度变化常常正是
+    /// **我们自己的刷新**引起的（推列布局 → 内容宽变 → 视口高变）。此时
+    /// `borrow_mut()` 会撞上外层借出（日志里的 `RefCell already borrowed`
+    /// panic）。所以标志放在 Rc<Cell> 里：回调只用 try_borrow_mut，抢不到就
+    /// 记一笔，由 40ms 轮询补跑。
+    size_refresh_pending: Rc<std::cell::Cell<bool>>,
+    /// Slint 侧上报的真实视口高/宽（回调参数，每栏一份）。
+    /// `get_list_height()` / `get_view_width()` / `get_scroll_x_out()` 这几个
+    /// getter 实测**根本不更新**（窗口改了、滚动条滚了，Rust 读到的还是旧值），
+    /// 所以凡是几何都优先用回调带过来的数，读不到才退回 getter。
+    reported_view: Rc<std::cell::Cell<[(f32, f32); 2]>>,
+    /// 每栏当前的横向滚动量（来自 `column-window-changed` 的参数，正数 = 向右）。
+    live_scroll_x: [f32; 2],
+    /// 多列布局诊断（ROVE_LOG=1 可观测，验收「末列右侧空一截」用）。
+    /// 键为「视图 / 总数 / 行数 / 列数 / 末列右边界 / 视口宽」，变了才打一条。
+    collay_sig: [Option<String>; 2],
     /// 缩略图诊断（ROVE_LOG=1 可观测）：视图 / 分栏签名，变了才重新打印一轮。
     ///
     /// 签名里不含 `first` / `count`：它们随滚动每档都变，带上就等于滚动刷屏。
@@ -1457,6 +1494,33 @@ pub struct App {
     /// 切换视图时，暂存待恢复的“逻辑条目索引”，等布局更新后再换算成像素。
     /// （视图切换会改变 cell 布局，旧像素偏移无法直接复用，必须先换回条目序号。）
     pending_scroll_index: Option<usize>,
+    /// 自动化测试用：`ROVE_PROBE_SCROLL_Y` / `ROVE_PROBE_SCROLL_X` 指定的初始
+    /// 滚动位置，列表一就位就应用一次然后清空。
+    ///
+    /// 合成滚轮/按键在无人值守的探针里并不可靠（窗口没真正前台时事件会掉），
+    /// 所以「先滚到某个位置」这件事直接由进程自己完成，测试只需切视图看结果。
+    probe_scroll: Option<(Option<f32>, Option<f32>)>,
+    /// 探针：列表就位后自动开一次分屏（`ROVE_PROBE_SPLIT=1`），验收「开分屏后
+    /// 两栏列宽各按自己那一半重算」。
+    probe_split: bool,
+    /// 探针窗口的截止时刻（见 `probe_scroll`）：这之前每次列表空闲都重设一次。
+    probe_deadline: Option<std::time::Instant>,
+    /// 探针应用次数（见 `probe_scroll`）。
+    probe_attempts: u8,
+    /// `[state]` 诊断日志的节流签名（视图 / y / x）。
+    state_log_sig: Option<String>,
+    /// 待恢复的横向滚动位置（每栏一份），等列宽表推下去之后再推给 Slint。
+    ///
+    /// 只在列视图有意义：别的视图 content-width 不到一屏，推了也会被夹回 0。
+    /// 「搜索页 → 后退回目录页」以前只恢复竖向，横向就丢了（用户实测）。
+    pending_scroll_x: [Option<f32>; 2],
+    /// 切视图时待恢复的**精确**滚动位置 `(scroll_x, scroll_y)`：该视图上次离开
+    /// 时记下的那份（见 `PaneState::view_scroll_memo`）。
+    ///
+    /// 和 `pending_scroll_index`（换算条目锚点）二选一：记忆里有就用精确值，
+    /// 第一次进这个视图才退回锚点换算 —— 经过多列往返时，锚点只能落到
+    /// 「某一列的行首」，竖直位置会看起来像回到顶部。
+    pending_view_scroll: Option<(f32, f32)>,
     /// 重命名期间的“真滚动锁”：(pane0 位置, pane1 位置, 失效时刻)。
     /// Slint 在焦点元素获得焦点时会自动把它滚进视野（window.rs:1531
     /// `item.try_scroll_into_visible()`，无 API 可关），表现为“开始重命名滚动条
@@ -1775,6 +1839,10 @@ impl App {
             overlay_hovered: [false, false],
             cell_hovered: [-1, -1],
             tip_log_sig: None,
+            collay_sig: [None, None],
+            size_refresh_pending: Rc::new(std::cell::Cell::new(false)),
+            reported_view: Rc::new(std::cell::Cell::new([(0.0, 0.0); 2])),
+            live_scroll_x: [0.0, 0.0],
             thumb_diag_sig: None,
             thumb_diag_left: 0,
             thumb_diag_got: 0,
@@ -1864,6 +1932,25 @@ impl App {
             window_pending_show: false,
             geom_retries: 0,
             pending_scroll_index: None,
+            pending_view_scroll: None,
+            pending_scroll_x: [None, None],
+            state_log_sig: None,
+            probe_attempts: 0,
+            probe_split: std::env::var("ROVE_PROBE_SPLIT").is_ok(),
+            probe_deadline: None,
+            probe_scroll: {
+                let y = std::env::var("ROVE_PROBE_SCROLL_Y")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f32>().ok());
+                let x = std::env::var("ROVE_PROBE_SCROLL_X")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f32>().ok());
+                if y.is_some() || x.is_some() {
+                    Some((y, x))
+                } else {
+                    None
+                }
+            },
             rename_scroll_guard: None,
             rename_pin: None,
             scroll_to_paths: Vec::new(),
@@ -3119,12 +3206,14 @@ impl App {
                 is_restore = true;
             }
 
-            let (scroll0, is_split, scroll1) = {
+            let (scroll0, is_split, scroll1, scroll_x0, scroll_x1) = {
                 let tab = &self.state.tabs[tab_index];
                 (
                     tab.panes.first().map(|p| p.scroll_y).unwrap_or(0.0),
                     tab.is_split,
                     tab.panes.get(1).map(|p| p.scroll_y).unwrap_or(0.0),
+                    tab.panes.first().map(|p| p.scroll_x).unwrap_or(0.0),
+                    tab.panes.get(1).map(|p| p.scroll_x).unwrap_or(0.0),
                 )
             };
 
@@ -3134,11 +3223,19 @@ impl App {
                     result.pane,
                     if result.pane == 0 { scroll0 } else { scroll1 }
                 );
-                push_scroll(&self.ui, result.pane, if result.pane == 0 { scroll0 } else { scroll1 });
+                let (sy, sx) = if result.pane == 0 {
+                    (scroll0, scroll_x0)
+                } else {
+                    (scroll1, scroll_x1)
+                };
+                push_scroll(&self.ui, result.pane, sy);
+                push_scroll_x(&self.ui, result.pane, sx);
             } else {
                 push_scroll(&self.ui, 0, scroll0);
+                push_scroll_x(&self.ui, 0, scroll_x0);
                 if is_split {
                     push_scroll(&self.ui, 1, scroll1);
+                    push_scroll_x(&self.ui, 1, scroll_x1);
                 }
             }
 
@@ -4204,6 +4301,12 @@ fn push_scroll(ui: &MainWindow, pane: usize, scroll_y: f32) {
         crate::logv!("[push] 重命名期间推滚动 pane={} -> {:.1}", pane, scroll_y.max(0.0));
     }
     ui.invoke_set_file_scroll_y(pane as i32, scroll_y.max(0.0));
+}
+
+/// 把多列视图的横向滚动位置推回 UI（与 `push_scroll` 对称）。
+fn push_scroll_x(ui: &MainWindow, pane: usize, scroll_x: f32) {
+    crate::logv!("[scrollx] push pane={pane} x={:.1}", scroll_x.max(0.0));
+    ui.invoke_set_file_scroll_x(pane as i32, scroll_x.max(0.0));
 }
 
 /// 启动目录列举工作线程。
@@ -5569,7 +5672,6 @@ mod tests {
         assert!(!drag_ready_from_glide(5.0 * 5.0, Duration::from_millis(300)));
     }
 
-    #[test]
     /// 整块磁盘（`D:\`）算盘符根，盘上的普通目录不算 —— 拖放拦截只看前者。
     #[test]
     fn drive_root_is_only_the_letter_root() {
@@ -6011,9 +6113,10 @@ impl App {
     /// Ctrl+滚轮切换视图。向上依次：详细信息 → 列表 → 小图标 → 中等图标
     /// → 大图标 → 超大图标；向下反过来；到达两端停住，不循环。
     fn cycle_view_mode(&mut self, up: bool) {
-        const ORDER: [&str; 6] = [
+        const ORDER: [&str; 7] = [
             "details",
             "list",
+            "columns",
             "icons-small",
             "icons-medium",
             "icons-large",
@@ -6053,17 +6156,59 @@ impl App {
             return;
         }
 
-        // 1. 记录当前视口顶部是第几个条目（index）：视图切换会改变 cell 布局，
-        //    旧的像素偏移不能直接复用到新视图，必须先换回逻辑条目序号。
-        //    行高统一从 UI 读（图标视图的行高按字体行高算出来，不再在 Rust 写死）。
-        let old_row_h = self.ui.get_row_height_out() as f32;
-        let old_cells = self.ui.get_cells_per_row().max(1) as usize;
-        let scroll_y = self.state.active().active().scroll_y;
-        let first_row = (scroll_y / old_row_h).floor();
-        let first_index = (first_row * old_cells as f32) as usize;
+        let pane_index = self.state.active().active_pane;
+
+        // 0. 把**离开的这个视图**的精确位置存进该栏的记忆。
+        //    多列视图记横向、其余记竖向，两个都记（切回来时各取所需）。
+        {
+            let live_x = self.live_scroll_x[pane_index.min(1)];
+            let pane = &self.state.active().panes[pane_index];
+            let x = if live_x > 0.5 {
+                live_x
+            } else {
+                pane.scroll_x.max(0.0)
+            };
+            let y = pane.scroll_y.max(0.0);
+            let old_mode = self.pane_view_mode(pane_index);
+            if let Some(p) = self.state.active_mut().panes.get_mut(pane_index) {
+                match p.view_scroll_memo.iter_mut().find(|(m, _, _)| *m == old_mode) {
+                    Some(slot) => {
+                        slot.1 = x;
+                        slot.2 = y;
+                    }
+                    None => p.view_scroll_memo.push((old_mode, x, y)),
+                }
+            }
+            logv!("[view] save pane={pane_index} mode={} x={x:.0} y={y:.0}", self.pane_view_mode(pane_index));
+        }
+
+        // 1. 目标视图有记忆 → 直接用精确像素；没有 → 换回条目锚点。
+        let remembered = {
+            let pane = &self.state.active().panes[pane_index];
+            pane.view_scroll_memo
+                .iter()
+                .find(|(m, _, _)| m == mode)
+                .map(|(_, x, y)| (*x, *y))
+        };
+        let first_index = if remembered.is_some() {
+            0
+        } else {
+            self.scroll_anchor_index(pane_index)
+        };
+        logv!(
+            "[view] anchor pane={pane_index} index={first_index} remembered={:?}",
+            remembered
+        );
+        self.pending_view_scroll = remembered;
 
         // 2. 记录到待定状态，交给 refresh_visible_rows 去换算成新像素位置。
-        self.pending_scroll_index = Some(first_index);
+        //    精确记忆和锚点换算**只能二选一**：两条都留时，锚点那条后跑，
+        //    会把精确位置又盖回「行首」（等于回到顶部）。
+        self.pending_scroll_index = if remembered.is_some() {
+            None
+        } else {
+            Some(first_index)
+        };
 
         // 3. 更新视图（注意：不再这里清 scroll_y / 滚到顶部）。
         //    `apply_view_mode` 自己负责收尾（清几何缓存 + 重刷行模型 + 表头），
@@ -7657,6 +7802,9 @@ impl App {
             "icons-xl" => 132.0,
             "icons-large" => 88.0,
             "icons-medium" => 60.0,
+            // 多列是 16px 的列表图标：按 16 取，系统图标/小缩略图都够用，
+            // 目录再大也只取「可视列窗口」那一屏。
+            "columns" => 16.0,
             _ => crate::ops::thumbs::THUMB_SIZE as f32,
         };
         (logical_size * scale).ceil() as u32
@@ -7675,6 +7823,7 @@ impl App {
             "icons-xl" => 132.0,
             "icons-large" => 88.0,
             "icons-medium" => 60.0,
+            "columns" => 16.0,
             _ => crate::ops::thumbs::THUMB_SIZE as f32,
         };
 
@@ -7998,7 +8147,16 @@ impl App {
     ///
     /// 某一栏的视口几何。行高/每行列数按该栏自己的视图取。
     fn view_metrics_for(&self, pane: usize) -> (f32, usize, f32, usize) {
-        let raw_h = self.ui.get_list_height();
+        // 高度也要用 Slint 上报值：`get_list_height()` 实测不跟窗口变化。
+        let reported_h = {
+            let r = self.reported_view.get();
+            r[if pane == 1 { 1 } else { 0 }].0
+        };
+        let raw_h = if reported_h > 1.0 {
+            reported_h
+        } else {
+            self.ui.get_list_height()
+        };
         let list_height = if raw_h > 1.0 { raw_h } else { 600.0 };
         let (cells, row_h) = if pane == 1 {
             (
@@ -8016,17 +8174,248 @@ impl App {
         (list_height, cells, row_h, rows_visible)
     }
 
+    /// 多列视图一列里的行数（视口高度 / 单行高）。
+    ///
+    /// **这里算、算完下发**，Slint 只用不自己算。以前是 Slint 按
+    /// `flick.height / col-row-h` 算、Rust 再读回来定列布局：两边只要差一帧
+    /// （窗口缩放 / 切视图 / 目录刚加载）就会各用各的行数，条目被画到
+    /// 「另一列」的位置上 —— 表现就是滚到右边只剩一两列内容、旁边全空，
+    /// 滚动条却还没到底（用户实测报告过）。
+    fn columns_rows_per_col(&self, pane_index: usize) -> usize {
+        // 高度取**本栏**的（`view_metrics_for` 里已经按栏优先用 Slint 上报值）：
+        // 分屏两栏虽然等高，但用单值 `view_h` 会在「另一栏还没上报」时错用旧高度。
+        let raw_h = self.view_metrics_for(pane_index).0;
+        let h = if raw_h > 1.0 { raw_h } else { 600.0 };
+        let rows = ((h - 2.0) / self.col_row_h(pane_index)).floor();
+        let rows = rows.max(1.0) as usize;
+        if pane_index == 1 {
+            self.ui.set_rows_per_col_out_right(rows as i32);
+        } else {
+            self.ui.set_rows_per_col_out(rows as i32);
+        }
+        rows
+    }
+
+    /// 多列视图的单行高（Slint 按字体行高算好，Rust 命中测试同源）。
+    fn col_row_h(&self, pane_index: usize) -> f32 {
+        let h = if pane_index == 1 {
+            self.ui.get_col_row_h_out_right()
+        } else {
+            self.ui.get_col_row_h_out()
+        };
+        (h as f32).max(8.0)
+    }
+
+    /// 某栏这一刻的条目几何：一次读好，循环里只查表。
+    ///
+    /// 多列视图列宽不等，只能拿 Rust 算好的列边界表；其余视图沿用 `RubberGeom`
+    /// （图标网格 / 列表）。**不要**在循环里反复调 `columns_layout`：那是 O(n²)。
+    fn item_geom(&self, pane_index: usize) -> ItemGeom {
+        if let Some((xs, ws, rows)) = self.columns_layout(pane_index) {
+            ItemGeom::Columns {
+                xs,
+                ws,
+                rows: rows.max(1),
+                row_h: self.col_row_h(pane_index),
+            }
+        } else {
+            ItemGeom::Grid(RubberGeom::read(&self.ui, pane_index == 1))
+        }
+    }
+
+    /// 多列视图的命中测试：列宽不等，只能按列边界表逐列查（Slint 里没有循环）。
+    fn columns_hit(&self, pane_index: usize, x: f32, y: f32) -> i32 {
+        let Some((xs, ws, rows)) = self.columns_layout(pane_index) else {
+            return -1;
+        };
+        let total = self
+            .state
+            .active()
+            .panes
+            .get(pane_index)
+            .map(|p| p.display.len())
+            .unwrap_or(0);
+        if y < 0.0 || rows == 0 {
+            return -1;
+        }
+        let Some(col) = xs
+            .iter()
+            .zip(ws.iter())
+            .position(|(cx, cw)| x >= *cx && x < cx + cw)
+        else {
+            return -1;
+        };
+        let r = (y / self.col_row_h(pane_index)).floor() as isize;
+        if r < 0 || r as usize >= rows {
+            return -1;
+        }
+        let idx = col * rows + r as usize;
+        if idx < total {
+            idx as i32
+        } else {
+            -1
+        }
+    }
+
+    /// 多列视图的文件区宽度（逻辑像素）与横向滚动量（正数 = 已向右滚）。
+    fn columns_viewport(&self, pane_index: usize) -> (f32, f32) {
+        // 视口宽：优先 Rust 存下的上报值，再退回 UI getter（getter 可能是旧值，
+        // 但它至少不会比 0 更糟 —— 视口宽为 0 时列布局会全部塌到上一轮的位置）。
+        let reported_w = {
+            let r = self.reported_view.get();
+            let (_, w) = r[if pane_index == 1 { 1 } else { 0 }];
+            if w > 1.0 {
+                w
+            } else {
+                0.0
+            }
+        };
+        let width = if pane_index == 1 {
+            if reported_w > 1.0 {
+                reported_w
+            } else {
+                self.ui.get_view_width_right() as f32
+            }
+        } else if reported_w > 1.0 {
+            reported_w
+        } else {
+            self.ui.get_view_width() as f32
+        };
+        // 横向滚动量：只能用回调参数（getter 永远返回旧值，等于「窗口永远按
+        // 第 0 列算」→ 滚到右边整屏空白、只有右边留一片背景）。
+        let x = self.live_scroll_x[if pane_index == 1 { 1 } else { 0 }];
+        (width, x.max(0.0))
+    }
+
+    /// 多列视图的列布局：每列宽 = 该列最长名称 + 图标 + 内边距，
+    /// 上限 = 文件区宽度的 **2/3**（名字再长也不让一列吃掉整个面板）。
+    ///
+    /// 返回 `(每列左边界, 每列宽, 每列行数)`。列是列优先的连续区间，
+    /// 所以第 c 列覆盖条目 `c*rows .. (c+1)*rows`。
+    fn columns_layout(&self, pane_index: usize) -> Option<(Vec<f32>, Vec<f32>, usize)> {
+        if self.pane_view_mode(pane_index) != "columns" {
+            return None;
+        }
+        let pane = self.state.active().panes.get(pane_index)?;
+        let total = pane.display.len();
+        if total == 0 {
+            return Some((Vec::new(), Vec::new(), 1));
+        }
+        let rows = self.columns_rows_per_col(pane_index).max(1);
+        let (pane_w, _) = self.columns_viewport(pane_index);
+        // 上限 2/3：再宽也留出横向滚动 + 框选的空间。下限仍给 160。
+        let cap = (pane_w * 2.0 / 3.0).max(COL_MIN_W);
+        let cols = total.div_ceil(rows);
+        let mut xs = Vec::with_capacity(cols);
+        let mut ws = Vec::with_capacity(cols);
+        let mut x = COL_PAD_X;
+        let mut w = COL_MIN_W;
+        for c in 0..cols {
+            if c > 0 {
+                x += w + COL_GAP;
+            }
+            let start = c * rows;
+            let end = ((c + 1) * rows).min(total);
+            let mut max_w = 0.0f32;
+            for di in start..end {
+                if let Some(e) = pane.display_entry(di) {
+                    // ×1.05 + 2：`est_name_w` 是字符宽估算（实测常偏窄 1–3px），
+                    // 按它定列宽会让 Slint 的 elide 把名字结尾啃掉一小截，所以给
+                    // 内容宽留 5% + 2px 的余量（列宽仍由内容决定，只是不贴边）。
+                    let w = est_name_w(&e.name) * 1.05 + 2.0;
+                    if w > max_w {
+                        max_w = w;
+                    }
+                }
+            }
+            w = (COL_ICON_W + max_w + COL_TEXT_PAD).clamp(COL_MIN_W, cap);
+            xs.push(x);
+            ws.push(w);
+        }
+        Some((xs, ws, rows))
+    }
+
+    /// 多列视图的渲染窗口：**按列**虚拟化。
+    ///
+    /// 列优先排列下，一列就是一段连续的条目区间（`col * rows-per-col ..`），
+    /// 所以「看得见哪几列」等价于「渲染哪一段连续索引」—— 和图标网格的
+    /// 「窗口是一段连续索引」前提一致，直接复用现有的行模型增量机制。
+    /// 别的视图原样返回 `pane_view_range` 的结果。
+    fn columns_window_for(
+        &self,
+        pane_index: usize,
+        total: usize,
+        window: (usize, usize),
+    ) -> (usize, usize) {
+        if self.pane_view_mode(pane_index) != "columns" || total == 0 {
+            return window;
+        }
+        let Some((xs, ws, rows)) = self.columns_layout(pane_index) else {
+            return window;
+        };
+        if xs.is_empty() {
+            return window;
+        }
+        let (pane_w, scroll_x) = self.columns_viewport(pane_index);
+        let left = scroll_x.max(0.0) - COL_OVERSCAN_PX;
+        let right = scroll_x.max(0.0) + pane_w.max(1.0) + COL_OVERSCAN_PX;
+        // 列宽不等，所以「哪几列可见」只能按各自的 x 区间查，不能整除。
+        let first_col = xs
+            .iter()
+            .zip(ws.iter())
+            .position(|(x, w)| x + w > left)
+            .unwrap_or(0);
+        let mut last_col = first_col;
+        while last_col + 1 < xs.len() && xs[last_col + 1] < right {
+            last_col += 1;
+        }
+        let first = (first_col * rows).min(total.saturating_sub(1));
+        let count = ((last_col + 1 - first_col) * rows)
+            .min(total.saturating_sub(first))
+            .max(1);
+        (first, count)
+    }
+
+    /// 某栏视口左上角对应的**条目下标**（跨视图换算滚动位置用）。
+    ///
+    /// 两种视图的滚动轴不一样：列视图横着滚（`scroll_x` 落在第几列，垂直恒为 0），
+    /// 图标/详细视图竖着滚（`scroll_y / row_h * cells`）。换视图时只能先换回
+    /// 条目下标，再按目标视图折回像素 —— 否则「从列视图切走」按 scroll_y=0 算，
+    /// 就跳回顶部（用户实测报告过）。
+    fn scroll_anchor_index(&self, pane_index: usize) -> usize {
+        let Some(pane) = self.state.active().panes.get(pane_index) else {
+            return 0;
+        };
+        if self.pane_view_mode(pane_index) == "columns" {
+            let Some((xs, _, rows)) = self.columns_layout(pane_index) else {
+                return 0;
+            };
+            let live = self.live_scroll_x[pane_index.min(1)];
+            let x = if live > 0.5 { live } else { pane.scroll_x.max(0.0) };
+            let col = xs.iter().rposition(|&cx| cx <= x + 0.5).unwrap_or(0);
+            col.saturating_mul(rows.max(1))
+        } else {
+            let (_, cells, row_h, _) = self.view_metrics_for(pane_index);
+            let first_row = (pane.scroll_y.max(0.0) / row_h.max(1.0)).floor();
+            (first_row as usize).saturating_mul(cells.max(1))
+        }
+    }
+
     /// 某栏此刻应该渲染的条目窗口 `(first, count)`（与 `refresh_visible_rows` 同源）。
     /// 只用于判断「渲染窗口变了没有」：行是绝对定位的，窗口没变就不必重建整表。
     fn pane_window_now(&self, pane_index: usize) -> Option<(usize, usize)> {
         let (_, cells, row_h, rows_visible) = self.view_metrics_for(pane_index);
         let pane = self.state.active().panes.get(pane_index)?;
-        Some(pane_view_range(
+        Some(self.columns_window_for(
+            pane_index,
             pane.display.len(),
-            cells,
-            row_h,
-            rows_visible,
-            pane.scroll_y.max(0.0),
+            pane_view_range(
+                pane.display.len(),
+                cells,
+                row_h,
+                rows_visible,
+                pane.scroll_y.max(0.0),
+            ),
         ))
     }
 
@@ -8064,6 +8453,27 @@ impl App {
         // 核心修复：若是切换视图触发的刷新，且拿到了待恢复的条目索引，则换算成
         // 新的像素位置。必须放在下方的 clamp 块“之前”——否则残留的旧像素大偏移
         // 会先被 clamp 到内容底部，再恢复就已经晚了。
+        let mut col_scroll_targets: [Option<usize>; 2] = [None, None];
+        // 精确位置（该视图上次离开时的像素）：两栏各自落到自己的坐标上。
+        let mut col_scroll_px: [Option<f32>; 2] = [None, None];
+        if let Some((ex, ey)) = self.pending_view_scroll.take() {
+            let pane_count = self.state.active().panes.len();
+            for idx in 0..pane_count.min(2) {
+                if self.pane_view_mode(idx) == "columns" {
+                    self.state.active_mut().panes[idx].scroll_y = 0.0;
+                    push_scroll(&self.ui, idx, 0.0);
+                    col_scroll_px[idx] = Some(ex.max(0.0));
+                } else {
+                    let target = ey.max(0.0);
+                    self.state.active_mut().panes[idx].scroll_y = target;
+                    self.state.active_mut().panes[idx].scroll_x = 0.0;
+                    self.live_scroll_x[idx] = 0.0;
+                    push_scroll_x(&self.ui, idx, 0.0);
+                    push_scroll(&self.ui, idx, target);
+                    logv!("[view] restore-y pane={idx} exact y={target:.0}");
+                }
+            }
+        }
         if let Some(first_index) = self.pending_scroll_index.take() {
             // 两栏格子可能不同：各自按自己的行高换算，否则切视图后另一半会偏。
             let pane_count = self.state.active().panes.len();
@@ -8071,10 +8481,25 @@ impl App {
                 if idx >= pane_count {
                     break;
                 }
-                let new_row = first_index / cells;
-                let new_scroll_y = (new_row as f32) * rh;
-                self.state.active_mut().panes[idx].scroll_y = new_scroll_y;
-                push_scroll(&self.ui, idx, new_scroll_y);
+                if self.pane_view_mode(idx) == "columns" {
+                    // 切到列视图：垂直方向恒为 0，横向要等**列宽表推下去**再设 ——
+                    // 否则 content-width 还是旧值，Flickable 会把 scroll_x 夹回 0。
+                    self.state.active_mut().panes[idx].scroll_y = 0.0;
+                    push_scroll(&self.ui, idx, 0.0);
+                    col_scroll_targets[idx] = Some(first_index);
+                } else {
+                    let new_row = first_index / cells.max(1);
+                    let new_scroll_y = (new_row as f32) * rh;
+                    self.state.active_mut().panes[idx].scroll_y = new_scroll_y;
+                    // 离开列视图时横向归零：否则残留的 x 会让新视图「凭空向右偏一截」。
+                    self.state.active_mut().panes[idx].scroll_x = 0.0;
+                    self.live_scroll_x[idx] = 0.0;
+                    push_scroll_x(&self.ui, idx, 0.0);
+                    push_scroll(&self.ui, idx, new_scroll_y);
+                    logv!(
+                        "[view] scroll-y pane={idx} index={first_index} row={new_row} y={new_scroll_y:.0}"
+                    );
+                }
             }
         }
 
@@ -8182,7 +8607,167 @@ impl App {
             )
         };
 
-        let (first0, count0) = pane_view_range(total0, cells_per_row, row_h, rows_visible, scroll0);
+        // 多列视图的列布局（每列宽 = 该列最长名称，上限视口 2/3）：窗口计算与
+        // Slint 侧的定位/宽度都靠这两张表，必须先推下去再算窗口。
+        for pane_index in 0..self.state.active().panes.len().min(2) {
+            if let Some((xs, ws, _)) = self.columns_layout(pane_index) {
+                // 加载中/空目录时列布局为空：**不要**推空表 —— 空表会让
+                // content-width 缩回视口宽，Flickable 随即把横向滚动位置夹成 0，
+                // 于是「滚到右边一刷新就跳回最左」。保留上一轮的列宽表即可。
+                if xs.is_empty() {
+                    continue;
+                }
+                // 下发行数：Slint 侧 item-col/item-row 与列布局从此同源。
+                let rows = self.columns_rows_per_col(pane_index);
+                // 诊断：列布局是「末列右边空一截 / 滚不到底」的唯一真相来源。
+                // 记 Rust 算出来的列数/行数/末列右边界，以及 Slint 那边实际用的
+                // rows-per-col / 视口宽 —— 两边对不上就是空一截的原因。
+                {
+                    let last_x = xs.last().copied().unwrap_or(0.0);
+                    let last_w = ws.last().copied().unwrap_or(0.0);
+                    // 用**生效**的视口宽（Slint 上报值优先）。getter 在缩放/分屏后
+                    // 会一直是旧值，拿它判「宽度变了」等于永远判不出来（列宽也就
+                    // 只在高度变时才重算 —— 用户实测过）。
+                    let view_w = self.columns_viewport(pane_index).0;
+                    let slint_rows = if pane_index == 0 {
+                        self.ui.get_rows_per_col_out()
+                    } else {
+                        self.ui.get_rows_per_col_out_right()
+                    };
+                    let total = total0;
+                    let sig = format!(
+                        "{total}|{rows}|{}|{last_x:.0}+{last_w:.0}|{view_w:.0}|{}",
+                        xs.len(),
+                        self.ui.get_list_height()
+                    );
+                    if self.collay_sig[pane_index].as_ref() != Some(&sig) {
+                        self.collay_sig[pane_index] = Some(sig);
+                        logv!(
+                            "[collay] pane={pane_index} total={total} rust_rows={rows} slint_rows={slint_rows} cols={} last_right={:.0} view_w={view_w} cw={:.0} list_h={:.0} col_row_h={:.1}",
+                            xs.len(),
+                            last_x + last_w + COL_GAP,
+                            last_x + last_w + COL_GAP,
+                            self.view_metrics_for(pane_index).0,
+                            self.col_row_h(pane_index)
+                        );
+                    }
+                }
+                if pane_index == 0 {
+                    self.ui
+                        .set_file_col_xs(ModelRc::new(VecModel::from(xs)));
+                    self.ui
+                        .set_file_col_ws(ModelRc::new(VecModel::from(ws)));
+                } else {
+                    self.ui
+                        .set_file_col_xs_right(ModelRc::new(VecModel::from(xs)));
+                    self.ui
+                        .set_file_col_ws_right(ModelRc::new(VecModel::from(ws)));
+                }
+            }
+        }
+
+        // 切到列视图后补设横向位置：必须等上一段把列宽表推下去，content-width
+        // 才是新值；提前设会被 Flickable 夹回 0（表现就是「切到多列回到最左」）。
+        for idx in 0..self.state.active().panes.len().min(2) {
+            // 横向落位：**只有列视图有意义**，且必须等列宽表非空才落 ——
+            // 加载中 `columns_layout` 会给出空表（宽度 0），这时推下去等于把
+            // 位置夹成 0。空表时保留待办，等下一帧再落。
+            let col_view = self.pane_view_mode(idx) == "columns";
+            let apply_x = |app: &mut App, x: f32, tag: &str| {
+                if !col_view {
+                    return false;
+                }
+                let Some((xs, ws, _)) = app.columns_layout(idx) else {
+                    return false;
+                };
+                if xs.is_empty() {
+                    return false;
+                }
+                let last = xs.last().copied().unwrap_or(0.0)
+                    + ws.last().copied().unwrap_or(0.0)
+                    + COL_GAP;
+                let view_w = app.columns_viewport(idx).0.max(1.0);
+                let x = x.min((last - view_w).max(0.0)).max(0.0);
+                app.state.active_mut().panes[idx].scroll_x = x;
+                app.live_scroll_x[idx] = x;
+                push_scroll_x(&app.ui, idx, x);
+                logv!("[{tag}] restore-x pane={idx} x={x:.0}");
+                true
+            };
+            if let Some(x) = self.pending_scroll_x[idx] {
+                if apply_x(self, x, "nav") || !col_view {
+                    self.pending_scroll_x[idx] = None;
+                }
+            }
+            if let Some(x) = col_scroll_px[idx] {
+                if apply_x(self, x, "view") || !col_view {
+                    col_scroll_px[idx] = None;
+                }
+            }
+
+            let Some(index) = col_scroll_targets[idx].take() else {
+                continue;
+            };
+            let Some((xs, _, rows)) = self.columns_layout(idx) else {
+                continue;
+            };
+            let col = (index / rows.max(1)).min(xs.len().saturating_sub(1));
+            let x = xs.get(col).copied().unwrap_or(0.0);
+            self.state.active_mut().panes[idx].scroll_x = x;
+            self.live_scroll_x[idx] = x;
+            push_scroll_x(&self.ui, idx, x);
+            logv!("[view] columns px pane={idx} col={col} x={x:.0}");
+        }
+
+        if self.probe_split
+            && total0 > 0
+            && !self.state.active().panes.first().is_some_and(|p| p.loading)
+        {
+            self.probe_split = false;
+            if !self.state.active().is_split {
+                logv!("[probe] toggle split");
+                self.toggle_split();
+            }
+        }
+
+        // 探针：列表就位后把视口摆到指定位置。要连续套几次 —— 首帧往往还
+        // 在 `loading`，紧接着的历史/路径记忆恢复会把位置推回 0。
+        if let Some((py, px)) = self.probe_scroll {
+            let idle = !self.state.active().panes.first().is_some_and(|p| p.loading);
+            let now = std::time::Instant::now();
+            if total0 > 0 && idle && self.probe_deadline.is_none() {
+                self.probe_deadline = Some(now + std::time::Duration::from_millis(20000));
+            }
+            let alive = self
+                .probe_deadline
+                .is_some_and(|d| now < d);
+            if total0 > 0 && idle && alive {
+                let pane_index = self.state.active().active_pane.min(1);
+                if let Some(y) = py {
+                    self.state.active_mut().panes[pane_index].scroll_y = y.max(0.0);
+                    push_scroll(&self.ui, pane_index, y.max(0.0));
+                }
+                if let Some(x) = px {
+                    self.state.active_mut().panes[pane_index].scroll_x = x.max(0.0);
+                    self.live_scroll_x[pane_index] = x.max(0.0);
+                    push_scroll_x(&self.ui, pane_index, x.max(0.0));
+                }
+                self.probe_attempts += 1;
+                logv!(
+                    "[probe] scroll y={py:?} x={px:?} applied #{}",
+                    self.probe_attempts
+                );
+                if self.probe_attempts >= 200 {
+                    self.probe_scroll = None;
+                }
+            }
+        }
+
+        let (first0, count0) = self.columns_window_for(
+            0,
+            total0,
+            pane_view_range(total0, cells_per_row, row_h, rows_visible, scroll0),
+        );
 
         // 左栏始终绑定 pane 0
         // 先清空「想要」集合：本轮两个分屏的屏幕内容都进去，最后一起发布。
@@ -8378,7 +8963,11 @@ impl App {
                     (0, 0.0)
                 }
             };
-            let (first1, count1) = pane_view_range(total1, cells1, row_h1, rows_visible1, scroll1);
+            let (first1, count1) = self.columns_window_for(
+                1,
+                total1,
+                pane_view_range(total1, cells1, row_h1, rows_visible1, scroll1),
+            );
             let batch1 =
                 self.build_rows_for_pane(self.state.active_tab, 1, first1, count1, list_height);
             self.ui.set_file_total_right(total1 as i32);
@@ -8898,16 +9487,31 @@ impl App {
             // 被压到 0 宽，overflow:elide 画不出省略号。这里按格宽预算做一次
             // 单行切分，超宽时末段腾位补 `…`（保留命中高亮），与竖排 grid-lines 同源。
             let view_mode = self.pane_view_mode(pane_index);
-            let small_icons = view_mode == "icons-small";
+            // 多列视图和小图标一样是「图标 + 单行名称」，名称预算/高亮分段共用。
+            let small_icons = view_mode == "icons-small" || view_mode == "columns";
             // 名称区真实宽度直接取 UI 导出的值（含自适应压缩结果），
             // 左右分屏各用自己那一栏，避免用下发列宽粗估导致漏判截断。
+            // 多列视图：列宽不等，每行必须按**自己那一列**算名称预算。Slint 导出的
+            // `name-area-w` 只对应 rename-row 所在列（通常是第 0 列），拿它给所有行
+            // 用会让窄列的文件名被误判成截断（搜索结果的深层命中长名字尤其明显）。
+            let col_layout = self.columns_layout(pane_index);
+            let mut name_w_q_cols = 0i32;
+            if let Some((_, ws, _)) = &col_layout {
+                let widest = ws.iter().copied().fold(0.0f32, f32::max);
+                name_w_q_cols = (((widest - COL_NAME_LEFT).max(24.0)) * 2.0).round() as i32;
+            }
             let name_area_w = if pane_index == 0 {
                 self.ui.get_file_name_area_w()
             } else {
                 self.ui.get_file_name_area_w_right()
             } as f32;
             let name_area_w = name_area_w.max(24.0);
-            name_w_q = (name_area_w * 2.0).round() as i32;
+            name_w_q = if name_w_q_cols > 0 {
+                // 多列：估算表按最宽那一列定，避免窄表的量化把宽列算短。
+                name_w_q_cols
+            } else {
+                (name_area_w * 2.0).round() as i32
+            };
             // 小图标视图：HorizontalLayout 里的名称 Text 宽度 = item-w - 58px
             // （导出值已按视图算好，这里只在导出为 0 时退回按格宽估算）。
             let small_name_w = if name_area_w > 24.0 {
@@ -8931,6 +9535,15 @@ impl App {
             let collected: Vec<PreRow> = (first..first + count)
                     .filter_map(|di| {
                         let entry = pane.display_entry(di)?;
+                        // 多列：本行名称的可用宽度 = 自己那一列的宽 − 名称左边距。
+                        let row_name_w = match &col_layout {
+                            Some((_, ws, rows)) => ws
+                                .get(di / (*rows).max(1))
+                                .copied()
+                                .map(|w| (w - COL_NAME_LEFT).max(24.0))
+                                .unwrap_or(small_name_w),
+                            None => small_name_w,
+                        };
                         let selected = pane.selection.contains(&entry.path);
                         let cut = cut.contains(&entry.path);
                         // 完整高亮分段（不截断）：浮层专用，保证搜索态也能显示全名。
@@ -8953,7 +9566,7 @@ impl App {
                         // 用与渲染同源的字符宽度估算（grid_display_lines 的预算规则），
                         // 比 Slint 的 preferred-width 猜阈值可靠：只要**存在截断**就弹浮层。
                         let (budget, max_lines) = if small_icons {
-                            (small_name_w, 1)
+                            (row_name_w, 1)
                         } else if view_mode == "details" || view_mode == "list" {
                             (details_name_w, 1)
                         } else {
@@ -8978,8 +9591,8 @@ impl App {
                         let name_parts = if !small_icons || tip_parts.is_empty() {
                             tip_parts.clone()
                         } else {
-                            // 小图标行内：按格宽预算切成单行、末段补省略号（保留高亮）。
-                            grid_display_lines(&tip_parts, small_name_w, 1)
+                            // 小图标/多列行内：按本行预算切成单行、末段补省略号（保留高亮）。
+                            grid_display_lines(&tip_parts, row_name_w, 1)
                                 .into_iter()
                                 .next()
                                 .unwrap_or_default()
@@ -9213,11 +9826,16 @@ impl App {
             }
         }
         let mut stamps: Vec<RowStamp> = Vec::with_capacity(ordered.len());
+        // 多列视图要真·系统图标（16px）：按可视列窗口取，窗口外的行不取图。
+        let want_thumbs = true;
         let rows: Vec<FileRow> = ordered
             .into_iter()
             .map(|p| {
-                let (thumb, thumb_epoch) =
-                    self.thumb_for(&p.thumb_path, p.modified, p.size, thumb_px);
+                let (thumb, thumb_epoch) = if want_thumbs {
+                    self.thumb_for(&p.thumb_path, p.modified, p.size, thumb_px)
+                } else {
+                    (slint::Image::default(), 0)
+                };
                 // 同一批条目每次重建都会重新格式化一遍（`format_local` 里有
                 // Win32 的时区换算），走记忆表；指纹复用同一份结果，避免第二次格式化。
                 let modified_text = self.time_text(p.modified);
@@ -9336,19 +9954,41 @@ impl App {
 
         // 核心修复：先推送正确的滚动条位置，再刷新列表数据。
         // 否则 Slint 在内容高度重置时先 Clamp（污染），再被我们覆盖。
-        let (scroll0, is_split, scroll1) = {
+        if std::env::var("ROVE_LOG").is_ok() {
+            for pi in 0..self.state.active().panes.len().min(2) {
+                if let Some((xs, ws, rows)) = self.columns_layout(pi) {
+                    let cw = xs.last().copied().unwrap_or(0.0)
+                        + ws.last().copied().unwrap_or(0.0)
+                        + COL_GAP;
+                    crate::logln!(
+                        "[collay] pane={pi} total={} rows={rows} cols={} cw={cw:.0} xs={:?} ws={:?}",
+                        self.state.active().panes.get(pi).map(|p| p.display.len()).unwrap_or(0),
+                        xs.len(),
+                        &xs[..xs.len().min(3)],
+                        &ws[..ws.len().min(3)]
+                    );
+                }
+            }
+        }
+
+        let (scroll0, is_split, scroll1, scroll_x0, scroll_x1) = {
             let tab = self.state.active();
             (
                 tab.panes.first().map(|p| p.scroll_y).unwrap_or(0.0),
                 tab.is_split,
                 tab.panes.get(1).map(|p| p.scroll_y).unwrap_or(0.0),
+                tab.panes.first().map(|p| p.scroll_x).unwrap_or(0.0),
+                tab.panes.get(1).map(|p| p.scroll_x).unwrap_or(0.0),
             )
         };
         push_scroll(&self.ui, 0, scroll0);
+        push_scroll_x(&self.ui, 0, scroll_x0);
         if is_split {
             push_scroll(&self.ui, 1, scroll1);
+            push_scroll_x(&self.ui, 1, scroll_x1);
         } else {
             push_scroll(&self.ui, 1, 0.0);
+            push_scroll_x(&self.ui, 1, 0.0);
         }
 
         // 这里**不**按记忆重新对齐视图：切标签只是换了一屏，两栏并没有重新
@@ -9990,6 +10630,11 @@ fn est_char_w(c: char) -> f32 {
 }
 
 /// 一段（可能拆成多段的）文字的估算像素宽。
+/// 纯名称的宽度估算（多列视图定列宽用，不构造 parts）。
+fn est_name_w(name: &str) -> f32 {
+    name.chars().map(est_char_w).sum()
+}
+
 fn est_text_w(parts: &[(String, bool)]) -> f32 {
     parts
         .iter()
@@ -10646,6 +11291,8 @@ fn visible_row_count(scroll: f32, list_height: f32, row_h: f32) -> usize {
 }
 
 /// 计算某面板的虚拟窗口条目区间（行区间 × cells-per-row）。
+
+
 fn pane_view_range(
     total: usize,
     cells_per_row: usize,
@@ -11175,7 +11822,8 @@ impl App {
             ("icons-large", "大图标"),
             ("icons-medium", "中等图标"),
             ("icons-small", "小图标"),
-            ("list", "列表"),
+            ("columns", "多列"),
+            ("list", "单列"),
             ("details", "详细信息"),
         ]
         .iter()
@@ -15561,6 +16209,8 @@ impl App {
     /// 同上，顺便记下加载完要选中的条目（「在文件夹中显示」）。
     fn navigate_active_reveal(&mut self, path: Option<PathBuf>, select: Option<PathBuf>) {
         logv!("[nav] 导航 → {:?} reveal={:?}", path, select);
+        // 目标变了：上一轮排队待落的横向位置作废，否则会落到新目录上。
+        self.pending_scroll_x = [None, None];
         self.flush_pending_search();
         self.state.active_mut().active_mut().navigate(path);
         self.sync_after_navigate();
@@ -15687,17 +16337,21 @@ impl App {
         // 真正的“跨帧防污染”保护靠 pane.pending_scroll_restore：异步列表未回来、
         // 内容高度被临时置 0 时，Slint 自动 Clamp 触发的 scroll-changed(0) 回调会被
         // on_file_scroll_changed 里的 pending 检查直接忽略，不会把 scroll_y 覆盖为 0。
-        let (scroll0, is_split, scroll1) = {
+        let (scroll0, is_split, scroll1, scroll_x0, scroll_x1) = {
             let tab = self.state.active();
             (
                 tab.panes.first().map(|p| p.scroll_y).unwrap_or(0.0),
                 tab.is_split,
                 tab.panes.get(1).map(|p| p.scroll_y).unwrap_or(0.0),
+                tab.panes.first().map(|p| p.scroll_x).unwrap_or(0.0),
+                tab.panes.get(1).map(|p| p.scroll_x).unwrap_or(0.0),
             )
         };
         push_scroll(&self.ui, 0, scroll0);
+        push_scroll_x(&self.ui, 0, scroll_x0);
         if is_split {
             push_scroll(&self.ui, 1, scroll1);
+            push_scroll_x(&self.ui, 1, scroll_x1);
         }
 
         self.sync_file_list();
@@ -15722,6 +16376,7 @@ impl App {
     }
 
     fn nav_back(&mut self) {
+        self.pending_scroll_x = [None, None];
         self.flush_pending_search();
         let tab = self.state.active();
         if !tab.active().can_go_back() {
@@ -15747,6 +16402,7 @@ impl App {
     }
 
     fn nav_forward(&mut self) {
+        self.pending_scroll_x = [None, None];
         self.flush_pending_search();
         let tab = self.state.active();
         if !tab.active().can_go_forward() {
@@ -15808,12 +16464,13 @@ impl App {
     /// 恢复一个搜索页。`cross_dir` = 落点目录与离开时不同：此时 pane.entries
     /// 还是旧目录的内容，必须先重新列举，否则本地过滤是在错的目录上跑的。
     fn restore_search_page(&mut self, cross_dir: bool) {
-        let (filter, scroll, is_root, pane_index, was_loading) = {
+        let (filter, scroll, scroll_x, is_root, pane_index, was_loading) = {
             let tab = self.state.active();
             let p = tab.active();
             (
                 p.filter.clone(),
                 p.scroll_y,
+                p.scroll_x,
                 p.path.is_none(),
                 tab.active_pane,
                 p.loading,
@@ -15866,6 +16523,10 @@ impl App {
         self.sync_tabs();
         self.sync_file_list();
         push_scroll(&self.ui, pane_index, scroll);
+        // 横向要等**列宽表推下去**再设（提前推会被 Flickable 按旧 content-width
+        // 夹成 0）。这里只登记，由下一次 refresh_visible_rows 收尾。
+        self.pending_scroll_x[pane_index] = Some(scroll_x.max(0.0));
+        self.live_scroll_x[pane_index] = scroll_x.max(0.0);
     }
 
     /// 点面包屑跳转：回到某个上级目录后，把「我是从哪个文件夹上来的」
@@ -15974,6 +16635,36 @@ impl RubberGeom {
         } else {
             // 列表视图横向全宽
             (0.0, di as f32 * self.row_h, 5000.0, self.row_h)
+        }
+    }
+}
+
+/// 条目几何：多列（列宽不等，查表）或网格/列表（`RubberGeom`）。
+enum ItemGeom {
+    Columns {
+        xs: Vec<f32>,
+        ws: Vec<f32>,
+        rows: usize,
+        row_h: f32,
+    },
+    Grid(RubberGeom),
+}
+
+impl ItemGeom {
+    fn rect(&self, di: usize) -> (f32, f32, f32, f32) {
+        match self {
+            Self::Columns { xs, ws, rows, row_h } => {
+                let rows = (*rows).max(1);
+                let col = di / rows;
+                let row = di % rows;
+                (
+                    xs.get(col).copied().unwrap_or(0.0),
+                    row as f32 * *row_h,
+                    ws.get(col).copied().unwrap_or(COL_MIN_W),
+                    (*row_h - 2.0).max(4.0),
+                )
+            }
+            Self::Grid(g) => g.rect(di),
         }
     }
 }
@@ -17302,7 +17993,8 @@ impl App {
         let top = y1.min(y2);
         let bottom = y1.max(y2);
 
-        let geom = RubberGeom::read(&self.ui, self.state.active().active_pane == 1);
+        let pane_index = self.state.active().active_pane;
+        let geom = self.item_geom(pane_index);
         let tab = self.state.active().active();
         let mut hits = HashSet::new();
         for di in 0..tab.display.len() {
@@ -17317,7 +18009,8 @@ impl App {
 
     /// 点 (x, y)（flick 内容坐标）落在哪个显示条目上。
     fn row_index_at(&self, x: f32, y: f32) -> Option<usize> {
-        let geom = RubberGeom::read(&self.ui, self.state.active().active_pane == 1);
+        let pane_index = self.state.active().active_pane;
+        let geom = self.item_geom(pane_index);
         let tab = self.state.active().active();
         for di in 0..tab.display.len() {
             let (ix, iy, iw, ih) = geom.rect(di);
@@ -17333,7 +18026,8 @@ impl App {
     /// 从空白起手，此时以框内显示顺序最靠前的条目为焦点，不受拖拽方向影响。
     /// 例：框选 3/4/5 后 Shift 点 1，得到 1/2/3。
     fn rubber_band_anchor(&self, x1: f32, y1: f32, hits: &HashSet<PathBuf>) -> Option<PathBuf> {
-        let geom = RubberGeom::read(&self.ui, self.state.active().active_pane == 1);
+        let pane_index = self.state.active().active_pane;
+        let geom = self.item_geom(pane_index);
         let tab = self.state.active().active();
         let mut first: Option<PathBuf> = None;
         for di in 0..tab.display.len() {
@@ -17473,6 +18167,53 @@ fn setup_timers(app: &Rc<RefCell<App>>) {
     // `up` 根本没送到，界面上会一直留着落点竖线 + 半透明标签。
     {
         let mut app = app.borrow_mut();
+        {
+            // 诊断：滚动位置的唯一真相（视图 / 竖向 / 横向）。按值节流，
+            // 只在真的变了才打一条 —— 看「切视图后位置回到顶部」就靠这一行。
+            let mode = app.active_view_mode();
+            let (y, x) = {
+                let pane = app.state.active().active();
+                (pane.scroll_y.max(0.0), app.live_scroll_x[app.state.active().active_pane.min(1)])
+            };
+            // 重命名浮层的现场（只在重命名期间有值）：多列视图里它必须跟着
+            // 本列一起被横向滚动带走，否则会整体右移「滚了多少」。
+            let pi = app.state.active().active_pane.min(1);
+            let (box_x, box_w, anchor_x, col_w) = if pi == 0 {
+                (
+                    app.ui.get_rename_box_x() as f32,
+                    app.ui.get_rename_box_w() as f32,
+                    app.ui.get_rename_anchor_x() as f32,
+                    app.ui.get_rename_col_w() as f32,
+                )
+            } else {
+                (
+                    app.ui.get_rename_box_x_right() as f32,
+                    app.ui.get_rename_box_w_right() as f32,
+                    app.ui.get_rename_anchor_x_right() as f32,
+                    app.ui.get_rename_col_w_right() as f32,
+                )
+            };
+            let renaming = !app.ui.get_rename_path().is_empty();
+            let sig = if renaming {
+                format!("{mode}|{y:.0}|{x:.0}|rf {box_x:.0}/{box_w:.0}@{anchor_x:.0}")
+            } else {
+                format!("{mode}|{y:.0}|{x:.0}")
+            };
+            if app.state_log_sig.as_deref() != Some(&sig) {
+                app.state_log_sig = Some(sig);
+                if renaming {
+                    logv!(
+                        "[state] mode={mode} y={y:.0} x={x:.0} | rf box_x={box_x:.0} box_w={box_w:.0} anchor_x={anchor_x:.0} col_w={col_w:.0}"
+                    );
+                } else {
+                    logv!("[state] mode={mode} y={y:.0} x={x:.0}");
+                }
+            }
+        }
+        if app.size_refresh_pending.replace(false) {
+            // 尺寸值已经在回调里落到 `reported_view`，这里只负责在布局稳定后重排。
+            app.refresh_visible_rows();
+        }
         if app.tab_drag.is_some() && !app.ui.get_mouse_left_pressed() {
             app.cancel_tab_drag("poll");
         }
@@ -19152,6 +19893,79 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         upgrade().on_file_background_right_up(move || {
             let Some(app) = app_r.upgrade() else { return };
             app.borrow_mut().open_deferred_background_menu();
+        });
+    }
+    {
+        let app = Rc::downgrade(app);
+        upgrade().on_columns_hit_test(move |pane, x, y| {
+            let Some(app) = app.upgrade() else { return -1 };
+            let app = app.borrow();
+            app.columns_hit(pane.max(0) as usize, x as f32, y as f32)
+        });
+    }
+    {
+        // 多列视图横向滚到新的一列：可视列变了就得换渲染窗口（按列虚拟化）。
+        let app = Rc::downgrade(app);
+        upgrade().on_column_window_changed(move |pane, x| {
+            let Some(app) = app.upgrade() else { return };
+            let mut app = app.borrow_mut();
+            // 值由回调参数带过来：这里读 `scroll-x-out` 只会拿到上一帧的旧值（0）。
+            let sx = (x as f32).max(0.0);
+            crate::logv!("[scrollx] event pane={pane} x={sx:.1}");
+            // 正在加载时**不记**：列举会把 entries 清空 → 列布局暂时为空 →
+            // content-width 缩回视口宽 → Flickable 把 content-x 夹成 0。那一刻
+            // 的 0 不是用户滚到的位置，记下来就会把记忆冲掉（表现：滚到右边，
+            // 一秒后目录轮询一刷，自己跳回最左，且离开后再回来也没记住）。
+            // 这与 y 轴 `pending_scroll_restore` 的防污染思路一致。
+            let pi = (pane.max(0) as usize).min(1);
+            {
+                app.live_scroll_x[pi] = sx;
+                let tab = app.state.active_mut();
+                match tab.panes.get_mut(pi) {
+                    Some(p) if !p.loading => p.scroll_x = sx,
+                    _ => {}
+                }
+            }
+            // 窗口没真的变（同一列内的小位移）就不重建：apply 里的窗口比对
+            // 用的是 `columns_window_for` 的结果，这里只在越列时才刷新。
+            if app.visible_cache.is_some()
+                && app.visible_cache == app.pane_window_now(0)
+                && app.visible_cache_right == app.pane_window_now(1)
+            {
+                return;
+            }
+            app.refresh_visible_rows();
+        });
+    }
+    {
+        // 视口高度变化（拖窗口 / 最大化 / 全屏）：每列几行变了，列布局与行数
+        // 都得重算。这里不去比窗口签名 —— 高度变了但首列没变时也要重排。
+        let app = Rc::downgrade(app);
+        let (pending, reported) = app
+            .upgrade()
+            .map(|a| {
+                let a = a.borrow();
+                (a.size_refresh_pending.clone(), a.reported_view.clone())
+            })
+            .unwrap_or_default();
+        upgrade().on_view_size_changed(move |pane, h, w| {
+            logv!("[sizer] view-size-changed pane={pane} h={h} w={w} -> 交给轮询");
+            {
+                let mut all = reported.get();
+                let slot = &mut all[(pane.max(0) as usize).min(1)];
+                if h > 1.0 {
+                    slot.0 = h as f32;
+                }
+                if w > 1.0 {
+                    slot.1 = w as f32;
+                }
+                reported.set(all);
+            }
+            // **不要**在这里同步刷新：Slint 的属性传播比这次回调晚一拍，
+            // 此刻 `get_list_height()` 还是**重排前**的旧高度。按旧高度算行数
+            // = 列布局过期 → 条目被画到「另一列」，右边空出一截、滚动条还没到底
+            // （用户实测的正是这一屏）。写成标志，等 40ms 轮询在布局稳定后再刷。
+            pending.set(true);
         });
     }
     {

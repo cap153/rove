@@ -401,6 +401,35 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
     out property <length> grid-gap-out: file-list.grid-gap-out;
     out property <length> grid-gap-right-out: file-list-right.grid-gap-out;
     out property <bool> is-icons-view-out: file-list.is-icons-view;
+    out property <bool> is-columns-view-out: file-list.is-columns-view-out;
+    out property <bool> is-columns-view-out-right: file-list-right.is-columns-view-out;
+    out property <length> rename_box_x: file-list.rename-box-x;
+    out property <length> rename_box_x_right: file-list-right.rename-box-x;
+    out property <length> rename_box_w: file-list.rename-box-w;
+    out property <length> rename_box_w_right: file-list-right.rename-box-w;
+    out property <length> rename_anchor_x: file-list.rename-box-anchor-x;
+    out property <length> rename_col_w: file-list.rename-col-w;
+    out property <length> rename_col_w_right: file-list-right.rename-col-w;
+    out property <length> rename_anchor_x_right: file-list-right.rename-box-anchor-x;
+    in-out property <int> rows-per-col-out: file-list.rows-per-col-out;
+    in-out property <int> rows-per-col-out-right: file-list-right.rows-per-col-out;
+    /// 任一侧视口高度变化 → Rust 重排多列布局。
+    callback view_size_changed(pane: int, h: length, w: length);
+    out property <length> col-row-h-out: file-list.col-row-h-out;
+    out property <length> col-row-h-out-right: file-list-right.col-row-h-out;
+    /// 左右栏各自的文件区宽度与横向滚动量（多列虚拟化要用自己那一栏的）。
+    out property <length> view-width-right: file-list-right.view-width;
+    out property <length> scroll-x-out: file-list.scroll-x-out;
+    out property <length> scroll-x-out-right: file-list-right.scroll-x-out;
+
+    callback column_window_changed(int, length);
+
+    /// 多列视图的列布局（Rust 算好推下来，两栏各一份）。
+    in-out property <[length]> file-col-xs: [];
+    in-out property <[length]> file-col-xs-right: [];
+    in-out property <[length]> file-col-ws: [];
+    in-out property <[length]> file-col-ws-right: [];
+    callback columns_hit_test(int, length, length) -> int;
     /// 过滤输入框是否持有焦点（焦点在内时不响应应用级快捷键）。
     in-out property <bool> filter-has-focus;
     filter-has-focus: filter-input.has-focus;
@@ -659,6 +688,14 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
     private property <length> statusbar-h: 28px;
 
     // 供 Rust 强制对齐滚动条（直接操作底层 Flickable，不依赖属性 changed 事件）。
+    public function set-file-scroll-x(pane: int, v: length) {
+        if (pane == 0) {
+            file-list.set-scroll-x(v);
+        } else {
+            file-list-right.set-scroll-x(v);
+        }
+    }
+
     public function set-file-scroll-y(pane: int, v: length) {
         if (pane == 0) {
             file-list.set-scroll-y(v);
@@ -1471,6 +1508,11 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     hover-expand-index: root.file-hover-expand-index;
                     hover-expand-lines: root.file-hover-expand-lines;
                     hover-expand-box-w: root.file-hover-expand-box-w;
+                    col-xs <=> root.file-col-xs;
+                    col-ws <=> root.file-col-ws;
+                    columns-hit-test(pane, cx, cy) => {
+                        root.columns_hit_test(pane, cx, cy);
+                    }
                     hover-expand-line-ws: root.file-hover-expand-line-ws;
                     expand-name: root.file-expand-name;
                     expand-lines: root.file-expand-lines;
@@ -1551,6 +1593,8 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                         root.file_background_pointer_event(event, x, y);
                     }
                     background_right_up() => { root.file_background_right_up(); }
+                    column_window_changed(x) => { root.column_window_changed(0, x); }
+                    view-size-changed(h, w) => { root.view_size_changed(0, h, w); }
                     rubber_band_selected(x1, y1, x2, y2) => {
                         root.file_rubber_band_selected(x1, y1, x2, y2);
                     }
@@ -1627,6 +1671,7 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     background: Theme.bg-list;
 
                     file-list-right := FileList {
+                        right-side: true;
                         width: 100%;
                         height: 100%;
                         edge-inset: 7px;
@@ -1639,6 +1684,11 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                         hover-expand-index: root.file-hover-expand-index-right;
                         hover-expand-lines: root.file-hover-expand-lines-right;
                         hover-expand-box-w: root.file-hover-expand-box-w-right;
+                        col-xs <=> root.file-col-xs-right;
+                        col-ws <=> root.file-col-ws-right;
+                        columns-hit-test(pane, cx, cy) => {
+                            root.columns_hit_test(pane, cx, cy);
+                        }
                         hover-expand-line-ws: root.file-hover-expand-line-ws-right;
                         expand-name: root.file-expand-name-right;
                         expand-lines: root.file-expand-lines-right;
@@ -1729,6 +1779,8 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                             }
                         }
                         background_right_up() => { root.file_background_right_up(); }
+                        column_window_changed(x) => { root.column_window_changed(1, x); }
+                        view-size-changed(h, w) => { root.view_size_changed(1, h, w); }
                         rename_committed(path, new-name) => {
                             root.file_rename_committed(path, new-name);
                         }
