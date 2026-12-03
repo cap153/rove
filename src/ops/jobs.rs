@@ -34,6 +34,9 @@ pub enum JobKind {
     RestoreRecycle { keys: Vec<PathBuf> },
     /// 从回收站剪切后粘贴：先还原，再把落回原位置的条目移进目标目录。
     RestoreMove { keys: Vec<PathBuf>, dest_dir: PathBuf },
+    /// 从回收站**复制**出来（Ctrl 拖出 / Ctrl+C 后粘贴）：按原名落到目标目录，
+    /// 回收站里的条目保持不动。
+    RestoreCopy { keys: Vec<PathBuf>, dest_dir: PathBuf },
 }
 
 impl JobKind {
@@ -42,7 +45,7 @@ impl JobKind {
             JobKind::Copy { sources, .. } | JobKind::Move { sources, .. } => sources.len(),
             JobKind::Delete { paths, .. } => paths.len(),
             JobKind::RestoreRecycle { keys } => keys.len(),
-            JobKind::RestoreMove { keys, .. } => keys.len(),
+            JobKind::RestoreMove { keys, .. } | JobKind::RestoreCopy { keys, .. } => keys.len(),
             JobKind::History { .. } => 1,
         }
     }
@@ -62,7 +65,6 @@ pub enum JobOutcome {
 
 /// 任务完成后的摘要（供 UI 刷新受影响目录）。
 #[derive(Clone, Debug, Default)]
-#[allow(dead_code)] // failed 计数预留给更细的失败汇报
 pub struct JobSummary {
     pub message: String,
     /// 需要刷新列表的目录（源父目录 + 目标目录）。
@@ -125,10 +127,8 @@ pub struct JobStatus {
 
 /// 任务队列句柄。
 pub struct JobManager {
-    // cancel / is_running 预留给任务取消与查询 UI。
     tx: Sender<JobKind>,
     status: Arc<Mutex<JobStatus>>,
-    cancel: Arc<AtomicBool>,
     /// 界面是否为英文：完成摘要与进度文案按此选词。
     en: Arc<AtomicBool>,
 }
@@ -157,7 +157,7 @@ impl JobManager {
             })
             .expect("spawn rove-jobs worker");
 
-        Self { tx, status, cancel, en }
+        Self { tx, status, en }
     }
 
     /// 语言切换时调用：之后完成的任务摘要按该语言生成。
@@ -191,12 +191,6 @@ impl JobManager {
         self.status.clone()
     }
 
-    #[allow(dead_code)]
-    pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::SeqCst);
-    }
-
-    #[allow(dead_code)]
     pub fn is_running(&self) -> bool {
         self.status.lock().map(|s| s.running).unwrap_or(false)
     }
@@ -221,6 +215,9 @@ fn run_job(
         JobKind::RestoreRecycle { keys } => run_restore_recycle(keys, en),
         JobKind::RestoreMove { keys, dest_dir } => {
             run_restore_move(keys, dest_dir, status, cancel, en)
+        }
+        JobKind::RestoreCopy { keys, dest_dir } => {
+            run_restore_copy(keys, dest_dir, status, cancel, en)
         }
     }
 }
@@ -343,7 +340,7 @@ fn run_transfer(
                 s.current = name.clone();
             }
 
-            let dest = unique_dest(dest_dir, &name, src.is_dir());
+            let dest = unique_dest(dest_dir, &name);
             let result = if is_move {
                 move_path(src, &dest)
             } else {
@@ -1043,6 +1040,120 @@ fn run_restore_move(
     }
 }
 
+/// 在回收站条目列表里按「唯一 id 或删除前的原始路径」找一条。
+fn recycle_item_for<'a>(
+    items: &'a [trash::TrashItem],
+    key: &std::path::Path,
+) -> Option<&'a trash::TrashItem> {
+    items.iter().find(|item| {
+        std::path::Path::new(&item.id) == key || item.original_path().as_path() == key
+    })
+}
+
+/// 「回收站复制 → 粘贴 / Ctrl 拖出」任务：按**原名**复制到目标目录，
+/// 回收站里的条目保持不动（剪切 / 普通拖出才走 `RestoreMove`）。
+///
+/// 为什么不用 Shell 复制引擎：`$R` 存储名不是原名，交给 Shell 复制出来的
+/// 就是 `$RXXXX.ext`；而「还原再复制」会把条目从回收站里搬走。所以这里按
+/// 原名逐个落盘，撞名按 `unique_dest` 自动改名。
+fn run_restore_copy(
+    keys: &[PathBuf],
+    dest_dir: &Path,
+    status: &Arc<Mutex<JobStatus>>,
+    cancel: &Arc<AtomicBool>,
+    en: bool,
+) -> JobSummary {
+    let affected = vec![dest_dir.to_path_buf()];
+    let items = match trash::os_limited::list() {
+        Ok(items) => items,
+        Err(e) => {
+            let message = tf(
+                en,
+                "打不开回收站：{}",
+                "Cannot read the Recycle Bin: {}",
+                &[e.to_string()],
+            );
+            crate::logal!("!! [copy] {message}");
+            return JobSummary {
+                message,
+                affected_dirs: affected,
+                failed: keys.len().max(1),
+                outcome: JobOutcome::Other,
+                ..Default::default()
+            };
+        }
+    };
+    let mut copied: Vec<PathBuf> = Vec::new();
+    let mut missing = 0usize;
+    let mut failed = 0usize;
+    let mut last_error: Option<String> = None;
+    let mut cancelled = false;
+    for (i, key) in keys.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        let Some(item) = recycle_item_for(&items, key) else {
+            missing += 1;
+            continue;
+        };
+        // 目录名在 `trash` 里带尾分隔符，落到磁盘上不能带着。
+        let raw = item.name.to_string_lossy().into_owned();
+        let name = raw.trim_end_matches(['\\', '/']).to_string();
+        if let Ok(mut s) = status.lock() {
+            s.done = i;
+            s.current = name.clone();
+        }
+        let dst = unique_dest(dest_dir, &name);
+        let src = PathBuf::from(&item.id);
+        match copy_recursive(&src, &dst) {
+            Ok(()) => copied.push(dst),
+            Err(e) => {
+                failed += 1;
+                crate::logal!("!! [copy] 从回收站复制失败 {:?} → {:?}: {e}", key, dst);
+                last_error = Some(format!("{name}: {e}"));
+            }
+        }
+    }
+    let n = copied.len();
+    let message = match (n, failed + missing, last_error) {
+        (0, 0, _) if cancelled => t(en, "已取消", "Cancelled"),
+        (0, _, Some(e)) => tf(
+            en,
+            "从回收站复制失败：{}",
+            "Copying out of the Recycle Bin failed: {}",
+            &[e],
+        ),
+        (0, 0, None) => t(
+            en,
+            "回收站里没找到要复制的条目",
+            "No matching items in the Recycle Bin",
+        ),
+        (_, 0, _) => tf(
+            en,
+            "已从回收站复制 {} 项到当前目录（条目保留）",
+            "Copied {} items out of the Recycle Bin",
+            &[n.to_string()],
+        ),
+        (_, bad, _) => tf(
+            en,
+            "已从回收站复制 {} 项，{} 项没成功",
+            "Copied {} items out of the Recycle Bin, {} failed",
+            &[n.to_string(), bad.to_string()],
+        ),
+    };
+    crate::logln!("[copy] 从回收站复制 n={n} failed={failed} missing={missing} → {:?}", dest_dir);
+    JobSummary {
+        message,
+        affected_dirs: affected,
+        failed: failed + missing,
+        outcome: JobOutcome::Other,
+        select: copied,
+        cancelled,
+        ..Default::default()
+    }
+}
+
 /// 撤消 / 重做任务本体（跑在任务线程上，可以随便阻塞）。
 fn run_history(entry: &crate::ops::undo::Kind, redo: bool, en: bool) -> JobSummary {
     let mut entry = entry.clone();
@@ -1075,26 +1186,30 @@ fn run_history(entry: &crate::ops::undo::Kind, redo: bool, en: bool) -> JobSumma
 }
 
 /// 目标已存在时生成 "名称 - 副本.ext" / "名称 - 副本 (2).ext"。
-/// 仅非 Windows 的逐文件回退实现使用（Windows 走原生 Shell 复制/移动）。
-#[cfg(not(windows))]
-pub fn unique_dest(dest_dir: &Path, name: &str, is_dir: bool) -> PathBuf {
+///
+/// 非 Windows 的逐文件回退实现用它；Windows 上只有「从回收站复制出来」用它
+/// （那条按原名落盘，没有 Shell 的冲突框可借）。
+pub fn unique_dest(dest_dir: &Path, name: &str) -> PathBuf {
     let direct = dest_dir.join(name);
     if !direct.exists() {
         return direct;
     }
+    // 没有扩展名（README / .gitignore / 以点结尾）时**不能**拼出 "README - 副本."：
+    // Windows 会把结尾的点吃掉，`exists()` 查的是 "README - 副本."、实际落盘是
+    // "README - 副本"，两者对不上，下一次复制又会以为没撞名。
     let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s.to_string(), Some(e.to_string())),
-        _ => (name.to_string(), None),
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (name, None),
     };
-    let _ = is_dir;
-    for candidate in [
-        format!("{stem} - 副本.{}", ext.clone().unwrap_or_default()),
-        format!("{stem} - 副本 (2).{}", ext.clone().unwrap_or_default()),
-        format!("{stem} - 副本 (3).{}", ext.clone().unwrap_or_default()),
-        format!("{stem} - 副本 (4).{}", ext.clone().unwrap_or_default()),
-        format!("{stem} - 副本 (5).{}", ext.clone().unwrap_or_default()),
-    ] {
-        let path = dest_dir.join(&candidate);
+    let numbered = |n: usize| {
+        let suffix = if n == 1 { String::new() } else { format!(" ({n})") };
+        match ext {
+            Some(e) => format!("{stem} - 副本{suffix}.{e}"),
+            None => format!("{stem} - 副本{suffix}"),
+        }
+    };
+    for n in 1..=5 {
+        let path = dest_dir.join(numbered(n));
         if !path.exists() {
             return path;
         }
@@ -1104,12 +1219,16 @@ pub fn unique_dest(dest_dir: &Path, name: &str, is_dir: bool) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    dest_dir.join(format!("{stem} - 副本 {stamp}.{}", ext.unwrap_or_default()))
+    match ext {
+        Some(e) => dest_dir.join(format!("{stem} - 副本 {stamp}.{e}")),
+        None => dest_dir.join(format!("{stem} - 副本 {stamp}")),
+    }
 }
 
 /// 递归复制（文件或目录）。
-// 仅在非 Windows 回退路径与单元测试中使用；Windows 运行时由原生 Shell 接管。
-#[allow(dead_code)]
+///
+/// Windows 上也用它：「从回收站复制出来」按原名落盘，Shell 的复制引擎给的是
+/// `$RXXXX` 存储名，用不上。
 pub fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     let meta = std::fs::metadata(src).map_err(|e| e.to_string())?;
     if meta.is_dir() {
@@ -1130,8 +1249,9 @@ pub fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 /// 移动：优先 rename，跨卷时退回复制 + 删除。
-// 仅在非 Windows 回退路径与单元测试中使用；Windows 运行时由原生 Shell 接管。
-#[allow(dead_code)]
+///
+/// 只在非 Windows 回退路径与单元测试里用（Windows 上走原生 Shell 移动）。
+#[cfg(any(not(windows), test))]
 pub fn move_path(src: &Path, dst: &Path) -> Result<(), String> {
     if std::fs::rename(src, dst).is_ok() {
         return Ok(());
@@ -1271,10 +1391,10 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let existing = dir.join("a.txt");
         std::fs::write(&existing, b"x").unwrap();
-        let dest = unique_dest(&dir, "a.txt", false);
+        let dest = unique_dest(&dir, "a.txt");
         assert!(dest != existing);
         assert!(dest.file_name().unwrap().to_string_lossy().contains("副本"));
-        let fresh = unique_dest(&dir, "b.txt", false);
+        let fresh = unique_dest(&dir, "b.txt");
         assert_eq!(fresh.file_name().unwrap(), "b.txt");
         let _ = std::fs::remove_dir_all(&dir);
     }

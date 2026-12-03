@@ -441,6 +441,10 @@ pub const ZH: &[&str] = &[
     "发现新版本 {}，点击打开发布页", // 423
     "不能把整块磁盘拖进文件夹，请先进入磁盘再拖具体内容", // 424
     "多列", // 425
+    "已剪切 {} 个回收站项目", // 426
+    "已复制 {} 个回收站项目", // 427
+    "已剪切 {} 项", // 428
+    "已复制 {} 项", // 429
 ];
 
 pub const EN: &[&str] = &[
@@ -871,6 +875,10 @@ pub const EN: &[&str] = &[
     "Version {} is available, click to open the release page", // 423
     "Can't drop a whole drive into a folder. Open the drive and drag its contents instead", // 424
     "Columns", // 425
+    "Cut {} Recycle Bin items", // 426
+    "Copied {} Recycle Bin items", // 427
+    "Cut {} items", // 428
+    "Copied {} items", // 429
 ];
 
 /// 把设置里的语言选项解析成实际使用的字典。

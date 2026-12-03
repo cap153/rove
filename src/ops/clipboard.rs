@@ -224,6 +224,14 @@ mod imp {
         }
     }
 
+    /// 系统剪贴板的变更序号：任何一次写入（我们或别的程序）都会让它变。
+    ///
+    /// 内部「回收站剪贴板」不写系统剪贴板，只能靠这个序号判断「之后有没有人
+    /// 覆盖过」——变了就说明用户又复制了别的东西，内部那批立刻作废。
+    pub fn sequence() -> u32 {
+        unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+    }
+
     pub fn read_files() -> ClipboardFiles {
         let _guard = match CLIPBOARD_MUTEX.lock() {
             Ok(g) => g,
@@ -299,6 +307,10 @@ mod imp {
         Err("clipboard is only implemented on Windows".to_string())
     }
 
+    pub fn sequence() -> u32 {
+        0
+    }
+
     pub fn read_files() -> ClipboardFiles {
         ClipboardFiles::default()
     }
@@ -354,6 +366,11 @@ pub fn clear() -> Result<(), String> {
 /// 读取文件剪贴板。
 pub fn read_files() -> ClipboardFiles {
     imp::read_files()
+}
+
+/// 系统剪贴板的变更序号（见 `imp::sequence`）。
+pub fn sequence() -> u32 {
+    imp::sequence()
 }
 
 #[cfg(test)]

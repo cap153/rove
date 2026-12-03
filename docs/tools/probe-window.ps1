@@ -11,6 +11,12 @@
      窗口左上角一小块，看起来像「怎么都截不全屏」。所以脚本第一件事就是
      `SetProcessDpiAwarenessContext(-4)`（PER_MONITOR_AWARE_V2），必须在
      任何窗口/屏幕 API 之前调用。
+     **但这两个调用会静默失败**：宿主进程的清单里已经声明过 dpiAware 时
+     `SetProcessDpiAwarenessContext` 返回 FALSE（ACCESS_DENIED），线程那个也
+     可能因为别处先设过而不生效 —— 于是又变成「只有左上角」，而且一句报错都
+     没有。所以调完必须用 `GetAwarenessFromDpiAwarenessContext` 复查；不到
+     PER_MONITOR（2）就按 `GetDpiForWindow/96` 把矩形放大再抓图。脚本会打印
+     `dpi=… awareness=… scale=…`：`scale=1.5` 表示正在补偿。
 
   2. `Process.MainWindowHandle` 在这个 app 上不可靠：进程里有个 6×6 的
      辅助窗，取到它就会截到一块 6×6 的图。所以改成 EnumWindows 枚举该进程
@@ -54,6 +60,10 @@ public class RoveProbe {
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, int dx, int dy, int d, UIntPtr e);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] public static extern IntPtr GetThreadDpiAwarenessContext();
+  [DllImport("user32.dll")] public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr c);
+  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
   public delegate bool EnumProc(IntPtr h, IntPtr p);
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr p);
   public struct RECT { public int Left, Top, Right, Bottom; }
@@ -62,6 +72,14 @@ public class RoveProbe {
 # 必须最先调用：否则下面所有坐标都是「虚拟化」的，截图会错位。
 [RoveProbe]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
 [RoveProbe]::SetThreadDpiAwarenessContext([IntPtr](-4)) | Out-Null
+# 复查：0=UNAWARE 1=SYSTEM 2=PER_MONITOR。上面两句可能都白调了（静默失败），
+# 这时坐标仍是虚拟化的，抓图必须按 DPI 倍数补偿，否则只截到左上角。
+function Get-DpiAwareness {
+  $c = [RoveProbe]::GetThreadDpiAwarenessContext()
+  if ($c -eq [IntPtr]::Zero) { return 0 }
+  return [RoveProbe]::GetAwarenessFromDpiAwarenessContext($c)
+}
+$dpiAwareness = Get-DpiAwareness
 
 $appData = 'C:\tmp_probe_appdata'
 $localAppData = 'C:\tmp_probe_local'
@@ -135,12 +153,24 @@ $rect = New-Object RoveProbe+RECT
 [RoveProbe]::GetWindowRect($h, [ref]$rect) | Out-Null
 $w = $rect.Right - $rect.Left
 $ht = $rect.Bottom - $rect.Top
-Write-Output ("window={0}x{1} at {2},{3}" -f $w, $ht, $rect.Left, $rect.Top)
+$dpi = 96
+try { $dpi = [int][RoveProbe]::GetDpiForWindow($h) } catch { $dpi = 96 }
+if ($dpi -le 0) { $dpi = 96 }
+# PER_MONITOR 时 GetWindowRect 给的就是物理像素；否则要按 DPI 倍数放大。
+$capScale = if ($dpiAwareness -ge 2) { 1.0 } else { $dpi / 96.0 }
+Write-Output ("window={0}x{1} at {2},{3} dpi={4} awareness={5} scale={6}" -f `
+  $w, $ht, $rect.Left, $rect.Top, $dpi, $dpiAwareness, $capScale)
 
 function Save-Shot([string]$name) {
-  $bmp = New-Object System.Drawing.Bitmap $w, $ht
+  # 非 PER_MONITOR 时 `rect`（逻辑像素）与 CopyFromScreen（物理像素）单位不同，
+  # 这里补上倍数，否则画面只剩左上角一块。
+  $sx = [int][Math]::Round($rect.Left * $capScale)
+  $sy = [int][Math]::Round($rect.Top * $capScale)
+  $sw = [int][Math]::Round($w * $capScale)
+  $sh = [int][Math]::Round($ht * $capScale)
+  $bmp = New-Object System.Drawing.Bitmap $sw, $sh
   $g = [System.Drawing.Graphics]::FromImage($bmp)
-  $g.CopyFromScreen($rect.Left, $rect.Top, 0, 0, (New-Object System.Drawing.Size $w, $ht))
+  $g.CopyFromScreen($sx, $sy, 0, 0, (New-Object System.Drawing.Size $sw, $sh))
   $path = Join-Path $outDir ("$name.png")
   $bmp.Save($path)
   $g.Dispose(); $bmp.Dispose()

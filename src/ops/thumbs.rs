@@ -9,34 +9,6 @@ use std::path::Path;
 /// 缩略图边长（与列表图标区域一致）。
 pub const THUMB_SIZE: u32 = 44;
 
-/// 是否值得为该路径取缩略图：
-#[allow(dead_code)] // Linux 宿主测试构建不引用（Windows 侧使用）
-/// - 图片 / 视频扩展名；
-/// - 文件夹（系统会为含媒体的文件夹合成封面卡片，Explorer 同款）。
-pub fn is_thumbnail_candidate(path: &Path) -> bool {
-    if path.is_dir() {
-        // 系统目录封面合成开销大且无意义。
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        return !matches!(
-            name.as_str(),
-            "windows" | "program files" | "program files (x86)" | "$recycle.bin"
-                | "system volume information" | "appdata"
-        );
-    }
-    let ext = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    matches!(
-        ext.as_str(),
-        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "mp4" | "mkv"
-            | "avi" | "mov" | "webm" | "wmv" | "m4v"
-    )
-}
-
 /// 是否为「慢格式」：解码开销明显大于普通图片（视频海报 / 这类媒体）。
 ///
 /// 用于调度隔离：慢格式的在途数有上限（线程数 >2 时只占 `n-1` 条 worker，

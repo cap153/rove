@@ -69,7 +69,6 @@ pub fn drag_released() -> bool {
 }
 
 /// 拖出结果。
-#[allow(dead_code)]
 pub enum DragOutOutcome {
     /// 目标接受了文件。
     Dropped(DropEffect),
@@ -78,7 +77,6 @@ pub enum DragOutOutcome {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code)]
 pub enum DropEffect {
     Copy,
     Move,
@@ -93,6 +91,7 @@ pub fn begin_drag_out<F: Fn() + 'static>(
     paths: &[PathBuf],
     icon_px: u32,
     owner: isize,
+    from_recycle: bool,
     on_feedback: F,
 ) -> DragOutOutcome {
     if paths.is_empty() {
@@ -100,7 +99,7 @@ pub fn begin_drag_out<F: Fn() + 'static>(
     }
     DRAG_RELEASED.store(false, Ordering::SeqCst);
     IS_DRAGGING.store(true, Ordering::SeqCst);
-    let res = drag_out_impl(paths, icon_px, owner, Box::new(on_feedback));
+    let res = drag_out_impl(paths, icon_px, owner, from_recycle, Box::new(on_feedback));
     IS_DRAGGING.store(false, Ordering::SeqCst);
     res
 }
@@ -110,6 +109,7 @@ pub fn begin_drag_out<F: Fn() + 'static>(
     _paths: &[PathBuf],
     _icon_px: u32,
     _owner: isize,
+    _from_recycle: bool,
     _on_feedback: F,
 ) -> DragOutOutcome {
     DragOutOutcome::Cancelled
@@ -120,6 +120,7 @@ fn drag_out_impl(
     paths: &[PathBuf],
     icon_px: u32,
     owner: isize,
+    from_recycle: bool,
     on_feedback: Box<dyn Fn()>,
 ) -> DragOutOutcome {
     use windows::core::PCWSTR;
@@ -244,6 +245,182 @@ fn drag_out_impl(
         }
     }
 
+    /// 回收站命名空间里的目标条目：绝对 PIDL 是回收站文件夹本身，`children`
+    /// 是相对它的子项 PIDL（`SHCreateDataObject` 要的就是这个形状）。
+    struct RecycleNs {
+        folder_pidl: *mut ITEMIDLIST,
+        children: Vec<*mut ITEMIDLIST>,
+    }
+
+    impl Drop for RecycleNs {
+        fn drop(&mut self) {
+            for pidl in self.children.drain(..) {
+                free_pidl(pidl);
+            }
+            free_pidl(self.folder_pidl);
+        }
+    }
+
+    /// 回收站条目 id（`$R` 存储路径 / 解析名）→ 回收站命名空间里的子项 PIDL。
+    ///
+    /// 为什么不能直接把 `$R` 路径交给 `SHParseDisplayName`：那样得到的是**文件
+    /// 系统**类别里的项，Shell 只把它当普通文件，拖到资源管理器里名字就是
+    /// `$RXXXX.txt`，还原语义也没有。交给 Shell 的必须是回收站文件夹自己的子项
+    /// PIDL —— 名字、复制/还原行为都由回收站命名空间提供（和资源管理器一致）。
+    ///
+    /// 匹配规则与「彻底删除」那条一样：先按 `$R` 文件名（逐条唯一），再按显示名
+    /// 兜底；一条都没匹配上就返回 `None`（宁可拖不成，也不拖出个存储名）。
+    fn recycle_ns_children(ids: &[PathBuf]) -> Option<RecycleNs> {
+        use windows::Win32::UI::Shell::{
+            IEnumIDList, IShellFolder, IShellItem, SHCreateItemWithParent,
+            SHGetKnownFolderIDList, SHGetKnownFolderItem, BHID_SFObject,
+            FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, SHCONTF_FOLDERS, SHCONTF_NONFOLDERS,
+            SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY,
+        };
+        let folder_pidl = match unsafe {
+            SHGetKnownFolderIDList(
+                &FOLDERID_RecycleBinFolder,
+                KF_FLAG_DEFAULT.0 as u32,
+                None,
+            )
+        } {
+            Ok(pidl) => PidlOwner(pidl),
+            Err(e) => {
+                crate::logv!("[dragns] 回收站文件夹 PIDL 拿不到 hresult=0x{:08x}", e.code().0 as u32);
+                return None;
+            }
+        };
+        if folder_pidl.0.is_null() {
+            crate::logv!("[dragns] 回收站文件夹 PIDL 为空");
+            return None;
+        }
+        let item: IShellItem =
+            match unsafe { SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None) } {
+                Ok(item) => item,
+                Err(e) => {
+                    crate::logv!("[dragns] 回收站 IShellItem 拿不到 hresult=0x{:08x}", e.code().0 as u32);
+                    return None;
+                }
+            };
+        let folder: IShellFolder = match unsafe { item.BindToHandler(None, &BHID_SFObject) } {
+            Ok(folder) => folder,
+            Err(e) => {
+                crate::logv!("[dragns] 回收站不是 IShellFolder hresult=0x{:08x}", e.code().0 as u32);
+                return None;
+            }
+        };
+        let mut list: Option<IEnumIDList> = None;
+        if unsafe {
+            folder.EnumObjects(
+                windows::Win32::Foundation::HWND::default(),
+                (SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0) as u32,
+                &mut list,
+            )
+        }
+        .is_err()
+        {
+            crate::logv!("[dragns] 回收站 EnumObjects 失败");
+            return None;
+        }
+        let list = match list {
+            Some(list) => list,
+            None => {
+                crate::logv!("[dragns] 回收站 EnumObjects 给了空枚举器");
+                return None;
+            }
+        };
+        // 匹配键：整条路径（小写、去尾分隔符）优先，文件名兜底。只比文件名的话，
+        // 多个卷上撞了同一个 `$RXXXXXX`（6 位随机，概率低但存在）会认错条目。
+        let normalize = |text: &str| -> String {
+            text.trim_end_matches(['\\', '/']).to_ascii_lowercase()
+        };
+        let want_full: Vec<String> = ids
+            .iter()
+            .map(|p| normalize(&p.to_string_lossy()))
+            .collect();
+        let want_name: Vec<String> = ids
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+            .collect();
+        let mut ns = RecycleNs { folder_pidl: folder_pidl.0, children: Vec::new() };
+        // 文件夹 pidl 的所有权已经交给 `ns`，别让守卫再还一次。
+        std::mem::forget(folder_pidl);
+        let mut rest: Vec<*mut ITEMIDLIST> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        let mut total = 0usize;
+        loop {
+            let mut buf: [*mut ITEMIDLIST; 1] = [std::ptr::null_mut()];
+            let mut fetched = 0u32;
+            if unsafe { list.Next(&mut buf, Some(&mut fetched)) }.is_err() || fetched == 0 {
+                break;
+            }
+            let child = buf[0];
+            if child.is_null() {
+                break;
+            }
+            total += 1;
+            let names = unsafe { SHCreateItemWithParent::<_, IShellItem>(None, &folder, child) }
+                .ok()
+                .and_then(|item| {
+                    let parsing = shell_name(&item, SIGDN_DESKTOPABSOLUTEPARSING)?;
+                    let display = shell_name(&item, SIGDN_NORMALDISPLAY)?;
+                    Some((parsing, display))
+                });
+            let hit = match &names {
+                Some((parsing, display)) => {
+                    let tail = parsing
+                        .rsplit('\\')
+                        .next()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if seen.len() < 8 {
+                        seen.push(format!("{} | {}", tail, display));
+                    }
+                    want_full.iter().any(|w| w == &normalize(parsing))
+                        || want_name.iter().any(|w| w == &tail)
+                }
+                None => false,
+            };
+            if hit {
+                ns.children.push(child);
+            } else {
+                rest.push(child);
+            }
+        }
+        for pidl in rest {
+            free_pidl(pidl);
+        }
+        crate::logv!(
+            "[dragns] 回收站枚举 total={} 命中={} want={:?} 前几条={:?}",
+            total,
+            ns.children.len(),
+            want_name,
+            seen
+        );
+        if ns.children.is_empty() {
+            return None;
+        }
+        Some(ns)
+    }
+
+    /// 单个 PIDL 的所有权守卫：提前 return 也不会漏。
+    struct PidlOwner(*mut ITEMIDLIST);
+
+    impl Drop for PidlOwner {
+        fn drop(&mut self) {
+            free_pidl(self.0);
+        }
+    }
+
+    fn shell_name(item: &windows::Win32::UI::Shell::IShellItem, kind: windows::Win32::UI::Shell::SIGDN) -> Option<String> {
+        unsafe {
+            let value = item.GetDisplayName(kind).ok()?;
+            let text = value.to_string().ok()?;
+            CoTaskMemFree(Some(value.0.cast()));
+            Some(text)
+        }
+    }
+
     /// 取与文件列表同一管线、同一物理像素尺寸的图标，转成 32bpp top-down DIB。
     /// 必须用取图返回的**真实 (w,h)** 建位图：SIIGBF_RESIZETOFIT 可能返回小于
     /// 请求尺寸的位图，按请求尺寸写会裁掉图标一角。
@@ -288,25 +465,43 @@ fn drag_out_impl(
         // 同步跑，网络路径 / 大图标都可能拖慢「按下到拖拽真正开始」这一段。
         let setup_started = std::time::Instant::now();
 
-        // 2. 将文件路径转换为绝对 PIDL（清理路径尾部斜杠，防止文件夹解析失败）
-        let mut full_pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(paths.len());
-        for p in paths {
-            let s = p.to_string_lossy();
-            let trimmed = s.trim_end_matches(['\\', '/']);
-            let path_clean = if trimmed.len() == 2 && trimmed.ends_with(':') {
-                format!("{trimmed}\\")
-            } else {
-                trimmed.to_string()
-            };
-            let wide = to_wide(&path_clean);
-            let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-            if SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None).is_err() {
-                for f in &full_pidls {
-                    free_pidl(*f);
-                }
-                return DragOutOutcome::Cancelled;
+        // 2. 准备 PIDL。
+        //    普通文件：路径 → 绝对 PIDL，后面交给 `SHCreateDataObject`。
+        //    回收站条目：换成**回收站命名空间**的子项 PIDL（见 `recycle_ns_children`），
+        //    名字与还原语义由 Shell 提供。
+        let ns = if from_recycle {
+            let ns = recycle_ns_children(paths);
+            // 命名空间这条路走不通时**不取消拖拽**：退回老路（文件系统路径 +
+            // CF_HDROP），至少能拖得动，代价只是名字会带 `$R` 前缀。
+            match &ns {
+                Some(ns) => crate::logv!("[drag] 回收站命名空间条目 n={}", ns.children.len()),
+                None => crate::logln!(
+                    "!! [drag] 回收站命名空间里没匹配到条目 → 退回文件系统路径（名字会带 $R 存储名前缀）"
+                ),
             }
-            full_pidls.push(pidl);
+            ns
+        } else {
+            None
+        };
+        let use_ns = ns.is_some();
+        // `PidlOwner` 包着：任何提前 return（解析失败、建不出数据对象）都不会漏。
+        let mut full_pidls: Vec<PidlOwner> = Vec::with_capacity(paths.len());
+        if !use_ns {
+            for p in paths {
+                let s = p.to_string_lossy();
+                let trimmed = s.trim_end_matches(['\\', '/']);
+                let path_clean = if trimmed.len() == 2 && trimmed.ends_with(':') {
+                    format!("{trimmed}\\")
+                } else {
+                    trimmed.to_string()
+                };
+                let wide = to_wide(&path_clean);
+                let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+                if SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None).is_err() {
+                    return DragOutOutcome::Cancelled;
+                }
+                full_pidls.push(PidlOwner(pidl));
+            }
         }
 
         // 3. 构建 Shell 官方数据对象（同目录下使用 pparent + ILFindChild，确保文件夹和文件均可被正确识别）
@@ -316,7 +511,7 @@ fn drag_out_impl(
         // 全量 pidl 版数据对象：单目录优化用不上或失败时兜底。
         let make_full = || -> Option<IDataObject> {
             let apidls: Vec<*const ITEMIDLIST> =
-                full_pidls.iter().map(|p| *p as *const ITEMIDLIST).collect();
+                full_pidls.iter().map(|p| p.0 as *const ITEMIDLIST).collect();
             SHCreateDataObject(None, Some(&apidls), None).ok()
         };
 
@@ -339,9 +534,9 @@ fn drag_out_impl(
             }
             let child_ptrs: Vec<*const ITEMIDLIST> = full_pidls
                 .iter()
-                .map(|&p| {
-                    let rel = ILFindChild(pparent, p);
-                    if rel.is_null() { p as *const ITEMIDLIST } else { rel as *const ITEMIDLIST }
+                .map(|p| {
+                    let rel = ILFindChild(pparent, p.0);
+                    if rel.is_null() { p.0 as *const ITEMIDLIST } else { rel as *const ITEMIDLIST }
                 })
                 .collect();
             let obj = SHCreateDataObject::<Option<&IDataObject>, IDataObject>(
@@ -353,21 +548,37 @@ fn drag_out_impl(
             obj.ok()
         };
 
+        // 回收站条目：父目录就是回收站命名空间文件夹，子项是相对它的 PIDL。
+        let make_recycle_ns = || -> Option<IDataObject> {
+            let ns = ns.as_ref()?;
+            let apidls: Vec<*const ITEMIDLIST> =
+                ns.children.iter().map(|p| *p as *const ITEMIDLIST).collect();
+            SHCreateDataObject::<Option<&IDataObject>, IDataObject>(
+                Some(ns.folder_pidl as *const ITEMIDLIST),
+                Some(&apidls),
+                None,
+            )
+            .ok()
+        };
+
         // 建不出数据对象就放弃这次拖拽。这里**不能 unwrap**：界面线程上一 panic
         // 就是整个进程消失（和「拖一下窗口不见了」同义），而拿不到数据对象的
         // 原因（路径刚好消失、被卸载的网络盘）本来就该当作「拖不成」处理。
-        let shell_obj: IDataObject = match make_single_parent().or_else(make_full) {
+        let shell_obj: IDataObject = match if use_ns {
+            make_recycle_ns()
+        } else {
+            make_single_parent().or_else(make_full)
+        } {
             Some(obj) => obj,
-            None => {
-                for f in &full_pidls {
-                    free_pidl(*f);
-                }
-                return DragOutOutcome::Cancelled;
-            }
+            // PIDL 由 `PidlOwner` 收，这里直接放手。
+            None => return DragOutOutcome::Cancelled,
         };
 
-        // 4. 显式注入 CF_HDROP 数据（保证跨进程通用兼容性）
-        if let Some(medium) = create_hdrop_medium(paths) {
+        // 4. 显式注入 CF_HDROP 数据（保证跨进程通用兼容性）。
+        //    回收站条目**不注入**：那里没有能用的文件系统路径，塞进去的只是
+        //    `$RXXXX` 存储名 —— 目标会优先用它，名字又变回带 `$` 前缀。我们
+        //    自己内部的落点改由拖拽收尾按快照处理（见 `finish_posted_drag`）。
+        if let Some(medium) = if use_ns { None } else { create_hdrop_medium(paths) } {
             let fmt_hdrop = FORMATETC {
                 cfFormat: 15, // CF_HDROP = 15
                 dwAspect: DVASPECT_CONTENT.0,
@@ -426,12 +637,13 @@ fn drag_out_impl(
             icon_px
         );
         let drag_started = std::time::Instant::now();
-        let hr = DoDragDrop(
-            &shell_obj,
-            &source,
-            DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0),
-            &mut out_effect,
-        );
+        // 回收站条目只能复制/还原（LINK 对已删除的文件没有意义）。
+        let allowed = if use_ns {
+            DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0)
+        } else {
+            DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0)
+        };
+        let hr = DoDragDrop(&shell_obj, &source, allowed, &mut out_effect);
         crate::logv!(
             "[dnd] DoDragDrop 返回 ok={} effect=0x{:x} 总耗时={:?}",
             hr.is_ok(),

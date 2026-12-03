@@ -17,7 +17,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use super::wire;
@@ -914,10 +914,6 @@ fn shell_item_name(
     unsafe { CoTaskMemFree(Some(raw.0 as *const core::ffi::c_void)) };
     text
 }
-
-/// 未使用，但保留类型引用以免 `Arc` 导入被判为多余。
-#[allow(dead_code)]
-type SharedSink = Arc<dyn Fn(MenuAction) + Send + Sync>;
 
 #[cfg(test)]
 mod wire_tests {

@@ -986,8 +986,13 @@ pub struct AppState {
     /// 剪贴板中的文件（缓存副本，用于"粘贴"可用性判断）。
     pub clipboard_paths: Vec<PathBuf>,
     pub clipboard_operation: String,
-    /// 记录当前剪贴板中的内容是否从回收站剪切出来。
+    /// 记录当前剪贴板中的内容是否从回收站剪切/复制出来。
     pub clipboard_from_recycle: bool,
+    /// 写入内部「回收站剪贴板」那一刻的系统剪贴板序号。
+    ///
+    /// 系统剪贴板是唯一权威：序号一变（别处又复制了别的东西），内部这批判立刻
+    /// 作废 —— 否则去资源管理器复制一批、回 Rove 粘贴，粘的仍是回收站那一批。
+    pub recycle_clip_seq: u32,
     pub recent: Vec<PathBuf>,
 }
 
@@ -1003,6 +1008,7 @@ impl AppState {
             clipboard_paths: Vec::new(),
             clipboard_operation: "copy".into(),
             clipboard_from_recycle: false,
+            recycle_clip_seq: 0,
             recent: Vec::new(),
         }
     }

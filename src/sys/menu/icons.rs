@@ -88,6 +88,7 @@ pub(super) fn mask_for(key: &str) -> Option<&'static [u8]> {
         "paste" => Some(PASTE),
         // 回收站视图有自己的一套菜单（还原 / 剪切 / 彻底删除 / 属性 / 清空），
         // key 前缀是 recycle- 而不是 act:。
+        "recycle-copy" => Some(COPY),
         "recycle-cut" => Some(CUT),
         "recycle-properties" => Some(PROPERTIES),
         "recycle-restore" => Some(UNDO),

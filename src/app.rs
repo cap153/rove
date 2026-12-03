@@ -1039,6 +1039,27 @@ fn is_drive_root(path: &std::path::Path) -> bool {
     path.parent().is_none() && path.as_os_str().to_string_lossy().len() <= 3
 }
 
+/// 这条路径是不是回收站的 `$R` 条目（`trash` 库给的 id）。
+///
+/// 判据是「在某个卷的 `$Recycle.Bin\<SID>\` 下，且文件名以 `$R` 开头」——
+/// 回收站条目的 path 就是这个物理路径（不是原来的位置）。普通目录里再出现
+/// 一个同名的 `$Recycle.Bin` 里放 `$R` 文件的可能，实际上不存在。
+fn is_recycle_entry_path(path: &std::path::Path) -> bool {
+    let text = path.to_string_lossy();
+    let lower = text.to_ascii_lowercase();
+    let Some(at) = lower.find(r"\$recycle.bin\") else {
+        return false;
+    };
+    let tail = &text[at + r"\$recycle.bin\".len()..];
+    // 跳过 `$Recycle.Bin\` 后面的 SID 段，剩下的才是条目自己的名字。
+    let name = match tail.split_once('\\') {
+        Some((_sid, name)) => name,
+        None => tail,
+    };
+    let name = name.to_ascii_lowercase();
+    name.starts_with("$r") && !name.starts_with("$i")
+}
+
 /// 目录 mtime 探测结果（后台 `symlink_metadata` 的产物）。
 struct DirMtimeProbe {
     path: PathBuf,
@@ -1330,10 +1351,14 @@ pub struct App {
     /// 格子自己的 hover 上报值（-1 = 指针不在任何格子上）。
     /// 与 overlay_hovered 取或，决定最终悬停索引。
     cell_hovered: [i32; 2],
-    /// 名称浮层诊断日志的节流签名（视图 / 分屏）。
+    /// 名称浮层诊断日志的节流签名（视图 / 分屏）——**左右各一格**。
     ///
-    /// 只按这两项节流：截断行数会随滚动来回抖，带上它等于每个滚动档都写一行。
-    tip_log_sig: Option<(String, usize)>,
+    /// 单格会被两个分屏互相顶掉：pane 0 打完 pane 1 打，下一次回到 pane 0 时
+    /// 签名又「变了」→ 同一条一模一样的行反复写（实测 75 秒内同 130 行）。
+    /// 只按（视图, 栏）节流：截断行数会随滚动来回抖，带上它等于每个滚动档都写一行。
+    tip_log_sig: [Option<(String, usize)>; 2],
+    /// 面包屑几何诊断日志的节流签名（同 `tip_log_sig` 的理由）。
+    crumb_log_sig: Option<(u32, u32, u32, u32, u32)>,
     /// 视口高度变化（拖窗口 / 最大化）被推迟的刷新。
     ///
     /// Slint 在 `changed view-height` 里同步回调我们；而这个高度变化常常正是
@@ -1838,7 +1863,8 @@ impl App {
             hover_display_index: [-1, -1],
             overlay_hovered: [false, false],
             cell_hovered: [-1, -1],
-            tip_log_sig: None,
+            tip_log_sig: [None, None],
+            crumb_log_sig: None,
             collay_sig: [None, None],
             size_refresh_pending: Rc::new(std::cell::Cell::new(false)),
             reported_view: Rc::new(std::cell::Cell::new([(0.0, 0.0); 2])),
@@ -4197,7 +4223,7 @@ static THUMB_DISK_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 
 /// 触发一次异步磁盘缓存清理（不阻塞调用线程）。
 fn trigger_thumb_disk_trim() {
-    std::thread::spawn(|| {
+    spawn_detached(|| {
         let root = rove_data_dir().join("thumbs");
         let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
         if let Ok(read_dir) = std::fs::read_dir(&root) {
@@ -4310,6 +4336,15 @@ fn push_scroll_x(ui: &MainWindow, pane: usize, scroll_x: f32) {
 }
 
 /// 启动目录列举工作线程。
+/// 起一条脱手线程。失败**不 panic**：进程正在退出或线程资源耗尽时
+/// `std::thread::spawn` 会 panic（日志里见过 `Access is denied` 把一次
+/// 已崩的会话再炸一次），这里只记一条就跳过本次任务。
+fn spawn_detached<F: FnOnce() + Send + 'static>(f: F) {
+    if let Err(e) = std::thread::Builder::new().spawn(f) {
+        logln!("[thread] 启动失败：{e}（跳过本次任务）");
+    }
+}
+
 fn spawn_list_worker(rx: Receiver<ListRequest>, tx: Sender<ListResult>) {
     // 核心修复 2：改为分发器模式。每个请求独立开启线程，避免网络 I/O 阻塞本地目录列举。
     std::thread::Builder::new()
@@ -4318,7 +4353,7 @@ fn spawn_list_worker(rx: Receiver<ListRequest>, tx: Sender<ListResult>) {
             logln!("lister dispatcher started");
             while let Ok(req) = rx.recv() {
                 let tx = tx.clone();
-                std::thread::spawn(move || {
+                spawn_detached(move || {
                     logv!("worker req tab={} path={:?}", req.tab_id, req.path);
                     let (entries, failed) = match &req.path {
                         None => (list_drives().iter().map(FileEntry::drive).collect(), false),
@@ -4616,7 +4651,7 @@ fn spawn_dir_size_worker(rx: Receiver<DirSizeRequest>, tx: Sender<DirSizeResult>
 #[cfg(windows)]
 fn spawn_thumb_worker(rx: mpsc::Receiver<ThumbKey>) {
     // 启动时初始化磁盘字节统计（仅计数，超预算才异步裁剪）。
-    std::thread::spawn(init_thumb_disk_cache);
+    spawn_detached(init_thumb_disk_cache);
 
     std::thread::Builder::new()
         .name("rove-thumbs-dispatcher".into())
@@ -6813,8 +6848,7 @@ impl App {
         // 两次 Win32 调用，并且在别的程序占着剪贴板时会重试到上百毫秒——那正是
         // 界面卡顿的来源。真正的粘贴仍由 paste_clipboard 走 paste_state() 重新读。
         // 回收站内的剪切从不写系统剪贴板，所以保留内部缓存这条兜底。
-        let can_paste = clipboard::has_file_list()
-            || (self.state.clipboard_from_recycle && !self.state.clipboard_paths.is_empty());
+        let can_paste = clipboard::has_file_list() || self.recycle_clipboard_fresh();
         self.ui.set_can_paste(can_paste);
         let tab = self.state.active();
         let (dirs, files, selected_size) = tab.active().stats();
@@ -9748,8 +9782,9 @@ impl App {
             self.ui.get_file_name_area_w_right()
         } as f32;
         let sig = (mode.clone(), pane_index);
-        if self.tip_log_sig.as_ref() != Some(&sig) {
-            self.tip_log_sig = Some(sig);
+        let slot = &mut self.tip_log_sig[pane_index.min(1)];
+        if slot.as_ref() != Some(&sig) {
+            *slot = Some(sig);
             // 详细级：每次导航/栏宽变化都会重算一次，属布局诊断噪音。
             logv!(
                 "[tip] mode={} budget={:.1} pane={} rows={} truncated={} single={}",
@@ -11569,13 +11604,16 @@ impl App {
             }
         };
 
-        // 回收站视图：专用菜单（还原 / 剪切 / 彻底删除 / 属性 / 清空 / 视图 / 排序）。
+        // 回收站视图：专用菜单（还原 / 复制 / 剪切 / 彻底删除 / 属性 / 清空 / 视图 / 排序）。
         if self.state.active().active().path.as_deref()
             == Some(fs::drives::recycle_virtual_path().as_path())
         {
             return match target {
                 MenuScope::Selection(_) => vec![
                     item("recycle-restore", self.tr("还原到原位置").as_str(), true),
+                    // 复制放在剪切上面（资源管理器同序）：复制 = 粘贴时按原名复制出去、
+                    // 条目留着；剪切 = 粘贴时还原并搬走。
+                    item("recycle-copy", self.tr("复制").as_str(), true),
                     item("recycle-cut", self.tr("剪切").as_str(), true),
                     MenuNode::Separator,
                     item("recycle-purge", self.tr("彻底删除").as_str(), true),
@@ -12473,7 +12511,7 @@ impl App {
         let found_hint = tr("发现新版本 {}，点击查看更新");
         // 更新内容条目也按正文宽度折行（取查询发起那一刻的宽度）。
         let avail = self.about_avail();
-        std::thread::spawn(move || {
+        spawn_detached(move || {
             let result = crate::update::check();
             // 结果落盘：窗口关掉后会话会被销毁，内存里的「发现新版本」跟着没。
             match &result {
@@ -15055,6 +15093,7 @@ impl App {
                                 // 回收站里的条目搬出去（那是上一次剪切留下的语义）。
                                 self.state.clipboard_paths.clear();
                                 self.state.clipboard_from_recycle = false;
+                                self.state.recycle_clip_seq = 0;
                                 self.state.cut_paths.clear();
                                 self.visible_cache = None;
                                 self.visible_cache_right = None;
@@ -15076,7 +15115,7 @@ impl App {
                     // 过程放到后台线程，结果回事件循环再导航。
                     if let MenuScope::Selection(paths) = &target {
                         if let Some(link) = paths.first().cloned() {
-                            std::thread::spawn(move || {
+                            spawn_detached(move || {
                                 // 存在性判断也得碰磁盘（目标可能在断开的网络盘上），
                                 // 和解析一起在后台做完，别在界面线程上 stat。
                                 let resolved = crate::sys::shell::shortcut_target(&link).map(|t| {
@@ -15182,7 +15221,7 @@ impl App {
                             // 记一笔，免得焦点抖动看门狗把它当成异常。
                             note_external_open();
                             // `ShellExecuteExW` + COM 初始化，几十毫秒起步，不放 UI 线程。
-                            std::thread::spawn(move || {
+                            spawn_detached(move || {
                                 let result = match custom {
                                     Some(mut entry) => {
                                         // 模板里没写占位符 = 用户只想加几个开关参数，
@@ -15233,7 +15272,7 @@ impl App {
                             note_external_open();
                             // ShellExecuteEx 冷启动 OpenWith.exe 要几十毫秒到几百
                             // 毫秒，不放 UI 线程上赌运气。
-                            std::thread::spawn(move || {
+                            spawn_detached(move || {
                                 if let Err(e) = crate::sys::shell::show_open_with(&first) {
                                     crate::logal!("!! open_with {:?} failed: {}", first, e);
                                     let msg = e.to_string();
@@ -15266,7 +15305,7 @@ impl App {
                         // 记住点击那一刻的目录，只有还停在那儿才重列举。
                         let keep_path = self.state.active().active().path.clone();
                         // 建 .lnk = 碰磁盘 + COM，绝不能跑在 UI 线程上。
-                        std::thread::spawn(move || {
+                        spawn_detached(move || {
                             let result =
                                 crate::sys::shell::create_shortcuts(&paths, to_desktop, &suffix);
                             let _ = slint::invoke_from_event_loop(move || {
@@ -15369,7 +15408,7 @@ impl App {
                         }
                         self.archive_extract_picking = true;
                         let title = self.tr("选择解压目标文件夹").to_string();
-                        std::thread::spawn(move || {
+                        spawn_detached(move || {
                             let dest = crate::sys::pick::pick_folder_titled(&title);
                             let _ = slint::invoke_from_event_loop(move || {
                                 let Some(app) =
@@ -15444,6 +15483,9 @@ impl App {
                     self.sidebar_fingerprint = 0;
                 }
             }
+            // 与 Ctrl+C 同一条路径：内部剪贴板置「复制」，粘贴时按原名复制出去，
+            // 回收站里的条目保留。
+            "recycle-copy" => self.copy_selection(false),
             // 与 Ctrl+X 同一条路径：写入 Rove 内部剪贴板并置半透明剪切态，
             // 粘贴到普通目录时按唯一 Shell id 还原后再移动到目标目录。
             "recycle-cut" => self.copy_selection(true),
@@ -15572,7 +15614,7 @@ impl App {
         // 远端路径一律丢后台问，回来再投递；本地盘 stat 是微秒级，保持同步。
         if crate::fs::dir::is_remote_path(path) {
             let path = path.to_path_buf();
-            std::thread::spawn(move || {
+            spawn_detached(move || {
                 let is_dir = std::fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false);
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(app) = SESSION.with(|slot| slot.borrow().clone()) else {
@@ -15613,15 +15655,27 @@ impl App {
             return;
         };
         if self.state.active().active().path.as_deref() == Some(fs::drives::recycle_virtual_path().as_path()) {
-            // 同「还原」菜单项：还原动作放后台任务里做。
-            self.shell_new_watch = None;
-            self.submit_job(JobKind::RestoreRecycle {
-                keys: vec![entry.path.clone()],
-            });
-            self.sidebar_fingerprint = 0;
+            // 双击回收站条目 = 看属性。还原会把文件凭空放回原位置，误双击的
+            // 代价太大，所以还原只留给菜单里明确那一条。
+            crate::logv!("[act] 回收站条目双击 → 属性 path={:?}", entry.path);
+            if let Err(e) = crate::sys::shell::show_properties(&entry.path) {
+                self.set_status_job(self.trf("无法显示属性：{}", &[e.to_string()]));
+            }
             return;
         }
         self.open_path(&entry.path);
+    }
+
+    /// 内部「回收站剪贴板」此刻还有效吗？
+    ///
+    /// 系统剪贴板是唯一权威：内部那批只在**最近一次剪贴板操作就是我们**时才算数。
+    /// 别处（资源管理器 / 别的程序）一复制，系统序列号就变，内部这批立刻作废 ——
+    /// 否则在回收站 Ctrl+X、去资源管理器复制一批、回 Rove Ctrl+V，粘的仍是回收站
+    /// 那一批，用户看到的「粘贴」和剪贴板里实际的内容对不上。
+    fn recycle_clipboard_fresh(&self) -> bool {
+        self.state.clipboard_from_recycle
+            && !self.state.clipboard_paths.is_empty()
+            && self.state.recycle_clip_seq == clipboard::sequence()
     }
 
     /// 当前可粘贴的剪贴板状态：`(路径列表, 是否为移动)`。
@@ -15634,7 +15688,7 @@ impl App {
         if !files.paths.is_empty() {
             return (files.paths, files.operation == "move");
         }
-        if self.state.clipboard_from_recycle && !self.state.clipboard_paths.is_empty() {
+        if self.recycle_clipboard_fresh() {
             return (
                 self.state.clipboard_paths.clone(),
                 self.state.clipboard_operation == "move",
@@ -15664,21 +15718,31 @@ impl App {
             // 内部剪贴板同样存唯一 id：还原时按 id 精确命中，不会把同名
             // 条目一起还原；需要原位置时再按需查询。
             self.state.clipboard_from_recycle = true;
+            self.state.recycle_clip_seq = clipboard::sequence();
             self.state.clipboard_paths = paths.clone();
-            self.state.clipboard_operation = "move".into();
-            self.state.cut_paths = paths.into_iter().collect();
+            // 剪切 = 粘贴时还原并搬走（条目消失）；复制 = 按原名复制出去，
+            // 条目留在回收站里 —— 对应 `RestoreMove` / `RestoreCopy` 两条作业。
+            self.state.clipboard_operation = if is_move { "move".into() } else { "copy".into() };
+            self.state.cut_paths = if is_move {
+                paths.into_iter().collect()
+            } else {
+                Default::default()
+            };
             self.visible_cache = None;
             self.visible_cache_right = None;
             self.refresh_visible_rows();
-            self.set_status_job(self.trf(
-                "已剪切 {} 个回收站项目（粘贴即可移动到目标文件夹）",
-                &[self.state.clipboard_paths.len().to_string()],
-            ));
+            let n = self.state.clipboard_paths.len().to_string();
+            self.set_status_job(if is_move {
+                self.trf("已剪切 {} 个回收站项目", &[n])
+            } else {
+                self.trf("已复制 {} 个回收站项目", &[n])
+            });
             return;
         }
 
         // 常规目录正常写入系统剪贴板
         self.state.clipboard_from_recycle = false;
+        self.state.recycle_clip_seq = 0;
         // 记耗时：这条路径在界面线程上跑，一旦又混进磁盘/网络调用，
         // 这里会立刻显示出几百毫秒以上的「卡一下」。
         let started = std::time::Instant::now();
@@ -15728,7 +15792,8 @@ impl App {
         // 场景 1：在回收站视图内粘贴 -> 删除到回收站（与资源管理器语义一致）。
         if dest == fs::drives::recycle_virtual_path() {
             // 防护：回收站内部剪切的内容本就已在回收站中，不能再次删除。
-            if self.state.clipboard_from_recycle {
+            // 过期（系统剪贴板已被别处覆盖）就不算内部内容，按外部粘贴照常处理。
+            if self.recycle_clipboard_fresh() {
                 self.set_status_job(self.tr("这些项目已在回收站中"));
                 return;
             }
@@ -15747,12 +15812,18 @@ impl App {
         }
 
         // 场景 2：从回收站剪切后粘贴到常规目录 -> 先还原，再移动到目标目录。
-        if self.state.clipboard_from_recycle && !self.state.clipboard_paths.is_empty() {
+        if self.recycle_clipboard_fresh() {
             // 同样是「文件凭空出现在原目录」，作废「Shell 新建」快照。
             self.shell_new_watch = None;
-            let keys = std::mem::take(&mut self.state.clipboard_paths);
-            self.state.clipboard_from_recycle = false;
-            self.state.cut_paths.clear();
+            let keys = self.state.clipboard_paths.clone();
+            let is_move = self.state.clipboard_operation == "move";
+            if is_move {
+                // 剪切：粘贴完回收站里那条就没了，内部剪贴板一起清掉；
+                // 复制则留着，还能再粘到别处。
+                self.state.clipboard_from_recycle = false;
+                self.state.clipboard_paths.clear();
+                self.state.cut_paths.clear();
+            }
             self.visible_cache = None;
             self.visible_cache_right = None;
             // 还原 + 移动整条链都在后台任务里：还原会弹 Windows 的替换/跳过
@@ -15760,10 +15831,18 @@ impl App {
             if keys.is_empty() {
                 return;
             }
-            self.submit_job(JobKind::RestoreMove {
-                keys,
-                dest_dir: dest,
-            });
+            let kind = if is_move {
+                JobKind::RestoreMove {
+                    keys,
+                    dest_dir: dest,
+                }
+            } else {
+                JobKind::RestoreCopy {
+                    keys,
+                    dest_dir: dest,
+                }
+            };
+            self.submit_job(kind);
             self.sidebar_fingerprint = 0;
             return;
         }
@@ -17434,6 +17513,8 @@ impl App {
                 verb_delete: self.tr("删除").to_string(),
                 verb_open: self.tr("打开").to_string(),
                 drag_self,
+                drag_from_recycle: self.pane_is_recycle(),
+                recycle_vpath: crate::fs::drives::recycle_virtual_path(),
                 verb_no_move: self.tr("禁止移动自己").to_string(),
                 verb_no_delete: self.tr("禁止删除自己").to_string(),
                 fmt_to: self.tr("到").to_string(),
@@ -17477,11 +17558,17 @@ impl App {
         crumbs: &[CrumbDrop],
         last_crumb: i32,
         launch: Option<&std::path::Path>,
+        from_recycle: bool,
     ) {
         // 「松开左键」那条消息被 OLE 的模态循环吃掉了（DoDragDrop 自己捕获鼠标直到
         // 松手），Slint 收不到 up，按下状态就一直卡着：拖完之后点哪儿，那一次点击都
         // 被当成「上一下的释放」——焦点切不过去，拖出前的多选也会塌缩成拖的那一行。
         reset_pointer_press(&self.ui);
+        // 顺手把目标端回报的 effect 记下来：`Dropped` 携带的 `DropEffect` 是唯一
+        // 能看出「复制 / 移动 / 链接」的线索（我们自己的落点判定不看它）。
+        if let crate::sys::dnd::DragOutOutcome::Dropped(effect) = outcome {
+            logv!("[drag] 收尾：目标接受了拖放，effect={effect:?}");
+        }
         logv!("[drag] 合成 up 复位按下状态");
 
         // 拖到程序上松手：用它打开这批文件（不搬、不复制，也不进任务队列）。
@@ -17500,6 +17587,28 @@ impl App {
                 let recycle = zone.recycle;
                 let target = zone.target.clone();
                 self.apply_zone_drop(paths, recycle, target);
+            }
+        }
+
+        // 回收站条目拖出时 Shell 的数据对象里也可能没有 CF_HDROP，winit 于是送不来
+        // `DroppedFile`：落在 Rove 自己身上这一下只能在这里收。
+        //
+        // 判定用「光标此刻压在哪个顶层窗口上」，不用矩形包含：资源管理器的窗口
+        // 压在我们上面时，光标仍在我们的矩形里，那时**不能**再收一次 —— 同一次
+        // 放下会在两个程序里各执行一遍。
+        if from_recycle
+            && last_crumb < 0
+            && crate::sys::dnd::drag_released()
+            && matches!(outcome, crate::sys::dnd::DragOutOutcome::Dropped(_))
+        {
+            let on_us = match (get_window_hwnd(&self.ui), cursor_root_window()) {
+                (Some(mine), Some(root)) => mine == root,
+                _ => false,
+            };
+            if on_us {
+                logv!("[drag] 回收站条目落在本窗口 → 按拖拽快照处理");
+                // 认领在 `process_dropped_paths` 里做：winit 那条也会来，先到先得。
+                self.process_dropped_paths(paths.to_vec());
             }
         }
 
@@ -17546,11 +17655,10 @@ impl App {
     fn apply_zone_drop(&mut self, paths: &[PathBuf], recycle: bool, target: Option<PathBuf>) {
         if recycle {
             // 拖到回收站上松手：走正常的删除流程（Shell 确认 + 撤销记录）。
-            let in_recycle = self.state.active().active().path.as_deref()
-                == Some(fs::drives::recycle_virtual_path().as_path());
-            if in_recycle {
-                // 回收站里的条目是虚拟路径，再「删除到回收站」没有意义。
-                logv!("[drag] 当前就在回收站，忽略退回回收站");
+            if paths.iter().any(|p| is_recycle_entry_path(p)) {
+                // 回收站里的条目再「删除到回收站」没有意义：那是它自己的存储路径。
+                logv!("[drag] 回收站条目放回回收站 → 没有可放置的位置");
+                self.set_status_job(self.tr("没有可放置的位置"));
             } else if paths.iter().any(|p| is_drive_root(p)) {
                 self.reject_drive_drop();
             } else if paths.iter().any(|p| is_self_path(p)) {
@@ -17569,7 +17677,21 @@ impl App {
 
     fn process_external_drop(&mut self) {
         let paths = std::mem::take(&mut self.drop_buffer);
+        self.process_dropped_paths(paths);
+    }
+
+    /// 真正处理一次放下：`winit` 送来的外部拖入，和回收站条目拖回的收尾，
+    /// 都走这一条（后者没有 CF_HDROP，拿不到 `DroppedFile` 事件）。
+    fn process_dropped_paths(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() || self.ui.get_settings_open() {
+            return;
+        }
+        // 同一次放下可能来两遍，但**只有「来自回收站」那种**：winit 的
+        // `DroppedFile`（CF_HDROP）一遍，拖拽收尾我们自己按快照再收一遍。
+        // 闸门只挂这一种 —— 普通拖入只来一遍，挂了反而会把 2 秒内「同样几项
+        // 再复制一次」误判成重复，静默吞掉。
+        let from_recycle = paths.iter().any(|p| is_recycle_entry_path(p));
+        if from_recycle && !self.claim_zone_drop(&paths) {
             return;
         }
         // 整块磁盘不参与拖放：搬走 / 复制 / 删除一整块盘都不是这里该干的事。
@@ -17623,7 +17745,9 @@ impl App {
                 let zone = &zones[hit_index as usize];
                 let recycle = zone.recycle;
                 let target = zone.target.clone();
-                if self.claim_zone_drop(&paths) {
+                // 回收站来源的已经在上面认领过；普通拖入在这里认领（同一次放下
+                // 的窗口事件与收尾兜底不会把同一批文件搬两遍）。
+                if from_recycle || self.claim_zone_drop(&paths) {
                     self.apply_zone_drop(&paths, recycle, target);
                 }
                 return;
@@ -17658,7 +17782,8 @@ impl App {
         //     外部拖入和内部拖拽都会走到这里；内部那条在 `finish_posted_drag`
         //     也有一份兜底，共用 `claim_zone_drop`，同一批文件只启动一次。
         #[cfg(windows)]
-        if target_row >= 0 && !self.pane_at_is_recycle(target_pane) {
+        // 回收站来源不认「用程序打开」（见上方卡片那一段的注释）。
+        if target_row >= 0 && !self.pane_at_is_recycle(target_pane) && !from_recycle {
             let hit = self
                 .state
                 .active()
@@ -17687,6 +17812,25 @@ impl App {
                     }
                 }
             }
+        }
+
+        // 1c. 落到回收站面板：整块只有一个动作，与拖拽卡片写的一致。
+        //     外部拖入、内部跨栏拖拽都走这里；回收站里的条目落回回收站只报
+        //     「没有可放置的位置」，不会把自己的存储路径再删一遍。
+        if self.pane_at_is_recycle(target_pane) {
+            if paths.iter().any(|p| is_recycle_entry_path(p)) {
+                logv!("[drag] 回收站条目落到回收站面板 → 没有可放置的位置");
+                self.set_status_job(self.tr("没有可放置的位置"));
+            } else if paths.iter().any(|p| is_self_path(p)) {
+                self.set_status_job(self.tr("禁止删除自己"));
+            } else {
+                logln!("[drag] 落到回收站面板 → 删除 {} 项", paths.len());
+                self.submit_job(JobKind::Delete {
+                    paths: paths.to_vec(),
+                    to_trash: true,
+                });
+            }
+            return;
         }
 
         // 2. 确定目标目录（先取出 owned 值，避免持有 self.state 借用时再调 &mut self）
@@ -17775,6 +17919,36 @@ impl App {
             self.set_status_job(self.tr("禁止移动自己"));
             return;
         }
+        // 从回收站拖出来（源的 path 是 `$R` 存储路径）：普通 Move 会把 `$I`
+        // 侧车文件留在回收站里，条目变成孤儿。所以：
+        //   Ctrl  = 复制出去（按原名落盘，回收站条目保留）；
+        //   其它  = 还原（还原到原位置，再按同盘移动 / 跨盘复制挪到目标），
+        //           Shift 与默认同义 —— 「还原」本身就是移动语义，没有第三种。
+        if paths.iter().any(|p| is_recycle_entry_path(p)) {
+            if ctrl {
+                logln!(
+                    "[drag] 从回收站拖出 {} 项 → 复制到 {:?}（条目保留）",
+                    paths.len(),
+                    target_dir
+                );
+                self.submit_job(JobKind::RestoreCopy {
+                    keys: paths,
+                    dest_dir: target_dir,
+                });
+            } else {
+                logln!(
+                    "[drag] 从回收站拖出 {} 项 → 还原并移动到 {:?}",
+                    paths.len(),
+                    target_dir
+                );
+                self.submit_job(JobKind::RestoreMove {
+                    keys: paths,
+                    dest_dir: target_dir,
+                });
+            }
+            return;
+        }
+
         // 预测粘贴后的新路径，供列举就位后滚进可视区（预测不准也不会误滚）。
         // 拖放的目标栏由光标位置决定（见上面的 target_pane），揭示必须跟着它。
         self.expect_new_entries(&paths, &target_dir, target_pane);
@@ -18161,6 +18335,24 @@ fn setup_timers(app: &Rc<RefCell<App>>) {
 
     // 采样「前台是不是别人」：给按键处理判「这次按键是不是刚被别的程序扔过来的」。
     note_foreign_foreground();
+
+    // 内部「回收站剪贴板」只在系统剪贴板没被别人改过时才算数：序号一变就作废，
+    // 顺手清掉剪切半透明与「可粘贴」，否则界面还在按旧的一批说话（用户已经在
+    // 资源管理器复制了新文件，Rove 却仍显示回收站那批可以粘贴）。
+    {
+        let mut app = app.borrow_mut();
+        if app.state.clipboard_from_recycle && !app.recycle_clipboard_fresh() {
+            logv!("[clipboard] 系统剪贴板已被别处改写 → 作废内部回收站剪贴板");
+            app.state.clipboard_from_recycle = false;
+            app.state.clipboard_paths.clear();
+            app.state.recycle_clip_seq = 0;
+            app.state.cut_paths.clear();
+            app.visible_cache = None;
+            app.visible_cache_right = None;
+            app.refresh_visible_rows();
+            app.sync_status();
+        }
+    }
 
     // 标签拖拽没人收尾时兜底复位。只在「物理左键已松开」时动手：正常拖拽
     // 松手时 phase 2 会先把状态取走，这里就不会重复动作；反过来，如果那一次
@@ -19129,11 +19321,11 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
             let Some(app) = app.upgrade() else { return };
             app.borrow_mut().flush_pending_search();
             let (current, sort) = {
-                let app = app.borrow();
+                let Ok(app) = app.try_borrow() else { return; };
                 (app.state.active().active().path.clone(), app.state.active().active().sort)
             };
             app.borrow_mut().state.new_tab(current, sort);
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             app.sync_active_tab();
             app.reload_active();
             app.ui.invoke_scroll_tabs_to_end();
@@ -19149,7 +19341,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_tab_activated(move |id| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             // 拖动交换松手会补发一次 clicked，丢弃它（400ms 上限，不误伤下次点击）。
             if let Some(at) = app.suppress_tab_click.take() {
                 if at.elapsed() < std::time::Duration::from_millis(400) {
@@ -19188,7 +19380,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_tab_closed(move |id| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             // 与 Ctrl+W 同一条路：最后一个标签 = 结束会话（仅保留守护进程）。
             app.close_tab_by_id(id as u32);
         });
@@ -19253,9 +19445,25 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         });
     }
     {
+        let app = Rc::downgrade(app);
         // 诊断：地址栏面包屑流几何。窄窗口出现“地址栏空白”时，看这三个数就知道
         // 是内容宽度算错（content_w <= view_w 但 n > 0 仍看不到）、还是偏移越界。
         upgrade().on_crumb_dbg(move |view_w, content_w, content_x, n, pref_w| {
+            // 按值节流：Slint 每次布局/绘制都会回传同一组数，不节流就是几百行
+            // 一模一样的日志（以前实测相邻重复行一大片），异常反而被埋掉。
+            let sig = (
+                view_w.to_bits(),
+                content_w.to_bits(),
+                content_x.to_bits(),
+                n as u32,
+                pref_w.to_bits(),
+            );
+            let Some(app) = app.upgrade() else { return };
+            let Ok(mut app) = app.try_borrow_mut() else { return };
+            if app.crumb_log_sig.as_ref() == Some(&sig) {
+                return;
+            }
+            app.crumb_log_sig = Some(sig);
             logv!(
                 "[crumb] n={} view={:.1} content={:.1} x={:.1} pref={:.1}",
                 n, view_w, content_w, content_x, pref_w
@@ -19338,7 +19546,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         });
         upgrade().on_file_name_overlay_right_clicked(move |pane, owner, hit, x, y| {
             let Some(app) = overlay_right_app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             let pane = pane.max(0) as usize;
             // `hit` 是浮层下面那一刻真正压着的行（-1 = 空白）。浮层向下伸出
             // 自己的格子是常态，落在别处时要按**那里的**行/空白处理，
@@ -19413,7 +19621,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         });
         upgrade().on_file_name_overlay_clicked(move |pane, owner, hit, x, y| {
             let Some(app) = overlay_app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             let pane = pane.max(0) as usize;
             let (expand, hover) = app.overlay_indices(pane);
             logln!(
@@ -19511,7 +19719,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         });
         upgrade().on_file_overlay_hover(move |pane, inside| {
             let Some(app) = overlay_hover_app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             let p = pane.clamp(0, 1) as usize;
             app.overlay_hovered[p] = inside;
             if !inside {
@@ -19531,7 +19739,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         });
         upgrade().on_file_hover_row(move |pane, index| {
             let Some(app) = hover_app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             let p = pane.clamp(0, 1) as usize;
             app.cell_hovered[p] = index;
             // 指针还在浮层上时，格子自己的 hover=false 不能把悬停清掉，
@@ -19597,7 +19805,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_file_scroll_dbg(move |pane, offset, ch, vh, miny, cy| {
             let Some(app) = app.upgrade() else { return };
-            let app = app.borrow();
+            let Ok(app) = app.try_borrow() else { return; };
             // 只在重命名期间落日志（正是排查窗口），平时完全静默。
             if app.ui.get_rename_path().is_empty() {
                 return;
@@ -19617,7 +19825,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_file_scroll_changed(move |offset| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             // 核心修复：切标签期间忽略因布局 Clamp 产生的残留滚动事件。
             if app.syncing_tab { return; }
 
@@ -19662,7 +19870,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_file_rename_dbg(move |pane, kind, has_focus| {
             let Some(app) = app.upgrade() else { return };
-            let app = app.borrow();
+            let Ok(app) = app.try_borrow() else { return; };
             crate::logv!(
                 "[rename-dbg] pane={} kind={} has_focus={} rename_path_len={}",
                 pane,
@@ -19691,7 +19899,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
             let app = app.clone();
             upgrade().on_file_col_resized(move |pane, index, width, name_w| {
                 let Some(app) = app.upgrade() else { return };
-                let mut app = app.borrow_mut();
+                let Ok(mut app) = app.try_borrow_mut() else { return; };
                 record_col_width(&mut app, pane.max(0) as usize, index, width, name_w);
             });
         }
@@ -19765,7 +19973,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
                 guard.set_status_job(too_long);
                 return;
             }
-            let app = app.borrow();
+            let Ok(app) = app.try_borrow() else { return; };
             // 不在输入过程中回写文本：Slint 的 TextInput 被外部改 text 后，
             // 光标（按字符索引维护）会错位，用户继续输入就会插进扩展名内部，
             // 表现为 `.mp4` 被插成 `.xmpx4`。TextInput 也没有 max-length 之类的
@@ -19808,7 +20016,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let wheel_app = app.clone();
         upgrade().on_file_scroll_user_input(move |_pane| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             // 用户真的在滚轮/拖滚动条：立即解除重命名期的假滚动拦截。
             app.rename_scroll_guard = None;
             // 也记一笔给「空闲时静默重排」用（别在人家滚的时候重排）。
@@ -19828,7 +20036,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_file_scroll_changed_right(move |offset| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             // 核心修复：切标签期间忽略因布局 Clamp 产生的残留滚动事件。
             if app.syncing_tab { return; }
 
@@ -19875,7 +20083,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_split_ratio_changed(move |ratio| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             let active_tab = app.state.active_tab;
             if let Some(tab) = app.state.tabs.get_mut(active_tab) {
                 tab.split_ratio = ratio.clamp(0.2, 0.8);
@@ -19899,7 +20107,10 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_columns_hit_test(move |pane, x, y| {
             let Some(app) = app.upgrade() else { return -1 };
-            let app = app.borrow();
+            // 命中测试是 Slint 在布局/绘制里同步问的，可能正好撞上我们自己的
+            // `borrow_mut()`（拖放收尾那一下就是这样崩的）→ 抢不到就回 -1，
+            // 这一帧当作没命中，下一帧再算。
+            let Ok(app) = app.try_borrow() else { return -1 };
             app.columns_hit(pane.max(0) as usize, x as f32, y as f32)
         });
     }
@@ -19908,7 +20119,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_column_window_changed(move |pane, x| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             // 值由回调参数带过来：这里读 `scroll-x-out` 只会拿到上一帧的旧值（0）。
             let sx = (x as f32).max(0.0);
             crate::logv!("[scrollx] event pane={pane} x={sx:.1}");
@@ -19972,7 +20183,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_file_rubber_band_selected(move |x1, y1, x2, y2| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             app.handle_rubber_band_select(x1, y1, x2, y2);
         });
     }
@@ -19980,7 +20191,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_file_rubber_band_move(move |x1, y1, x2, y2| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             app.handle_rubber_band_move(x1, y1, x2, y2);
         });
     }
@@ -19997,7 +20208,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_file_rename_cancelled(move || {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             // 取消只有 Esc 一条路（回车、点别处走的都是提交），先取出目标路径。
             let cancelled = PathBuf::from(app.ui.get_rename_path().to_string());
             app.ui.set_rename_path(SharedString::default());
@@ -20022,7 +20233,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_staging_item_removed(move |index| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             let index = index as usize;
             if index < app.state.staging.len() {
                 app.state.staging.remove(index);
@@ -20034,7 +20245,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_staging_clear_requested(move || {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             app.state.staging.clear();
             app.sync_staging();
         });
@@ -20108,7 +20319,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_refresh_requested(move || {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             app.user_refresh_active();
             app.request_sidebar_probe();
         });
@@ -20141,7 +20352,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_check_updates_toggled(move |enabled| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             app.config.check_updates = enabled;
             app.config.save();
             logln!("[update] 自动检查更新 = {enabled}");
@@ -20192,7 +20403,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
                 return;
             }
             let is_update_notice = {
-                let app = app.borrow();
+                let Ok(app) = app.try_borrow() else { return; };
                 !app.update_notice.is_empty() && app.update_notice == text
             };
             if is_update_notice {
@@ -20203,7 +20414,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
             }
             match ops::clipboard::set_text(&text) {
                 Ok(()) => {
-                    let app = app.borrow();
+                    let Ok(app) = app.try_borrow() else { return; };
                     let message = app.tr("已复制到剪贴板").to_string();
                     app.set_status_job(message);
                 }
@@ -20217,12 +20428,12 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         upgrade().on_about_copy_clicked(move || {
             let Some(app) = app.upgrade() else { return };
             let text = {
-                let app = app.borrow();
+                let Ok(app) = app.try_borrow() else { return; };
                 crate::about::clipboard_text(&app.config.language)
             };
             match ops::clipboard::set_text(&text) {
                 Ok(()) => {
-                    let app = app.borrow();
+                    let Ok(app) = app.try_borrow() else { return; };
                     let message = app.tr("已复制到剪贴板").to_string();
                     app.set_status_job(message);
                 }
@@ -20235,7 +20446,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_settings_nav_changed(move |id| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             let subpage = match id.as_str() {
                 "search" => crate::state::SettingsSubpage::SearchAndIndex,
                 "context" => crate::state::SettingsSubpage::ContextMenu,
@@ -20258,7 +20469,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         upgrade().on_search_rescan_clicked(move || {
             let Some(app) = app.upgrade() else { return };
             crate::search::index::rebuild();
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             // 登记一次：扫完由 finish_index_rescan 把这句话换成完成信息。
             app.index_rescan_status = true;
             app.sync_settings();
@@ -20269,7 +20480,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_search_drive_toggled(move |letter, indexed| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             let letter = letter.to_string().to_ascii_uppercase();
             if indexed {
                 app.config.search_excluded_drives.retain(|d| d != &letter);
@@ -20285,12 +20496,12 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         // 核心修复：在后台线程弹出文件夹选择框，避免阻塞 Slint 主线程导致吸附窗卡死无法渲染。
         // App 句柄非 Send，故后台线程只负责弹窗取路径，结果通过 SESSION 在主线程事件循环内写回。
         upgrade().on_search_pick_folder_clicked(move || {
-            std::thread::spawn(|| {
+            spawn_detached(|| {
                 // pick_folder_path 内部已自行初始化 COM(STA)，无需在此重复。
                 if let Some(folder) = crate::sys::pick::pick_folder_path() {
                     let _ = slint::invoke_from_event_loop(move || {
                         let Some(app) = SESSION.with(|slot| slot.borrow().clone()) else { return };
-                        let mut app = app.borrow_mut();
+                        let Ok(mut app) = app.try_borrow_mut() else { return; };
                         if !app.config.search_excluded_paths.contains(&folder) {
                             // 头插：新加的排在最左侧，避免被横向滚动条遮挡
                             app.config.search_excluded_paths.insert(0, folder);
@@ -20307,7 +20518,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_search_add_exclusion_clicked(move || {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             let text = app.ui.get_search_exclude_input().trim().to_string();
 
             if text.is_empty() {
@@ -20329,7 +20540,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_search_reset_exclusions_clicked(move || {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             // 一键清空自定义规则（恢复至仅有硬保护内置项的状态）。
             if !app.config.search_excluded_paths.is_empty() {
                 app.config.search_excluded_paths.clear();
@@ -20343,7 +20554,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_search_remove_exclusion_clicked(move |path| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             let p_str = path.to_string();
             app.config.search_excluded_paths.retain(|p| p != &p_str);
             app.config.save();
@@ -20355,7 +20566,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_menu_hide_add_clicked(move || {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             let text = app.ui.get_menu_hide_input().trim().to_string();
             if text.is_empty() {
                 return;
@@ -20374,7 +20585,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_menu_hide_remove_clicked(move |keyword| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             let k = keyword.to_string();
             let before = app.config.context_menu_hide.len();
             app.config.context_menu_hide.retain(|x| x != &k);
@@ -20388,7 +20599,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_menu_hide_restore_clicked(move || {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             // 恢复为默认项（含用户自定义的全部清掉，与搜索页「恢复」语义一致）。
             let defaults = crate::config::default_context_menu_hide();
             if app.config.context_menu_hide != defaults {
@@ -20402,7 +20613,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_search_idle_toggled(move |enabled| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             app.config.search_idle_rescan_minutes = if enabled { 60 } else { 0 };
             app.config.save();
             app.sync_settings();
@@ -20412,7 +20623,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_search_idle_minutes_changed(move |mins| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             app.config.search_idle_rescan_minutes = mins.clamp(10, 360) as u32;
             app.config.save();
         });
@@ -20421,7 +20632,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_search_max_results_changed(move |res| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             app.config.search_max_results = res.clamp(100, 10000) as usize;
             app.config.save();
         });
@@ -20430,7 +20641,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_settings_shortcut_record(move |id, slot| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             let key = format!("{}:{}", id, slot);
             app.recording_shortcut = Some((id.to_string(), slot as usize));
             app.ui.set_settings_recording_item(key.into());
@@ -20440,7 +20651,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_settings_shortcut_reset(move |id, _slot| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             app.config.shortcuts.remove(id.as_str());
             app.config.save();
             app.keymap = crate::ops::keymap::Keymap::new(&app.config.shortcuts);
@@ -20451,7 +20662,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_settings_shortcut_unbind(move |id, slot| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             let id_str = id.to_string();
             let defaults = app
                 .keymap
@@ -20472,7 +20683,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_settings_shortcut_add_alternate(move |id| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             let id_str = id.to_string();
             let defaults = app
                 .keymap
@@ -20491,7 +20702,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_settings_shortcut_remove_alternate(move |id, slot| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             let id_str = id.to_string();
             let defaults = app
                 .keymap
@@ -20514,7 +20725,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_settings_shortcut_reset_all(move || {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             app.config.shortcuts.clear();
             app.config.save();
             app.keymap = crate::ops::keymap::Keymap::new(&app.config.shortcuts);
@@ -20530,7 +20741,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let auto_edit_app = app.clone();
         upgrade().on_auto_edit_path_on_new_tab_toggled(move |enabled| {
             let Some(app) = auto_edit_app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             app.config.auto_edit_path_on_new_tab = enabled;
             app.config.save();
             app.ui.set_auto_edit_path_on_new_tab(enabled);
@@ -20539,7 +20750,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let lowmem_app = app.clone();
         upgrade().on_low_memory_mode_toggled(move |enabled| {
             let Some(app) = lowmem_app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             app.config.low_memory_mode = enabled;
             app.config.save();
             app.ui.set_low_memory_mode(enabled);
@@ -20550,7 +20761,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let sysmenu_app = app.clone();
         upgrade().on_system_menu_toggled(move |enabled| {
             let Some(app) = sysmenu_app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             app.config.system_menu = enabled;
             app.config.save();
             app.ui.set_system_menu(enabled);
@@ -20569,7 +20780,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
                 _ => "winrar",
             };
             {
-                let mut app = app.borrow_mut();
+                let Ok(mut app) = app.try_borrow_mut() else { return; };
                 if app.config.archive_tool == id {
                     return;
                 }
@@ -20581,7 +20792,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         });
         upgrade().on_explorer_takeover_toggled(move |enabled| {
             let Some(app) = takeover_app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             // 菜单文字跟随界面语言（写进注册表，资源管理器直接显示这个字符串）。
             let label = i18n::text(&app.config.language, "用 Rove 打开");
             if let Err(err) = crate::sys::integration::sync(enabled, &label) {
@@ -20600,7 +20811,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let autostart_app = app.clone();
         upgrade().on_autostart_toggled(move |enabled| {
             let Some(app) = autostart_app.upgrade() else { return };
-            let app = app.borrow();
+            let Ok(app) = app.try_borrow() else { return; };
             if let Err(err) = crate::sys::autostart::set_enabled(enabled) {
                 logln!("!! 开机自启动{}失败：{err}", if enabled { "开启" } else { "关闭" });
                 app.set_status_job(app.trf("开机自启动未生效：{}", &[err]));
@@ -20619,7 +20830,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let indep_app = app.clone();
         upgrade().on_independent_view_toggled(move |enabled| {
             let Some(app) = indep_app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             app.config.independent_view = enabled;
             app.config.save();
             app.ui.set_independent_view(enabled);
@@ -20633,7 +20844,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let hw_app = app.clone();
         upgrade().on_hardware_renderer_toggled(move |enabled| {
             let Some(app) = hw_app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             app.config.hardware_renderer = enabled;
             app.config.save();
             app.ui.set_hardware_renderer(enabled);
@@ -20642,7 +20853,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         });
         upgrade().on_show_hidden_toggled(move |enabled| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             app.config.show_hidden = enabled;
             app.config.save();
             app.ui.set_show_hidden(enabled); // 核心修复：实时回填 UI 状态，开关才会翻转
@@ -20657,7 +20868,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         // 通用设置：显示语言（即时换整套文案）与启动时打开。
         upgrade().on_language_changed(move |index| {
             let Some(app) = lang_app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             app.config.language = match index {
                 1 => "zh-CN",
                 2 => "en",
@@ -20681,7 +20892,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         upgrade().on_theme_changed(move |index| {
             let Some(app) = theme_app.upgrade() else { return };
             let (choice, ui) = {
-                let mut app = app.borrow_mut();
+                let Ok(mut app) = app.try_borrow_mut() else { return; };
                 app.config.theme = match index {
                     1 => ThemeChoice::Light,
                     2 => ThemeChoice::Dark,
@@ -20703,7 +20914,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         });
         upgrade().on_startup_changed(move |index| {
             let Some(app) = startup_app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             app.config.startup_tab = if index == 1 { "computer" } else { "last_tabs" }.to_string();
             app.config.save();
         });
@@ -20712,7 +20923,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_settings_action_toggled(move |id, enabled| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             let id = id.to_string();
             if let Some(idx) = app.actions.iter().position(|a| a.id == id) {
                 app.actions[idx].enabled = enabled;
@@ -20727,7 +20938,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_settings_group_toggled(move |name, expanded| {
             let Some(app) = app.upgrade() else { return };
-            let app = app.borrow();
+            let Ok(app) = app.try_borrow() else { return; };
             // 分组展开状态保存在 UI 模型里（重进设置页会重置）。
             let model = app.ui.get_settings_action_groups();
             for i in 0..model.row_count() {
@@ -20788,7 +20999,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_settings_action_edit(move |id| {
             let Some(app) = app.upgrade() else { return };
-            let app = app.borrow();
+            let Ok(app) = app.try_borrow() else { return; };
             let id = id.to_string();
             if let Some(a) = app.actions.iter().find(|a| a.id == id) {
                 app.ui.set_settings_editor_title(app.tr("编辑动作"));
@@ -20819,7 +21030,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_settings_action_delete(move |id| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             let id = id.to_string();
             app.actions.retain(|a| a.id != id);
             app.save_actions_and_reload();
@@ -20832,7 +21043,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_settings_action_reset(move |id| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             let id = id.to_string();
             if let Some(a) = app.actions.iter_mut().find(|a| a.id == id) {
                 a.program.clear();
@@ -20863,7 +21074,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_settings_editor_save(move |id, label, group, target, extensions, program, args| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             let id = id.to_string();
             let extensions: Vec<String> = extensions
                 .split(',')
@@ -20940,7 +21151,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
             let Some(app) = app.upgrade() else { return };
             // 一次只弹一个：选择框不再阻塞界面，连点两下会叠出两个系统对话框。
             {
-                let mut app = app.borrow_mut();
+                let Ok(mut app) = app.try_borrow_mut() else { return; };
                 if app.settings_program_picking {
                     return;
                 }
@@ -20950,13 +21161,13 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
             // 嵌套消息循环把 Slint 的定时器堵死，吸附窗就渲染不出来 —— 表现就是
             // 「执行路径这里没有吸附窗」。压缩关联项的执行路径走的是同一个
             // 回调，一起修好。
-            std::thread::spawn(move || {
+            spawn_detached(move || {
                 let path = crate::sys::pick::pick_program_path();
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(app) = SESSION.with(|slot| slot.borrow().clone()) else {
                         return;
                     };
-                    let mut app = app.borrow_mut();
+                    let Ok(mut app) = app.try_borrow_mut() else { return; };
                     app.settings_program_picking = false;
                     let Some(path) = path else { return };
                     app.ui.set_settings_editor_program(path.into());
@@ -21068,7 +21279,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_sidebar_width_changed(move |w| {
             let Some(app) = app.upgrade() else { return };
-            let mut app = app.borrow_mut();
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
             // 防御：窗口最小化时上报的宽度可能是 0/异常小值，不写配置。
             if !(70.0..=1200.0).contains(&w) {
                 logln!("[sidebar] !! ignore width {} (out of range)", w);
@@ -21172,6 +21383,10 @@ struct PendingDrag {
     verb_open: String,
     /// 拖的东西里有 Rove 自己：移动 / 删除要拦，卡片直接写禁止原因。
     drag_self: bool,
+    /// 拖的来源是回收站（`$R` 条目）：落回回收站区域只会得到「没有可放置的位置」。
+    drag_from_recycle: bool,
+    /// 回收站虚拟路径的快照（拖拽闭包里不能借 `state`）。
+    recycle_vpath: PathBuf,
     /// 被拦时卡片上的话（「禁止移动自己」/「禁止删除自己」）。
     verb_no_move: String,
     verb_no_delete: String,
@@ -21267,6 +21482,8 @@ fn run_pending_drag() {
         // 回收站没有路径，名字直接取本地化的「回收站」。
         let recycle_name = pending.recycle_name.clone();
         let drag_self = pending.drag_self;
+        let drag_from_recycle = pending.drag_from_recycle;
+        let recycle_vpath = pending.recycle_vpath.clone();
         let verb_no_move = pending.verb_no_move.clone();
         let verb_no_delete = pending.verb_no_delete.clone();
         let scale = pending.scale;
@@ -21278,7 +21495,12 @@ fn run_pending_drag() {
         let last_launch = last_launch.clone();
         let lnk_targets = pending.lnk_targets.clone();
         let verb_open = pending.verb_open.clone();
-        crate::sys::dnd::begin_drag_out(&pending.paths, pending.icon_px, hwnd, move || {
+        crate::sys::dnd::begin_drag_out(
+            &pending.paths,
+            pending.icon_px,
+            hwnd,
+            drag_from_recycle,
+            move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             let Some((lx, ly)) = cursor_window_logical(&ui, scale) else {
                 return;
@@ -21397,7 +21619,22 @@ fn run_pending_drag() {
                 } else {
                     (0, -1)
                 };
-                if pane < 2 {
+                // 落到回收站面板：整块只有一个动作。普通来源 → 删除到回收站；
+                // 来源本身就是回收站条目（`$R`）→ 没有可放置的位置。行级落点
+                // 一律不参与 —— 回收站里既不该亮行，也不该「拖到 exe 上用程序
+                // 打开」（那等于把文件交给一个已经被删掉的程序）。
+                let pane_is_recycle = pane < 2
+                    && pane_dirs[pane].as_deref() == Some(recycle_vpath.as_path());
+                if pane_is_recycle {
+                    hover_index = -1;
+                    hover_index_right = -1;
+                    if drag_from_recycle {
+                        target = None;
+                    } else {
+                        to_recycle = true;
+                        target = None;
+                    }
+                } else if pane < 2 {
                     match pane_rows[pane].get(idx.max(0) as usize) {
                         Some((true, path)) if idx >= 0 => {
                             target = Some(path.clone());
@@ -21426,18 +21663,22 @@ fn run_pending_drag() {
                                 hover_index_right = idx;
                             }
                         }
-                        Some((false, path)) if idx >= 0 => match launch_of(path) {
-                            Some(program) => {
-                                launch_row = Some(path.clone());
-                                launch_program = Some(program);
-                                if pane == 0 {
-                                    hover_index = idx;
-                                } else {
-                                    hover_index_right = idx;
+                        // 回收站来源不认「用程序打开」：交出去的是 `$R` 存储路径，
+                        // 目标程序拿到的根本不是原名文件。当作普通行 → 落到该目录。
+                        Some((false, path)) if idx >= 0 && !drag_from_recycle => {
+                            match launch_of(path) {
+                                Some(program) => {
+                                    launch_row = Some(path.clone());
+                                    launch_program = Some(program);
+                                    if pane == 0 {
+                                        hover_index = idx;
+                                    } else {
+                                        hover_index_right = idx;
+                                    }
                                 }
+                                None => target = pane_dirs[pane].clone(),
                             }
-                            None => target = pane_dirs[pane].clone(),
-                        },
+                        }
                         _ => target = pane_dirs[pane].clone(),
                     }
                 }
@@ -21502,7 +21743,10 @@ fn run_pending_drag() {
                     let (verb, kind) = if key_down(VK_CONTROL) {
                         // 复制出去不改变原位置，允许。
                         (verb_copy.clone(), 1)
-                    } else if key_down(VK_SHIFT) || same_volume(&first_path, dir) {
+                    } else if drag_from_recycle
+                        || key_down(VK_SHIFT)
+                        || same_volume(&first_path, dir)
+                    {
                         if drag_self {
                             // 移动会把 Rove 自己搬走，路径就废了。
                             (verb_no_move.clone(), 3)
@@ -21595,12 +21839,38 @@ fn run_pending_drag() {
             &pending.crumbs,
             last_crumb.get(),
             launch.as_deref(),
+            pending.drag_from_recycle,
         );
         return;
     }
     crate::logln!("!! [drag] 收尾时 App 正被借用，跳过落点处理");
     if let Some(ui) = pending.ui.upgrade() {
         clear_drag_visuals(&ui);
+    }
+}
+
+/// 光标此刻压在哪一个**顶层**窗口上（HWND）。
+///
+/// 拖放收尾用它判断「这次放下交给了谁」：只有落在 Rove 自己的窗口上，才由我们
+/// 补收一遍（winit 未必来得及送 `DroppedFile`）；落在别的程序窗口上就直接放手，
+/// 哪怕那块屏幕区域被 Rove 的矩形覆盖也一样。
+#[cfg(windows)]
+fn cursor_root_window() -> Option<isize> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetCursorPos, WindowFromPoint, GA_ROOT,
+    };
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) == 0 {
+            return None;
+        }
+        let hit = WindowFromPoint(pt);
+        if hit.is_null() {
+            return None;
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        Some(if root.is_null() { hit as isize } else { root as isize })
     }
 }
 
@@ -22638,7 +22908,7 @@ fn spawn_history_prune() {
         }
         *last = Some(std::time::Instant::now());
     }
-    std::thread::spawn(|| {
+    spawn_detached(|| {
         let removed = crate::search::jump::prune_missing();
         if removed == 0 {
             return;
@@ -22803,7 +23073,7 @@ pub(crate) fn init_dialog_jump(language: &str, theme: ThemeChoice) {
                     logln!("[rove:dialog_jump] 跳转已发起 -> {}", path);
                     // 历史记录写盘丢到后台线程：同步磁盘 IO 会破坏输入法的 IME 上下文。
                     let recorded = path.to_string();
-                    std::thread::spawn(move || {
+                    spawn_detached(move || {
                         crate::search::jump::record_history(Path::new(&recorded));
                     });
                 }
@@ -22812,7 +23082,7 @@ pub(crate) fn init_dialog_jump(language: &str, theme: ThemeChoice) {
                     // 失败**不写历史**：否则这条死路径会一直挂在「最近」里，
                     // 下次再点还是失败。已经写过的顺手剔掉。
                     let dead = path.to_string();
-                    std::thread::spawn(move || {
+                    spawn_detached(move || {
                         crate::search::jump::forget(Path::new(&dead));
                     });
                     // 失效跳转会改写对话框地址栏、可能顺带让它挪位置/改大小：
@@ -23301,7 +23571,7 @@ pub fn run() {
                 .unwrap_or(false)
         });
         if enabled {
-            std::thread::spawn(|| {
+            spawn_detached(|| {
                 std::thread::sleep(std::time::Duration::from_secs(10));
                 let _ = slint::invoke_from_event_loop(|| {
                     let session = SESSION.with(|slot| slot.borrow().clone());
@@ -25717,7 +25987,7 @@ fn batch_apply(
     let items: Vec<crate::ops::batch_rename::PlanItem> =
         plan.iter().map(|(_, p)| p.clone()).collect();
     // 磁盘操作一律离开界面线程：网络盘上一次 rename 就能卡住整个窗口。
-    std::thread::spawn(move || {
+    spawn_detached(move || {
         let summary = crate::ops::batch_rename::execute(&items);
         let done = summary.renamed_items.clone();
         let failed = summary.failed.clone();
