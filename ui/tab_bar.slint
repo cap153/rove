@@ -1,3 +1,115 @@
+// 窗口控制按钮组（设置 / 最小化 / 最大化 / 关闭）。
+// 默认在顶栏最右侧；「垂直标签页」模式下顶栏整行收起，这组按钮改挂到工具栏
+// 搜索框右边（见 main_window.slint），样式与尺寸完全一致。
+export component WindowControls inherits HorizontalLayout {
+    in-out property <bool> settings-open: false;
+    callback settings_requested();
+    callback window_minimize();
+    callback window_maximize();
+    callback window_close();
+
+    min-width: 170px;        // 锁定 170px：布局收缩时也不允许压到按钮
+    max-width: 170px;
+    horizontal-stretch: 0;   // 严禁在窗口缩窄时被压缩
+    spacing: 0px;
+    // 组件根不能写 `parent.height`：撑满实例所在的布局行（顶栏 38px / 工具栏 44px）。
+    height: 100%;
+
+            // 设置齿轮（排在最小化左侧，36px）。
+            // 设置页打开时：底色主题色淡羹 + 图标换成主题色版，再点一下收起。
+            Rectangle {
+                width: 36px;
+                height: parent.height;
+                background: root.settings-open
+                    ? Theme.accent.transparentize(0.82)
+                    : (settings-ta.has-hover ? Theme.bg-hover : transparent);
+                animate background { duration: 120ms; easing: ease-out; }
+
+                Image {
+                    width: 14px;
+                    height: 14px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    source: root.settings-open
+                        ? (Theme.dark
+                            ? @image-url("../assets/ui/settings-accent-dark.png")
+                            : @image-url("../assets/ui/settings-accent-light.png"))
+                        : (Theme.dark
+                            ? @image-url("../assets/ui/settings-on-dark.png")
+                            : @image-url("../assets/ui/settings-on-light.png"));
+                    opacity: (root.settings-open || settings-ta.has-hover) ? 1.0 : 0.82;
+                }
+                settings-ta := TouchArea {
+                    clicked => { root.settings_requested(); }
+                }
+            }
+
+            // 最小化：精准 10px × 1.1px 纤细横线
+            Rectangle {
+                width: 44px;
+                height: parent.height;
+                background: min-ta.has-hover ? Theme.bg-hover : transparent;
+
+                Image {
+                    width: 13px;
+                    height: 13px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    source: Theme.dark
+                        ? @image-url("../assets/ui/winmin-on-dark.png")
+                        : @image-url("../assets/ui/winmin-on-light.png");
+                    opacity: min-ta.has-hover ? 1.0 : 0.82;
+                }
+                min-ta := TouchArea {
+                    clicked => { root.window_minimize(); }
+                }
+            }
+
+            // 最大化 / 还原：9.5px × 9.5px、1.1px 框宽、1.5px 柔和微圆角（对标 Sigma 质感）
+            Rectangle {
+                width: 44px;
+                height: parent.height;
+                background: max-ta.has-hover ? Theme.bg-hover : transparent;
+
+                Image {
+                    width: 12px;
+                    height: 12px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    source: Theme.dark
+                        ? @image-url("../assets/ui/winmax-on-dark.png")
+                        : @image-url("../assets/ui/winmax-on-light.png");
+                    opacity: max-ta.has-hover ? 1.0 : 0.82;
+                }
+                max-ta := TouchArea {
+                    clicked => { root.window_maximize(); }
+                }
+            }
+
+            // 关闭：微调增大到 10.5px，线宽与最大化线框严格一致
+            Rectangle {
+                width: 46px;
+                height: parent.height;
+                background: close-win-ta.has-hover ? Theme.close-hover : transparent;
+
+                Image {
+                    width: 13px;
+                    height: 13px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    // 悬停是红底，必须换成白色那张；平时按主题取。
+                    source: close-win-ta.has-hover
+                        ? @image-url("../assets/ui/winclose-white.png")
+                        : (Theme.dark
+                            ? @image-url("../assets/ui/winclose-on-dark.png")
+                            : @image-url("../assets/ui/winclose-on-light.png"));
+                }
+                close-win-ta := TouchArea {
+                    clicked => { root.window_close(); }
+                }
+            }
+}
+
 import { Theme, TabInfo, IconClose, IconTab } from "common.slint";
 
 // 顶部标签栏：复刻 Pulse 的扁平标签样式（激活标签白底 + 主题色下边线），
@@ -13,6 +125,11 @@ export component TabBar inherits Rectangle {
     in property <int> drop-slot: -1;   // 目标位置（-1 = 无）
     /// 被拖标签的跟手位移（像素）。外层槽位格不动，只有里面的卡片滑。
     in property <length> drag-dx: 0px;
+
+    /// 设置页是否打开（覆盖式页面，不占标签页）：齿轮按钮跟着用主题色高亮。
+    in-out property <bool> settings-open: false;
+    /// 垂直标签页：标签条整体不渲染（标签改到侧栏里，见 sidebar.slint）。
+    in-out property <bool> vertical-tabs: false;
 
     callback tab_activated(id: int);
     callback tab_closed(id: int);
@@ -134,7 +251,11 @@ export component TabBar inherits Rectangle {
         root.start-scroll(root.active-tab);
     }
 
-    height: 38px;
+    // 垂直标签页：标签搬进侧栏后整行标题栏没有内容了（窗口按钮已挂到工具栏），
+    // 整行不渲染，省出 38px 高度。
+    visible: !root.vertical-tabs;
+    // 与工具栏同高（34px）：顶栏 + 搜索行两条都收紧，贴黄条效果更接近 VS Code。
+    height: root.vertical-tabs ? 0px : 34px;
     background: Theme.bg-tabstrip;
 
     HorizontalLayout {
@@ -148,7 +269,10 @@ export component TabBar inherits Rectangle {
 
         // 1. 标签滚动视口：自适应宽度但严格受右侧控制区约束，超量时绝对不挤占窗口按钮
         tabs-area := Rectangle {
-            // 右侧预留：控制按钮组 170px + 新建按钮 28px + 舒适拖拽空白区 68px + 3 处间距 9px = 275px
+            // 垂直标签页：标签条整体不渲染（invisible 元素不占布局空间）。
+            visible: !root.vertical-tabs;
+            // 右侧预留：控制按钮组 170px + 新建按钮 28px + 舒适拖拽空白区 68px + 4 处间距 12px = 278px
+            // 左侧不再有侧栏按钮（收起/展开改拖分界线）→ 上限就是下面这个数。
             //
             // 这个数必须和右边实际占位**逐像素对齐**：少留 5px，标签多到视口被
             // 撑满时整条布局就向右溢出 5px，关闭按钮右缘被窗口裁掉，× 看起来
@@ -188,14 +312,16 @@ export component TabBar inherits Rectangle {
                 //    靠底部 2px 主题色横条表示选中，多余的外框一律不要。
                 tabs-layout := HorizontalLayout {
                     x: 0px;
-                    y: 4px;
-                    height: Theme.dark ? 30px : 34px;
+                    // 标签条收到 34px 后这里跟着重算：暗色卡片 28px、上下各留 3px；
+                    // 亮色保持「贴底无缝」整行铺满，选中标签直接坐到分界线上。
+                    y: Theme.dark ? 3px : 0px;
+                    height: Theme.dark ? 28px : 34px;
                     spacing: 3px;
 
                     for tab[i] in root.tabs : Rectangle {
                         width: 150px;
                         horizontal-stretch: 0;
-                        height: Theme.dark ? 30px : 34px;
+                        height: Theme.dark ? 28px : 34px;
                         background: transparent;
                         // 被拖起的标签抬到最上层，直接盖过正在让位的邻居。
                         z: root.drag-index == i ? 20 : 0;
@@ -290,22 +416,8 @@ export component TabBar inherits Rectangle {
                                             : Theme.accent.transparentize(0.88))
                                         : Theme.accent.transparentize(0.82);
 
-                                    // 设置标签用 Lucide 齿轮（主题色烤进 PNG，两套主题各一张）；
-                                    // 其余标签仍是盘符 / 「此」「回」这样的单字角标。
-                                    if (tab.icon-text == "⚙") : Image {
-                                        width: 11px;
-                                        height: 11px;
-                                        x: (parent.width - self.width) / 2;
-                                        y: (parent.height - self.height) / 2;
-                                        source: Theme.dark
-                                            ? @image-url("../assets/ui/settings-accent-dark.png")
-                                            : @image-url("../assets/ui/settings-accent-light.png");
-                                        // 非活动标签的角标本来就是暗一档的，跟着压不透明度。
-                                        opacity: (tab.active || (root.drag-index < 0 && ta.has-hover)) ? 1.0 : 0.75;
-                                    }
-
+                                    // 设置标签不再存在：所有标签都是文件标签，角标是盘符 / 「此」「回」。
                                     Text {
-                                        visible: tab.icon-text != "⚙";
                                         text: tab.icon-text;
                                         color: Theme.dark
                                             ? ((tab.active || (root.drag-index < 0 && ta.has-hover))
@@ -423,6 +535,7 @@ export component TabBar inherits Rectangle {
 
         // 新建标签按钮（矢量十字，严格垂直居中，与右侧窗口控制按钮同排）
         Rectangle {
+            visible: !root.vertical-tabs;
             width: 28px;
             height: 28px;
             y: (parent.height - self.height) / 2;
@@ -470,99 +583,14 @@ export component TabBar inherits Rectangle {
             }
         }
 
-        // 窗口控制按钮组 (设置 / 最小化 / 最大化 / 关闭)
-        HorizontalLayout {
-            min-width: 170px;        // 锁定 170px：布局收缩时也不允许压到按钮
-            max-width: 170px;
-            horizontal-stretch: 0;   // 严禁在窗口缩窄时被压缩
-            spacing: 0px;
-            height: parent.height;
-
-            // 设置齿轮（排在最小化左侧，36px）
-            Rectangle {
-                width: 36px;
-                height: parent.height;
-                background: settings-ta.has-hover ? Theme.bg-hover : transparent;
-
-                Image {
-                    width: 14px;
-                    height: 14px;
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                    source: Theme.dark
-                        ? @image-url("../assets/ui/settings-on-dark.png")
-                        : @image-url("../assets/ui/settings-on-light.png");
-                    opacity: settings-ta.has-hover ? 1.0 : 0.82;
-                }
-                settings-ta := TouchArea {
-                    clicked => { root.settings_requested(); }
-                }
-            }
-
-            // 最小化：精准 10px × 1.1px 纤细横线
-            Rectangle {
-                width: 44px;
-                height: parent.height;
-                background: min-ta.has-hover ? Theme.bg-hover : transparent;
-
-                Image {
-                    width: 13px;
-                    height: 13px;
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                    source: Theme.dark
-                        ? @image-url("../assets/ui/winmin-on-dark.png")
-                        : @image-url("../assets/ui/winmin-on-light.png");
-                    opacity: min-ta.has-hover ? 1.0 : 0.82;
-                }
-                min-ta := TouchArea {
-                    clicked => { root.window_minimize(); }
-                }
-            }
-
-            // 最大化 / 还原：9.5px × 9.5px、1.1px 框宽、1.5px 柔和微圆角（对标 Sigma 质感）
-            Rectangle {
-                width: 44px;
-                height: parent.height;
-                background: max-ta.has-hover ? Theme.bg-hover : transparent;
-
-                Image {
-                    width: 12px;
-                    height: 12px;
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                    source: Theme.dark
-                        ? @image-url("../assets/ui/winmax-on-dark.png")
-                        : @image-url("../assets/ui/winmax-on-light.png");
-                    opacity: max-ta.has-hover ? 1.0 : 0.82;
-                }
-                max-ta := TouchArea {
-                    clicked => { root.window_maximize(); }
-                }
-            }
-
-            // 关闭：微调增大到 10.5px，线宽与最大化线框严格一致
-            Rectangle {
-                width: 46px;
-                height: parent.height;
-                background: close-win-ta.has-hover ? Theme.close-hover : transparent;
-
-                Image {
-                    width: 13px;
-                    height: 13px;
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                    // 悬停是红底，必须换成白色那张；平时按主题取。
-                    source: close-win-ta.has-hover
-                        ? @image-url("../assets/ui/winclose-white.png")
-                        : (Theme.dark
-                            ? @image-url("../assets/ui/winclose-on-dark.png")
-                            : @image-url("../assets/ui/winclose-on-light.png"));
-                }
-                close-win-ta := TouchArea {
-                    clicked => { root.window_close(); }
-                }
-            }
+        // 窗口控制按钮组 (设置 / 最小化 / 最大化 / 关闭)：抽成组件，
+        // 顶栏与「垂直标签页」模式下的工具栏共用同一套样式与回调。
+        WindowControls {
+            settings-open: root.settings-open;
+            settings_requested => { root.settings_requested(); }
+            window_minimize => { root.window_minimize(); }
+            window_maximize => { root.window_maximize(); }
+            window_close => { root.window_close(); }
         }
     }
 

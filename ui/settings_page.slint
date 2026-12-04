@@ -767,6 +767,14 @@ export component SettingsPage inherits Rectangle {
     callback about_copy_clicked();
     in property <string> page-title: I18n.strings[59];
     in property <string> page-desc: I18n.strings[44];
+    /// 各子页自己的滚动位置（像素）：每个页面只双向绑自己的那一个。
+    /// 绝不能五个页面共用一个属性 —— 离开某页时那个容器会把值写回共用属性，
+    /// 串到刚切过去的页面上（「关于」滚到底 →「通用」也停在底部）。
+    in-out property <length> scroll-general: 0px;
+    in-out property <length> scroll-search: 0px;
+    in-out property <length> scroll-menu: 0px;
+    in-out property <length> scroll-keys: 0px;
+    in-out property <length> scroll-about: 0px;
     in property <bool> show-add: true;
     /// 是否显示隐藏文件（由 MainWindow 透传自 config）。
     in-out property <bool> show-hidden: false;
@@ -1063,6 +1071,7 @@ export component SettingsPage inherits Rectangle {
             // ---- 子页 1：通用设置面板 ----
             if (root.page-title == I18n.strings[79]) : gen-scroll := SettingsScrollContainer {
                 content-height: gen-layout.preferred-height + 28px;
+                content-y <=> root.scroll-general;
 
                 gen-layout := VerticalLayout {
                     // 用容器实测宽度减 32px：滚动条画在容器右缘，减出来的这一条
@@ -1582,6 +1591,7 @@ export component SettingsPage inherits Rectangle {
             // ---- 子页：搜索与索引 ----
             if (root.page-title == I18n.strings[50])  : search-scroll := SettingsScrollContainer {
                 content-height: search-layout.preferred-height + 28px;
+                content-y <=> root.scroll-search;
 
                 // 点击本页空白处：释放文本框焦点。
                 // 必须放在这个 if 块内——才能直接访问 input-ta（跨 if 作用域访问 id 会被 Slint 拒绝）。
@@ -2311,6 +2321,7 @@ export component SettingsPage inherits Rectangle {
                 // 只按 Slint 实测高度滚动：本页内容随「系统菜单」开关增减，
                 // 再用 Rust 下发的旧高度取 max 会留下一片空白。
                 content-height: groups-layout.preferred-height + 28px;
+                content-y <=> root.scroll-menu;
 
                 // 点击本页空白处 → 释放关键词输入框焦点。输入框在下面的 `if` 卡片里，
                 // 跨不过作用域，所以用计数器让卡片自己收：每点一次 +1，卡片监听到变化
@@ -2639,6 +2650,7 @@ export component SettingsPage inherits Rectangle {
             // ---- 子页：快捷键 ----
             if (root.page-title == I18n.strings[45])  : keys-scroll := SettingsScrollContainer {
                 content-height: keys-layout.preferred-height + 28px;
+                content-y <=> root.scroll-keys;
 
                 keys-layout := VerticalLayout {
                     // 用容器实测宽度减 32px：滚动条画在容器右缘，减出来的这一条
@@ -2823,6 +2835,7 @@ export component SettingsPage inherits Rectangle {
             // ---- 子页：关于 ----
             if (root.page-title == I18n.strings[399])  : about-scroll := SettingsScrollContainer {
                 content-height: about-layout.preferred-height + 28px;
+                content-y <=> root.scroll-about;
 
                 about-layout := VerticalLayout {
                     // 必须显式 `x: 0`：设了固定宽度（min(...)）之后，布局在滚动容器里

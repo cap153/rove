@@ -38,6 +38,8 @@ magick -size 48x48 "xc:#9A9AA6" /tmp/N-mask.png -compose CopyOpacity -composite 
 | `hdd-on-*` | `hard-drive.svg` |
 | `ssd-accent-*` | `zap.svg` |
 | `net-on-*` | `ethernet-port.svg` |
+| `panels-top-left-on-*` | `panels-top-left.svg` |
+| `panel-left-on-*` / `panel-left-accent-*` | `panel-left.svg` |
 | `newfolder-on-*` | `new-folder.svg` |
 | `tabplus-on-*` | `plus.svg` |
 | `winmin-on-*` | `minus.svg` |
@@ -45,7 +47,7 @@ magick -size 48x48 "xc:#9A9AA6" /tmp/N-mask.png -compose CopyOpacity -composite 
 | `winclose-on-*` / `winclose-white` | `x.svg` |
 | `search-on-*` / `search-accent-*` | `search.svg` |
 | `swap-accent-*` | `swap.svg` |
-| `split-on-*` / `split-white` | `split.svg` |
+| `split-on-*` / `split-accent-*` / `split-white` | `split.svg` |
 | `arrow-{left,right,up}-on-*` | 同名 `.svg` |
 | `refresh-on-*` | `refresh.svg` |
 | `view-on-*` | `view.svg` |

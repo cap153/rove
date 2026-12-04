@@ -115,6 +115,11 @@ pub struct Config {
     pub window_maximized: bool,
     /// 侧边栏当前宽度
     pub sidebar_width: f32,
+    /// 侧边栏是否收起（只显示图标）。收起时 `sidebar_width` 仍是展开态宽度，
+    /// 用户再展开时回到原样。
+    pub sidebar_collapsed: bool,
+    /// 垂直标签页：标签页放到侧边栏里（默认 false = 顶部横排）。
+    pub vertical_tabs: bool,
     pub staging_expanded: bool,
     /// 「最近使用」是否展开（默认 false 收起）。
     pub recent_expanded: bool,
@@ -289,6 +294,8 @@ pub fn default_quick_items() -> Vec<QuickItem> {
 /// 侧栏分区的默认顺序。
 pub fn default_sidebar_order() -> Vec<String> {
     [
+        // 「标签页」也是分区（整块可拖）；默认排在最前面。
+        "tabs",
         "network",
         "explorer-net",
         "computer",
@@ -298,6 +305,29 @@ pub fn default_sidebar_order() -> Vec<String> {
         .iter()
         .map(|s| s.to_string())
         .collect()
+}
+
+/// 把存盘的 `sidebar_order` 与当前已知分区合并。
+///
+/// 已知 key 按用户顺序保留，未知 key 丢弃，缺失的补回来：「标签页」补到**最前**
+/// （它原本就在顶部，补到末尾会让老配置一升级界面就散了），其余补到末尾。
+pub fn merge_sidebar_order(keys: &[String]) -> Vec<String> {
+    let known = default_sidebar_order();
+    let mut merged: Vec<String> = Vec::new();
+    for key in keys {
+        if known.contains(key) && !merged.contains(key) {
+            merged.push(key.clone());
+        }
+    }
+    if !merged.contains(&"tabs".to_string()) {
+        merged.insert(0, "tabs".to_string());
+    }
+    for key in known {
+        if !merged.contains(&key) {
+            merged.push(key);
+        }
+    }
+    merged
 }
 
 /// 默认隐藏的系统菜单项。
@@ -374,6 +404,8 @@ impl Default for Config {
             window_y: -1,
             window_maximized: false,
             sidebar_width: 236.0,
+            sidebar_collapsed: false,
+            vertical_tabs: false,
             staging_expanded: true,
             recent_expanded: false, // 默认收起
             quick_expanded: true,   // 默认展开
@@ -533,27 +565,20 @@ impl Config {
                 *slot = show;
             }
         }
+        config.sidebar_collapsed = json
+            .get("sidebar_collapsed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        config.vertical_tabs = json
+            .get("vertical_tabs")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         if let Some(order) = json.get("sidebar_order").and_then(|v| v.as_array()) {
             let keys: Vec<String> = order
                 .iter()
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect();
-            // 已知 key 按用户顺序保留，缺失的（如升级新增的）补到末尾，
-            // 未知 key 丢弃。这样升级后不会把用户的顺序重置成默认值；
-            // 用户从未调整过时，加载的就是存盘的默认顺序，不受此合并影响。
-            let known = default_sidebar_order();
-            let mut merged: Vec<String> = Vec::new();
-            for key in keys {
-                if known.contains(&key) && !merged.contains(&key) {
-                    merged.push(key);
-                }
-            }
-            for key in known {
-                if !merged.contains(&key) {
-                    merged.push(key);
-                }
-            }
-            config.sidebar_order = merged;
+            config.sidebar_order = merge_sidebar_order(&keys);
         }
         if let Some(vm) = json.get("view_mode").and_then(|v| v.as_str()) {
             if matches!(
@@ -886,6 +911,8 @@ impl Config {
             "window_x": self.window_x,
             "window_y": self.window_y,
             "sidebar_width": self.sidebar_width,
+            "sidebar_collapsed": self.sidebar_collapsed,
+            "vertical_tabs": self.vertical_tabs,
             "staging_expanded": self.staging_expanded,
             "recent_expanded": self.recent_expanded,
             "quick_expanded": self.quick_expanded,
@@ -974,6 +1001,36 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 「标签页」是后加的分区：老配置里没有它，加载时必须补回**最前**，
+    /// 不能补到末尾（那会让整个标签区突然掉到侧栏底部）。
+    #[test]
+    fn sidebar_order_merges_tabs_to_front() {
+        let old = vec!["computer".to_string(), "quick".to_string()];
+        assert_eq!(
+            merge_sidebar_order(&old),
+            vec![
+                "tabs".to_string(),
+                "computer".to_string(),
+                "quick".to_string(),
+                // 缺失的其余分区按默认顺序补到末尾。
+                "network".to_string(),
+                "explorer-net".to_string(),
+                "recent".to_string()
+            ]
+        );
+        // 用户自己排过的顺序保留，「标签页」在当前位置不动。
+        let user = vec!["computer".to_string(), "tabs".to_string(), "quick".to_string()];
+        let merged = merge_sidebar_order(&user);
+        assert_eq!(merged[0], "computer");
+        assert_eq!(merged[1], "tabs");
+        // 未知 key 丢弃、重复 key 只留一个。
+        let junk = vec!["nope".to_string(), "quick".to_string(), "quick".to_string()];
+        let merged = merge_sidebar_order(&junk);
+        assert_eq!(merged[0], "tabs");
+        assert_eq!(merged.iter().filter(|k| *k == "quick").count(), 1);
+        assert!(!merged.contains(&"nope".to_string()));
+    }
 
     #[test]
     fn normalize_adds_unc_prefix_and_normalizes_slashes() {

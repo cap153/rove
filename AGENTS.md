@@ -66,6 +66,20 @@ Don't touch the README unless the user asks.
   config, per-path view memory and shortcuts, so they stay.
 - **Icons**: user-supplied single-color Lucide silhouettes. At small sizes (16 px) the
   stroke must be 1 px — 2 px smears the glyph. Verify both renderers when adding one.
+  - Sources live in `assets/menu-icons/*.svg` (`stroke="currentColor"`, `viewBox 24`).
+    Every icon has **two** derived artifacts: the 48×48 `.alpha` mask for native menus and
+    the 48×48 tinted `assets/ui/*.png` for Slint. Filenames don't always match the source —
+    the mapping table and the colour table are in `assets/menu-icons/README.md`; follow
+    them instead of inventing a new name or tint.
+  - Generate the Slint PNG by rendering **at 48×48** (`rsvg-convert -w 48 -h 48`, stroke
+    colour baked in) or by the README's mask-then-composite order. Never composite a
+    192px render onto a 48×48 canvas: ImageMagick crops it to the top-left corner and the
+    icon ships as one zoomed fragment while the bbox still looks plausible. Check the
+    result with `magick FILE -alpha extract -threshold 20% -format '%@' info:` — a full
+    glyph is ~40–44 px inside the 48 px box.
+  - Simple geometric glyphs may also be drawn inline in Slint (`Rectangle` + `Path`) —
+    fine for a pixel-aligned box, but then it is a second style next to the PNG set, so
+    prefer the PNG unless the shape is trivial.
 - **PowerShell scripts** (`docs/tools/*.ps1`): when written from WSL they must be
   **UTF-8 with BOM + CRLF**, otherwise Windows PowerShell 5.1 decodes them as ANSI and dies
   with `The string is missing the terminator`. `config.json` is the opposite: **no BOM**.

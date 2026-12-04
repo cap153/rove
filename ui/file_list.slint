@@ -401,7 +401,13 @@ export component FileList inherits Rectangle {
     out property <length> col-w-out: root.col-w;
     /// 横向已滚动的像素（正数 = 向右滚了这么多）：Rust 按它 + 列边界表
     /// 求「哪几列可见」（列宽不等，无法用整除）。
-    out property <length> scroll-x-out: root.is-columns-view ? -flick.content-x : 0px;
+    ///
+    /// 详细 / 列表视图也要上报：它们的横向同样是 `flick.content-x`（列宽总和
+    /// 超过视口时出现横向滚动条），只有上报了 Rust 才能按路径记住这个位置。
+    /// 图标视图（非多列）横向恒为 0（content-width == 视口宽），不必上报。
+    out property <length> scroll-x-out: (root.is-columns-view
+        || root.view-mode == "details" || root.view-mode == "list")
+        ? -flick.content-x : 0px;
     callback column-window-changed(x: length);
     /// 视口尺寸变化（高度变化会让「每列几行」变，必须立刻重排）。
     callback view-size-changed(h: length, w: length);

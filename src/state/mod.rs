@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::fs::{FileEntry, SortState};
 
 /// 设置页子页面。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SettingsSubpage {
     General,
     SearchAndIndex,
@@ -22,13 +22,6 @@ impl Default for SettingsSubpage {
     }
 }
 
-/// 标签页类型：普通文件管理器 / 设置页。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum TabKind {
-    Explorer,
-    Settings,
-}
-
 /// 批量关闭标签的范围（标签栏右键菜单）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TabCloseScope {
@@ -38,12 +31,6 @@ pub enum TabCloseScope {
     Left,
     /// 关掉锚点右边的所有标签。
     Right,
-}
-
-impl Default for TabKind {
-    fn default() -> Self {
-        TabKind::Explorer
-    }
 }
 
 /// 单个分屏面板的完整状态：path / history / entries 等都挂在面板上。
@@ -270,6 +257,15 @@ impl PaneState {
         if self.anchor.as_ref().is_some_and(stale) {
             self.anchor = None;
         }
+    }
+
+    /// 面板此刻是否停在「全局搜索结果」页。
+    ///
+    /// 这个状态和「此电脑」视图**共用同一个空路径**（搜索结果来自多个目录，
+    /// 没有单一目录可填），只能靠搜索词区分。调用方不能用 `path.is_none()`
+    /// 就断定"用户在盘符列表"—— 那正是「搜索词被别处列举结果冲掉」的老 bug。
+    pub fn in_global_search(&self) -> bool {
+        self.path.is_none() && !self.filter.trim().is_empty()
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -909,13 +905,27 @@ pub struct TabState {
     pub is_split: bool,
     /// 左右分屏比例，0~1 之间（左栏占比）。
     pub split_ratio: f32,
-    /// 标签页类型：普通文件管理器 / 设置页。
-    pub kind: TabKind,
-    /// 设置页当前子页面（仅 kind = Settings 时有效）。
-    pub settings_subpage: SettingsSubpage,
 }
 
 impl TabState {
+    /// 解除悬空的「等列举回来再恢复滚动」标记，返回被解掉的面板下标。
+    ///
+    /// 这个标记只在**有列举在途**时有意义。那次列举一旦被作废（典型：清空搜索
+    /// 触发的列举还没回来，用户又敲了搜索词 → `run_global_search` 加 generation
+    /// 把那批结果丢掉），就没人再来清它；`on_file_scroll_changed` 会一直把它当
+    /// "还在恢复"而忽略滚动，虚拟窗口停在原地 —— 表现为「往下滚，后面一片空白
+    /// 没渲染」。所以只要没有在途列举还挂着标记，就当成悬空解掉。
+    pub fn drop_orphan_scroll_wait(&mut self) -> Vec<usize> {
+        let mut cleared = Vec::new();
+        for (i, pane) in self.panes.iter_mut().enumerate() {
+            if pane.pending_scroll_restore && !pane.loading {
+                pane.pending_scroll_restore = false;
+                cleared.push(i);
+            }
+        }
+        cleared
+    }
+
     pub fn new(id: u32, path: Option<PathBuf>, sort: SortState) -> Self {
         Self {
             id,
@@ -923,17 +933,7 @@ impl TabState {
             active_pane: 0,
             is_split: false,
             split_ratio: 0.5,
-            kind: TabKind::Explorer,
-            settings_subpage: SettingsSubpage::default(),
         }
-    }
-
-    /// 新建一个设置页标签。
-    pub fn new_settings(id: u32, subpage: SettingsSubpage) -> Self {
-        let mut tab = Self::new(id, None, SortState::default());
-        tab.kind = TabKind::Settings;
-        tab.settings_subpage = subpage;
-        tab
     }
 
     /// 当前聚焦面板。
@@ -946,18 +946,8 @@ impl TabState {
         &mut self.panes[self.active_pane]
     }
 
-    /// 标签标题：当前目录名 / "此电脑" / 设置页。
-    /// Explorer 标签取当前聚焦面板的目录名；设置页取子页面名。
+    /// 标签标题：当前聚焦面板的目录名 / "此电脑" / "回收站"。
     pub fn title(&self) -> String {
-        if self.kind == TabKind::Settings {
-            return match self.settings_subpage {
-                SettingsSubpage::General => "通用设置".to_string(),
-                SettingsSubpage::SearchAndIndex => "搜索与索引".to_string(),
-                SettingsSubpage::ContextMenu => "本地右键菜单".to_string(),
-                SettingsSubpage::Shortcuts => "快捷键".to_string(),
-                SettingsSubpage::About => "关于".to_string(),
-            };
-        }
         match &self.panes[self.active_pane].path {
             None => "此电脑".to_string(),
             Some(p) if *p == crate::fs::drives::recycle_virtual_path() => "回收站".to_string(),
@@ -981,6 +971,12 @@ pub struct AppState {
     pub active_tab: usize,
     pub next_tab_id: u32,
     pub staging: Vec<StagingEntry>,
+    /// 设置页是否打开。设置是覆盖式页面，不占标签页。
+    pub settings_open: bool,
+    /// 设置页上次停留的子页面：关掉再打开回到这一页。
+    pub settings_subpage: SettingsSubpage,
+    /// 各子页面各自的滚动位置（像素，仅会话内记忆，关窗到托盘后仍在）。
+    pub settings_scroll: std::collections::HashMap<SettingsSubpage, f32>,
     /// 剪切态路径（用于半透明显示）。
     pub cut_paths: HashSet<PathBuf>,
     /// 剪贴板中的文件（缓存副本，用于"粘贴"可用性判断）。
@@ -1004,6 +1000,9 @@ impl AppState {
             active_tab: 0,
             next_tab_id: 2,
             staging: Vec::new(),
+            settings_open: false,
+            settings_subpage: SettingsSubpage::default(),
+            settings_scroll: std::collections::HashMap::new(),
             cut_paths: HashSet::new(),
             clipboard_paths: Vec::new(),
             clipboard_operation: "copy".into(),
@@ -1063,24 +1062,21 @@ impl AppState {
         id
     }
 
-    /// 打开或聚焦设置页标签（确保全局唯一设置标签）。
-    /// - `force_subpage = false`（顶部齿轮点击）：已存在时仅切换聚焦，保持当前子页面不变；未打开时以 `subpage` 创建。
-    /// - `force_subpage = true`（如右键菜单显式点击管理动作）：已存在时切换聚焦并强制切换到目标 `subpage`。
-    pub fn open_settings(&mut self, subpage: SettingsSubpage, force_subpage: bool) -> u32 {
-        // 全局唯一判定：只要是设置页标签即可复用
-        if let Some(idx) = self.tabs.iter().position(|t| t.kind == TabKind::Settings) {
-            self.active_tab = idx;
-            if force_subpage {
-                self.tabs[idx].settings_subpage = subpage;
-            }
-            return self.tabs[idx].id;
+    /// 打开设置页（覆盖式，不占标签页）。
+    ///
+    /// `force_subpage = false`（齿轮 / 快捷键）：沿用上次停留的子页面
+    /// （首次启动就是 `SettingsSubpage::default()` = 通用）；
+    /// `true`（右键菜单显式指向某一页）：强制切到那一页。
+    pub fn open_settings(&mut self, subpage: SettingsSubpage, force_subpage: bool) {
+        if force_subpage {
+            self.settings_subpage = subpage;
         }
-        let id = self.next_tab_id;
-        self.next_tab_id += 1;
-        let tab = TabState::new_settings(id, subpage);
-        self.tabs.push(tab);
-        self.active_tab = self.tabs.len() - 1;
-        id
+        self.settings_open = true;
+    }
+
+    /// 关闭设置页：回到刚才那个文件标签。
+    pub fn close_settings(&mut self) {
+        self.settings_open = false;
     }
 
     pub fn close_tab(&mut self, id: u32) -> bool {
@@ -1172,6 +1168,64 @@ mod tests {
 
     fn pane() -> PaneState {
         PaneState::new(Some(PathBuf::from("C:\\work")), SortState::default())
+    }
+
+    /// 悬空的「等列举回来再恢复滚动」标记必须能被解掉，且不能误杀在途列举。
+    ///
+    /// 真机：搜 "x" → 清空搜索框（触发一次目录列举）→ 又敲回 "x"（搜索接管，
+    /// `run_global_search` 加 generation 把那次列举作废）。没人再清
+    /// `pending_scroll_restore`，`on_file_scroll_changed` 把用户之后的每次滚动
+    /// 都当假回调丢掉，虚拟窗口停在原处 —— 往下滚，后面一片空白没渲染。
+    #[test]
+    fn orphan_scroll_wait_is_dropped() {
+        let mut tab = TabState::new(1, Some(PathBuf::from("C:\\work")), SortState::default());
+        tab.panes[0].pending_scroll_restore = true;
+        tab.panes[0].loading = false;
+        if let Some(p) = tab.panes.get_mut(1) {
+            p.pending_scroll_restore = true;
+            p.loading = true;
+        }
+
+        let cleared = tab.drop_orphan_scroll_wait();
+        assert_eq!(cleared, vec![0], "只有悬空的那个面板该被解掉");
+        assert!(!tab.panes[0].pending_scroll_restore);
+        if let Some(p) = tab.panes.get(1) {
+            assert!(p.pending_scroll_restore, "列举还在途的不能解");
+        }
+    }
+
+    /// 「此电脑」与「全局搜索结果」共用空路径，只能靠搜索词区分。
+    ///
+    /// 判据一旦退回 `path.is_none()`，插拔 U 盘 / 切「显示隐藏文件」/ 新建分屏
+    /// 带出来的盘符列表就会把搜索结果整页顶掉（以前还会顺手清掉搜索词）。
+    #[test]
+    fn global_search_state_is_distinguished_by_filter() {
+        let mut p = pane();
+        p.path = None;
+        assert!(!p.in_global_search(), "此电脑：空路径、无搜索词");
+
+        p.filter = "   ".into();
+        assert!(!p.in_global_search(), "只有空白也算没搜");
+
+        p.filter = "win".into();
+        assert!(p.in_global_search(), "空路径 + 搜索词 = 全局搜索结果页");
+
+        p.path = Some(PathBuf::from("C:\\"));
+        assert!(!p.in_global_search(), "普通目录里的搜索是深度搜索，不是这个态");
+    }
+
+    /// 清搜索词是**导航**的职责：`navigate()` 该清，别人（列举结果）不该碰。
+    #[test]
+    fn navigate_clears_filter() {
+        let mut p = pane();
+        p.filter = "win".into();
+        p.type_filter = vec!["mp4".into()];
+
+        p.navigate(None);
+        assert_eq!(p.path, None);
+        assert!(p.filter.is_empty(), "导航到「此电脑」必须清搜索词");
+        assert!(p.type_filter.is_empty());
+        assert!(!p.in_global_search());
     }
 
     /// 全选 / 反选 / Shift 范围用的「显示路径」必须带上深度搜索结果。

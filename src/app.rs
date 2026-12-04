@@ -514,6 +514,36 @@ const CMD_OPEN_LOCATION: &str = "open_location";
 #[cfg(windows)]
 const CMD_REVEAL_EXPLORER: &str = "reveal_explorer";
 
+/// 侧栏可拖动元素的编组。
+///
+/// 三种行的排序语义各自独立（分区顺序 / 快速访问顺序 / 网络位置顺序），但拖拽
+/// 的**手感**是同一套：抬起、邻居让位、落点指示线。以前各有一套回调、各记一份
+/// 状态，视觉上却只有一条指示线；现在统一成一条通道，分组只影响「重排写回哪」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarDragGroup {
+    /// 分区标题（快速访问 / 最近使用 / 此电脑 / 网络位置）。
+    Header,
+    /// 「快速访问」条目（含回收站）。
+    Quick,
+    /// 用户添加的网络位置。
+    Network,
+}
+
+/// 侧栏行拖拽的进行中状态。
+struct SidebarRowDrag {
+    group: SidebarDragGroup,
+    /// 被拖的行（合并模型下标）。
+    from: usize,
+    /// 组内成员的行下标（按视觉顺序），拖阴影/让位都只在这几个之间算。
+    members: Vec<usize>,
+    /// 成员各自的顶端（内容坐标）。让位偏移 = 目标槽位的顶端 - 自己的顶端，
+    /// 行高不等、分区标题之间还夹着整段条目，所以只能按真实几何算。
+    tops: Vec<f32>,
+    /// 按下时的指针（内容坐标）。
+    start_y: f32,
+    moved: bool,
+}
+
 /// 右键菜单作用范围（决定挂哪些项、以及结果要作用于谁）。
 #[derive(Clone, Debug, PartialEq)]
 enum MenuScope {
@@ -1398,12 +1428,14 @@ pub struct App {
     row_diff_right: Option<RowDiffState>,
     /// 双击检测：上次左键按下的 (路径, 时刻)。
     last_click: Option<(PathBuf, std::time::Instant)>,
-    /// 侧栏分区拖拽：正在拖动的分区 header 行索引。
-    sidebar_drag: Option<usize>,
-    /// 侧栏网络位置拖拽：(行索引, 按下时的指针 y, 是否已移动)。
-    network_drag: Option<(usize, f32, bool)>,
-    /// 侧栏「快速访问」拖拽，字段含义同 network_drag。
-    quick_drag: Option<(usize, f32, bool)>,
+    /// 侧栏行拖拽（分区标题 / 快速访问 / 网络位置共用一条通道）。
+    sidebar_row_drag: Option<SidebarRowDrag>,
+    /// 上一次「拖动移动」日志的时间（只用于节流，不参与逻辑）。
+    sidebar_drag_beat: Option<std::time::Instant>,
+    /// 上一次记录的落点槽位：槽位一变就无条件写日志，能看出拖动在哪一帧停住。
+    sidebar_drag_slot: i32,
+    /// 侧栏里的垂直标签页滚动请求代次（新建 / 切换标签后自增）。
+    sidebar_tabs_push: i32,
     /// 顶部标签拖动交换：(起始索引, 按下时的内容 x, 是否已移动)。
     tab_drag: Option<(usize, f32, bool)>,
     /// 列举读失败后的自动重试：(标签, 面板, 登记时刻, 已重试次数)。
@@ -1539,6 +1571,12 @@ pub struct App {
     /// 只在列视图有意义：别的视图 content-width 不到一屏，推了也会被夹回 0。
     /// 「搜索页 → 后退回目录页」以前只恢复竖向，横向就丢了（用户实测）。
     pending_scroll_x: [Option<f32>; 2],
+    /// `pending_scroll_x` 已经尝试落位的次数：详细/列表视图的 content-width 要等
+    /// 行推下去才算得出来，头一两帧推下去会被 Flickable 夹成 0。这里数次数，
+    /// 落不上就下一轮再推，超过上限就放弃（避免永远重试）。
+    pending_scroll_x_tries: [u32; 2],
+    /// 拖动期间被推迟的侧栏模型重建（见 `sync_sidebar`）：松手/取消后补一次。
+    sidebar_sync_deferred: bool,
     /// 切视图时待恢复的**精确**滚动位置 `(scroll_x, scroll_y)`：该视图上次离开
     /// 时记下的那份（见 `PaneState::view_scroll_memo`）。
     ///
@@ -1882,9 +1920,10 @@ impl App {
             last_click: None,
             blank_press: None,
             blank_click: None,
-            sidebar_drag: None,
-            network_drag: None,
-            quick_drag: None,
+            sidebar_row_drag: None,
+            sidebar_drag_beat: None,
+            sidebar_drag_slot: -1,
+            sidebar_tabs_push: 0,
             tab_drag: None,
             list_retry: None,
             suppress_tab_click: None,
@@ -1960,6 +1999,8 @@ impl App {
             pending_scroll_index: None,
             pending_view_scroll: None,
             pending_scroll_x: [None, None],
+            pending_scroll_x_tries: [0, 0],
+            sidebar_sync_deferred: false,
             state_log_sig: None,
             probe_attempts: 0,
             probe_split: std::env::var("ROVE_PROBE_SPLIT").is_ok(),
@@ -2088,7 +2129,7 @@ impl App {
     /// 掉线的映射盘上会阻塞几百毫秒到几秒，以前每秒在主线程上跑一遍（每个标签
     /// 一次），正好违反「碰文件系统不许在主线程」这条线。
     fn poll_dir_changes(&mut self) {
-        if self.ui.get_settings_open() || self.mtime_probe_busy {
+        if self.state.settings_open || self.mtime_probe_busy {
             return;
         }
         self.mtime_tick = self.mtime_tick.wrapping_add(1);
@@ -2182,9 +2223,6 @@ impl App {
         }
         let mut remote: Vec<PathBuf> = Vec::new();
         for tab in self.state.tabs.iter() {
-            if tab.kind != crate::state::TabKind::Explorer {
-                continue;
-            }
             for pane in tab.panes.iter() {
                 let Some(path) = pane.path.as_ref() else { continue };
                 if crate::fs::dir::is_remote_path(path)
@@ -2305,11 +2343,10 @@ impl App {
     fn reload_this_pc_panes(&mut self) {
         let mut refresh: Vec<(usize, usize)> = Vec::new();
         for (ti, tab) in self.state.tabs.iter().enumerate() {
-            if tab.kind != crate::state::TabKind::Explorer {
-                continue;
-            }
             for (pi, pane) in tab.panes.iter().enumerate() {
-                if pane.path.is_none() {
+                // 全局搜索态的面板虽然 path 也是空，但它显示的是搜索结果，
+                // 重列盘符没有意义（结果到了也会被 `apply_list_result` 丢掉）。
+                if pane.path.is_none() && !pane.in_global_search() {
                     refresh.push((ti, pi));
                 }
             }
@@ -2398,13 +2435,10 @@ impl App {
     /// 列表落地会重新请求。
     fn poll_recycle_signals(&mut self) {
         let recycle = crate::fs::drives::recycle_virtual_path();
-        let open = self.state.tabs.iter().any(|tab| {
-            tab.kind == crate::state::TabKind::Explorer
-                && tab
-                    .panes
-                    .iter()
-                    .any(|p| p.path.as_deref() == Some(recycle.as_path()))
-        });
+        let open = self.state
+            .tabs
+            .iter()
+            .any(|tab| tab.panes.iter().any(|p| p.path.as_deref() == Some(recycle.as_path())));
         if !open {
             if !self.recycle_signals.is_empty() {
                 self.recycle_signals.clear();
@@ -2478,13 +2512,10 @@ impl App {
             return;
         }
         let recycle = crate::fs::drives::recycle_virtual_path();
-        let open = self.state.tabs.iter().any(|tab| {
-            tab.kind == crate::state::TabKind::Explorer
-                && tab
-                    .panes
-                    .iter()
-                    .any(|p| p.path.as_deref() == Some(recycle.as_path()))
-        });
+        let open = self.state
+            .tabs
+            .iter()
+            .any(|tab| tab.panes.iter().any(|p| p.path.as_deref() == Some(recycle.as_path())));
         if !open {
             return;
         }
@@ -2775,6 +2806,24 @@ impl App {
         // 读失败：保留上一次的列表（不能把好好的内容清成「此文件夹为空」），
         // 记下标记，等用户切回这个标签时 retry_failed_panes 补一次。
         if result.failed {
+            // 全局搜索态：这次失败的（盘符 / 别的动作带出来的）列举跟屏幕上的
+            // 搜索结果无关 —— 不算故障，也别排自动重试。以前这里会排 3 次重试、
+            // 每次再留一条 L0，用户明明只是在搜索。
+            if tab.panes[result.pane].in_global_search() {
+                let pane = &mut tab.panes[result.pane];
+                pane.loading = false;
+                pane.pending_scroll_restore = false;
+                logv!(
+                    "[list] 搜索态下的列举失败（忽略，不重试）tab={} pane={} filter={:?}",
+                    result.tab_id,
+                    result.pane,
+                    pane.filter
+                );
+                if result.pane == tab.active_pane {
+                    tab_loading_flag(&self.ui, is_active_tab, false, !pane.display.is_empty());
+                }
+                return;
+            }
             let pane = &mut tab.panes[result.pane];
             pane.loading = false;
             pane.list_failed = true;
@@ -2821,6 +2870,48 @@ impl App {
             self.list_retry = Some((tab_index, result.pane, Instant::now(), tries.saturating_add(1)));
             return;
         }
+        // 面板停在全局搜索结果页时，这批「此电脑」盘符列表是别的动作带出来的
+        // 副产品 —— 插拔盘、切「显示隐藏文件」、新建分屏、定时刷新都会按
+        // `path == None` 发起列举。装进去等于把搜索结果整页顶成驱动器列表。
+        // 搜索态下盘符列表本来也用不上：清空搜索框时由 `run_global_search("")`
+        // 自己重建，所以这批数据直接丢。
+        let discarded = if tab.panes[result.pane].in_global_search() {
+            let pane = &mut tab.panes[result.pane];
+            pane.loading = false;
+            pane.pending_scroll_restore = false;
+            Some((
+                result.pane == tab.active_pane,
+                pane.filter.clone(),
+                pane.display.is_empty(),
+            ))
+        } else {
+            None
+        };
+        if let Some((is_focused, filter, display_empty)) = discarded {
+            if is_focused {
+                tab_loading_flag(&self.ui, is_active_tab, false, !display_empty);
+            }
+            logv!(
+                "[list] 丢弃盘符列表：面板在全局搜索态 tab={} pane={} filter={filter:?} n={}",
+                result.tab_id,
+                result.pane,
+                result.entries.len()
+            );
+            // 这次列举本来就是「刷新」带出来的（F5 / 插拔盘 / 切显示隐藏）：把搜索
+            // 重跑一遍才算真的刷新了。别的标签 / 非聚焦面板没法原地重查（搜索状态
+            // 只属于活动面板），结果保持原样，用户切过去时会由切换逻辑补一次。
+            if is_focused && is_active_tab {
+                // 重查会换掉 entries / display：模型变了必须自己把 UI 推一遍，
+                // 不能指望这次被丢掉的列举（它已经 return 了）。
+                self.run_global_search(&filter);
+                self.visible_cache = None;
+                self.visible_cache_right = None;
+                self.sync_file_list();
+                self.sync_status();
+            }
+            return;
+        }
+
         // 按「显示隐藏文件」开关过滤：关闭时剔除具有隐藏属性的条目。
         let show_hidden = self.config.show_hidden;
         let listed_is_active = result.pane == tab.active_pane;
@@ -2925,10 +3016,10 @@ impl App {
             }
             // 新列表到达即失效全局搜索的截断提示。
             pane.search_total = None;
-            // 「此电脑」重载 = 回到驱动器列表，残留的全局搜索词会误过滤空表。
-            if pane.path.is_none() {
-                pane.filter.clear();
-            }
+            // 这里**故意不清 filter**：清搜索词是「用户主动导航」的职责
+            // （见 `TabState::navigate`）。以前靠「返回的数据路径为空」猜
+            // 「用户在看此电脑」，于是插拔 U 盘 / 切「显示隐藏」带出来的盘符
+            // 列表一到，就把搜索词连搜索结果一起冲掉。
             pane.loading = false;
             pane.list_failed = false;
             // 列举成功：清掉自动重试的登记，下一次失败重新计数。
@@ -3255,13 +3346,20 @@ impl App {
                     (scroll1, scroll_x1)
                 };
                 push_scroll(&self.ui, result.pane, sy);
-                push_scroll_x(&self.ui, result.pane, sx);
+                // 横向：多列视图此刻列宽表还没推下去，交给 `pending_scroll_x`
+                // 在 refresh 里落位；详细 / 列表视图同理（content-width 要等行
+                // 到位才算得出来，直接推会被 Flickable 夹回 0）。
+                self.pending_scroll_x[result.pane.min(1)] = Some(sx.max(0.0));
+                self.pending_scroll_x_tries[result.pane.min(1)] = 0;
+                self.live_scroll_x[result.pane.min(1)] = sx.max(0.0);
             } else {
                 push_scroll(&self.ui, 0, scroll0);
-                push_scroll_x(&self.ui, 0, scroll_x0);
+                self.pending_scroll_x[0] = Some(scroll_x0.max(0.0));
+                self.pending_scroll_x_tries[0] = 0;
                 if is_split {
                     push_scroll(&self.ui, 1, scroll1);
-                    push_scroll_x(&self.ui, 1, scroll_x1);
+                    self.pending_scroll_x[1] = Some(scroll_x1.max(0.0));
+                    self.pending_scroll_x_tries[1] = 0;
                 }
             }
 
@@ -3390,9 +3488,6 @@ impl App {
     fn flush_pending_search(&mut self) {
         self.pending_search = None;
         // 设置页没有搜索框：那上面的文本不属于任何面板，别拿它去搜索。
-        if self.state.active().kind != crate::state::TabKind::Explorer {
-            return;
-        }
         // 以输入框的文本为准：防抖里那个词可能还没落地（甚至已经被 40ms 轮询
         // 当成过期丢弃），而输入框里始终是最新的。
         let text = self.ui.get_filter_text().to_string();
@@ -3457,9 +3552,6 @@ impl App {
     /// 与搜索框是两套独立条件（AND）：搜索框按名字收窄，这里按扩展名收窄。
     /// 空目录不开 —— 开了也只能给一个空盒子。
     fn open_type_filter_menu(&mut self, pane_index: usize) {
-        if self.state.active().kind != crate::state::TabKind::Explorer {
-            return;
-        }
         let has_entries = self
             .state
             .active()
@@ -3743,9 +3835,6 @@ impl App {
         }
         let mut jobs: Vec<Job> = Vec::new();
         for tab in self.state.tabs.iter_mut() {
-            if tab.kind != crate::state::TabKind::Explorer {
-                continue;
-            }
             for (pi, pane) in tab.panes.iter_mut().enumerate() {
                 if pane.pinyin_pending.is_some()
                     || pane.pinyin_cache.len() == pane.entries.len()
@@ -5028,6 +5117,43 @@ mod tests {
         }
     }
 
+    /// 分区块让位：块高度不等时，邻居必须各挪「被拖块高度 + 间距」，落地后不留空洞。
+    ///
+    /// 旧实现按 `tops[target_pos] - tops[p]` 算，等价于假设每个块一样高；分区块
+    /// 高低差得远（此电脑 2 个盘 vs 快速访问 4 项），结果「被让位的快速访问滑到
+    /// 特别下面、中间留一大片空白」（真机截图）。
+    #[test]
+    fn header_group_slides_use_block_height() {
+        // 三块：此电脑(30+48+48) / 快速访问(30+34+34) / 网络位置(30+34+34)。
+        let heights = [30.0_f32, 48.0, 48.0, 30.0, 34.0, 34.0, 30.0, 34.0, 34.0];
+        let mut metrics: Vec<(f32, f32)> = Vec::new();
+        let mut y = 8.0_f32;
+        for h in heights {
+            metrics.push((y, h));
+            y += h + 2.0;
+        }
+        let members = vec![0usize, 3, 6];
+        let tops: Vec<f32> = members.iter().map(|i| metrics[*i].0).collect();
+
+        // 把第三块（网络位置，高 30+34+34 + 2 间距）拖到最上面。
+        let (slides, landing) = App::sidebar_group_slides(&metrics, &members, &tops, 2, 0, 9);
+
+        // 两块邻居都只挪「被拖块高度 + 间距」这么多，彼此偏移一致 → 不会留洞。
+        assert_eq!(slides[0], slides[3], "邻居块的偏移必须一致");
+        assert_eq!(slides[0], 30.0 + 2.0 + 34.0 + 2.0 + 34.0 + 2.0);
+        assert_eq!(slides[6], 0.0, "被拖的那一块靠 drag-dy 跟手，不走 slide");
+
+        // 展开子项跟着自己的标题走。
+        assert_eq!(slides[1], slides[0]);
+        assert_eq!(slides[2], slides[0]);
+        assert_eq!(slides[4], slides[3]);
+        assert_eq!(slides[5], slides[3]);
+        assert_eq!(slides[7], 0.0);
+
+        // 落点 = 第一块顶端（被拖块要插到最前面）。
+        assert_eq!(landing, 8.0);
+    }
+
     /// 图标视图搜索态的路径浮层只显示目录：盘根、盘根下一层、深层、UNC 都要对。
     #[test]
     fn dir_path_text_strips_file_name() {
@@ -5893,11 +6019,8 @@ pub(crate) fn on_index_ready() {
         // 设置页「重新扫描驱动器」留下的「正在重新扫描…」在此换成完成信息。
         app.finish_index_rescan();
         // 设置页「搜索与索引」正在前台：立即刷新看板，无需等下一次轮询。
-        let on_search_settings = {
-            let tab = app.state.active();
-            tab.kind == crate::state::TabKind::Settings
-                && tab.settings_subpage == crate::state::SettingsSubpage::SearchAndIndex
-        };
+        let on_search_settings = app.state.settings_open
+            && app.state.settings_subpage == crate::state::SettingsSubpage::SearchAndIndex;
         if on_search_settings {
             app.sync_search_stats(false);
         }
@@ -5959,27 +6082,22 @@ impl App {
                 // 标签图标角标：设置页齿轮 / 此电脑 / 回收站 / 盘符字母（大写）。
                 // 取路径首组件（如 "C:"）的首字符，非字母（网络路径等）回落文件夹符号。
                 // 注意：标签图标底色由 Slint 统一用主题色，Rust 不再算颜色。
-                let icon_text = if t.kind == crate::state::TabKind::Settings {
-                    "⚙".to_string()
-                } else {
-                    match &t.active().path {
-                        None => self.tr("此").to_string(),
-                        Some(p) if *p == fs::drives::recycle_virtual_path() => self.tr("回").to_string(),
-                        Some(p) => p
-                            .components()
-                            .next()
-                            .and_then(|c| c.as_os_str().to_str())
-                            .and_then(|s| s.chars().next())
-                            .filter(|c| c.is_ascii_alphabetic())
-                            .map(|c| c.to_ascii_uppercase().to_string())
-                            .unwrap_or_else(|| "📁".to_string()),
-                    }
+                let icon_text = match &t.active().path {
+                    None => self.tr("此").to_string(),
+                    Some(p) if *p == fs::drives::recycle_virtual_path() => self.tr("回").to_string(),
+                    Some(p) => p
+                        .components()
+                        .next()
+                        .and_then(|c| c.as_os_str().to_str())
+                        .and_then(|s| s.chars().next())
+                        .filter(|c| c.is_ascii_alphabetic())
+                        .map(|c| c.to_ascii_uppercase().to_string())
+                        .unwrap_or_else(|| "📁".to_string()),
                 };
                 TabInfo {
                     id: t.id as i32,
                     title: i18n::text(&self.config.language, &t.title()),
                     active: t.id == self.state.active().id,
-                    is_settings: t.kind == crate::state::TabKind::Settings,
                     icon_text: icon_text.into(),
                 }
             })
@@ -5997,7 +6115,7 @@ impl App {
         // 就是「标签图标闪了一下圆点」。没有内容时才需要这个提示。
         let active_pane_now = self.state.active().active();
         let loading_flag = active_pane_now.loading && active_pane_now.display.is_empty();
-        let settings_open = self.state.active().kind == crate::state::TabKind::Settings;
+        let settings_open = self.state.settings_open;
         // 标题栏实时显示当前聚焦标签的名称（切换标签、导航、设置子页都会走这里）。
         let window_title = format!(
             "{} - Rove",
@@ -6011,7 +6129,6 @@ impl App {
                 t.title.as_str().hash(&mut h);
                 t.icon_text.as_str().hash(&mut h);
                 t.active.hash(&mut h);
-                t.is_settings.hash(&mut h);
             }
             self.state.active_tab.hash(&mut h);
             loading_flag.hash(&mut h);
@@ -6043,6 +6160,16 @@ impl App {
                     );
                 }
             }
+        }
+        // 标签模型重建同理（行数一变行元素就换人，抓取丢失 → 松手收不到）。
+        // 这里只留证据：`sync_tabs` 是 `&self`，真正的收尾交给 40ms 轮询的
+        // 「左键已抬起但拖拽态还在」分支（`cancel_tab_drag("poll")`）。
+        let old_tabs = self.ui.get_tabs().row_count();
+        if self.tab_drag.is_some_and(|(_, _, moved)| moved) && old_tabs != tabs.len() {
+            logal!(
+                "!! [tab] tab model rebuilt during drag ({old_tabs}->{} tabs); poll will clear it",
+                tabs.len()
+            );
         }
         self.ui.set_tabs(ModelRc::new(VecModel::from(tabs)));
         self.ui.set_active_tab(self.state.active_tab as i32);
@@ -6265,11 +6392,6 @@ impl App {
 
     /// 当前聚焦那一栏在记忆里对应的键（此电脑 / 回收站各有伪键）。
     fn active_memory_key(&self) -> Option<String> {
-        // 设置页的窗格没有真实路径，它的 path 是 None —— 不挡住就会被当成
-        // 「此电脑」，把 `::thispc` 的记忆冲掉。
-        if self.state.active().kind != crate::state::TabKind::Explorer {
-            return None;
-        }
         let pane = self.state.active().active();
         if !pane.filter.is_empty() {
             // 搜索态：排序是全局的（回收站那套），视图继承搜索前的目录 ——
@@ -6342,9 +6464,6 @@ impl App {
         // 不能因为开关被点了一下就把以前记好的东西冲掉。
         let mut seeds: Vec<(String, ViewPref)> = Vec::new();
         for tab in self.state.tabs.iter() {
-            if tab.kind != crate::state::TabKind::Explorer {
-                continue;
-            }
             for pane in &tab.panes {
                 if !pane.filter.is_empty() {
                     continue;
@@ -6449,7 +6568,6 @@ impl App {
             self.remember_pane(true);
         } else {
             for tab in &mut self.state.tabs {
-                if tab.kind == crate::state::TabKind::Settings { continue; }
                 for pane in &mut tab.panes {
                     // 别的视图的面板保持自己的排序，不被本次操作带走。
                     if ViewSort::of_pane(pane.path.as_deref(), !pane.filter.is_empty()) != view {
@@ -6506,9 +6624,6 @@ impl App {
 
     /// 把当前聚焦的那一栏对齐到记忆（导航 / 换搜索词 / 重新列举用）。
     fn align_active_pane(&mut self, repaint: bool) {
-        if self.state.active().kind != crate::state::TabKind::Explorer {
-            return;
-        }
         let (ti, pi) = (self.state.active_tab, self.state.active().active_pane);
         self.align_pane(ti, pi, repaint);
     }
@@ -6625,9 +6740,6 @@ impl App {
         // 先把「每一栏该是什么」算出来（只读 self.view_mem），再统一写回状态。
         let mut plan: Vec<(usize, usize, SortState, String)> = Vec::new();
         for (ti, tab) in self.state.tabs.iter().enumerate() {
-            if tab.kind == crate::state::TabKind::Settings {
-                continue;
-            }
             for (pi, pane) in tab.panes.iter().enumerate() {
                 let (want_sort, want_view) = self.want_view_sort(
                     pane.path.as_deref(),
@@ -6698,6 +6810,9 @@ impl App {
         crate::search::index::touch();
         let index = shared();
         let Ok(guard) = index.read() else {
+            // 降级：索引锁被写线程占着（极少见，读锁几乎不会抢不到）。这一轮就别
+            // 查了 —— 搜索框里的词还在，40ms 轮询的补查会再跑一次。
+            logv!("[search] 放弃本轮查询：索引读锁拿不到 query={query:?}");
             return;
         };
         let limit = self.config.search_max_results.clamp(50, 10000);
@@ -6710,6 +6825,21 @@ impl App {
             .collect();
         let shown = entries.len();
         let tab = self.state.active_mut();
+        // 在途的「列举此电脑」结果必须先作废：它一到就会命中 `apply_list_result` 里
+        // 「path.is_none() → filter.clear()」那一段，把刚搜出来的结果连同搜索词一起冲掉
+        // （真机：搜完 → 进设置页 → 关掉，文件区闪回「此电脑」的驱动器列表，之后再点
+        // 一下才又跑出结果；`ROVE_SEARCH` 预置搜索时同样会在 0.1 秒后被打回驱动器列表）。
+        // generation 一加，那次结果就被当成过期结果丢弃，搜索态不再被它踩。
+        //
+        // 顺手把 loading 关掉：被丢掉的那次结果不会再回来清这个标记，否则标签上会
+        // 一直转圈。
+        tab.active_mut().generation += 1;
+        tab.active_mut().loading = false;
+        // 同理把「等列举回来再恢复滚动」也解掉：那次被作废的列举不会再来清它，
+        // 挂着的话 `on_file_scroll_changed` 会把用户之后的每次滚动都当假回调丢掉，
+        // 虚拟窗口停在搜索时的位置 —— 往下滚就是一片空白（真机：搜索后滚轮滚到
+        // 中途，后面全没渲染）。
+        tab.active_mut().pending_scroll_restore = false;
         tab.active_mut().entries = entries;
         tab.active_mut().invalidate_pinyin();
         tab.active_mut().filter = query.to_string();
@@ -6929,9 +7059,6 @@ impl App {
     fn queue_restore_path_check(&mut self) {
         let mut targets: Vec<PathBuf> = Vec::new();
         for tab in &self.state.tabs {
-            if tab.kind != crate::state::TabKind::Explorer {
-                continue;
-            }
             for pane in &tab.panes {
                 let Some(path) = pane.path.clone() else { continue };
                 if self.path_looks_remote(&path) {
@@ -7004,9 +7131,6 @@ impl App {
         // 状态栏里要写清楚是**哪个**位置没了：只写「原来的位置」用户根本不知道指哪儿。
         let mut first_missing: Option<PathBuf> = None;
         for tab in self.state.tabs.iter_mut() {
-            if tab.kind != crate::state::TabKind::Explorer {
-                continue;
-            }
             for (pi, pane) in tab.panes.iter_mut().enumerate() {
                 let Some(path) = pane.path.clone() else { continue };
                 if !missing.iter().any(|g| path == *g || path.starts_with(g)) {
@@ -7261,10 +7385,26 @@ impl App {
                     .wrapping_add(k.len() as u64);
             }
         }
+        // 拖动中整份重建模型 = 销毁被抓住的那一行元素 → 指针拖到一半就冻结
+        // （`moved` 不再进来）、松手落在别的行上时 `up` 也带着别的 index。
+        // 所以拖动期间一律不重建，只记待办；松手 / 取消收尾时再补一次。
+        if self.sidebar_row_drag.is_some() {
+            if !self.sidebar_sync_deferred {
+                logv!("[sidebar] 拖动中请求重建模型 → 推迟到松手后");
+            }
+            self.sidebar_sync_deferred = true;
+            return;
+        }
         if fingerprint == self.sidebar_fingerprint {
             return;
         }
         self.sidebar_fingerprint = fingerprint;
+
+        // 收起态 / 垂直标签页 / 标签区标题：都是「不进指纹但必须跟着刷新」的
+        // 界面状态，重建侧栏时顺手推一遍（切语言后「标签页」也要换）。
+        self.ui.set_sidebar_collapsed(self.config.sidebar_collapsed);
+        self.ui.set_vertical_tabs(self.config.vertical_tabs);
+        self.ui.set_tabs_label(self.tr("标签页"));
 
         let mut items: Vec<SidebarItem> = Vec::new();
 
@@ -7490,6 +7630,14 @@ impl App {
             }
         }
 
+        // 「标签页」也是一个分区行：整块（标题条 + 每个标签行）当成一行参与拖动，
+        // 落点写回 sidebar_order 里的 "tabs"。行高由 Slint 按标签数算，这里只给
+        // 一个 id 让拖动分组认得出它。
+        let mut tabs_items: Vec<SidebarItem> = Vec::new();
+        if self.config.vertical_tabs {
+            tabs_items.push(header("tabs", self.tr("标签页").as_str()));
+        }
+
         // ---- 按 config.sidebar_order 组装 ----
         for key in &self.config.sidebar_order {
             let block = match key.as_str() {
@@ -7502,6 +7650,7 @@ impl App {
                 // 不管资源管理器有没有都隐藏。
                 "explorer-net" if !self.config.show_explorer_net => continue,
                 "quick" => &quick_items,
+                "tabs" => &tabs_items,
                 "recent" => &recent_items,
                 "computer" => &computer_items,
                 "network" => &network_items,
@@ -7544,6 +7693,23 @@ impl App {
                 .map(|s| s.clone())
                 .unwrap_or_default()
         );
+        // 拖动中整份重建模型：行数不变时 Slint 复用行元素、抓取还在，拖动可以继续；
+        // 行数一变，被抓住的那个 TouchArea 会被销毁，之后 `moved` / `up` 一个都收不到
+        // ——现场就是「拖到一半卡住」。这里先收尾再重建，并留一条证据。
+        let new_len = items.len();
+        if let Some(drag) = self.sidebar_row_drag.as_ref() {
+            let old_len = self.ui.get_sidebar_items().row_count();
+            if old_len != new_len && drag.moved {
+                logal!(
+                    "!! [sidebar] row model rebuilt during drag ({old_len}->{new_len} rows) → cancel drag group={:?} from={}",
+                    drag.group,
+                    drag.from
+                );
+            }
+            if old_len != new_len {
+                self.cancel_sidebar_row_drag("model-rebuild");
+            }
+        }
         self.ui
             .set_sidebar_items(ModelRc::new(VecModel::from(items)));
     }
@@ -7770,9 +7936,6 @@ impl App {
             let Some(tab) = self.state.tabs.get(tab_index) else {
                 continue;
             };
-            if tab.kind != crate::state::TabKind::Explorer {
-                continue;
-            }
             if let Some(pane_index) = tab.panes.iter().position(|pane| {
                 pane.path
                     .as_ref()
@@ -8499,12 +8662,27 @@ impl App {
                     col_scroll_px[idx] = Some(ex.max(0.0));
                 } else {
                     let target = ey.max(0.0);
+                    // 横向：详细 / 列表视图也要恢复自己那份 x（图标视图恒 0）。
+                    // 这里只登记，真正的落位交给下面的 `col_scroll_px` 循环 ——
+                    // 此刻行数据/列宽表还没推下去，直接推会被夹成 0。
+                    let view_mode = self.pane_view_mode(idx);
+                    let want_x = if view_mode == "details" || view_mode == "list" {
+                        ex.max(0.0)
+                    } else {
+                        0.0
+                    };
                     self.state.active_mut().panes[idx].scroll_y = target;
-                    self.state.active_mut().panes[idx].scroll_x = 0.0;
-                    self.live_scroll_x[idx] = 0.0;
-                    push_scroll_x(&self.ui, idx, 0.0);
+                    self.state.active_mut().panes[idx].scroll_x = want_x;
+                    self.live_scroll_x[idx] = want_x;
+                    if want_x <= 0.5 {
+                        push_scroll_x(&self.ui, idx, 0.0);
+                    } else {
+                        col_scroll_px[idx] = Some(want_x);
+                    }
                     push_scroll(&self.ui, idx, target);
-                    logv!("[view] restore-y pane={idx} exact y={target:.0}");
+                    logv!(
+                        "[view] restore-y pane={idx} exact y={target:.0} want_x={want_x:.0}"
+                    );
                 }
             }
         }
@@ -8706,36 +8884,81 @@ impl App {
             // 横向落位：**只有列视图有意义**，且必须等列宽表非空才落 ——
             // 加载中 `columns_layout` 会给出空表（宽度 0），这时推下去等于把
             // 位置夹成 0。空表时保留待办，等下一帧再落。
-            let col_view = self.pane_view_mode(idx) == "columns";
-            let apply_x = |app: &mut App, x: f32, tag: &str| {
-                if !col_view {
+            let mode_now = self.pane_view_mode(idx);
+            let col_view = mode_now == "columns";
+            // 图标视图横向恒为 0（content-width == 视口宽），只有详细 / 列表 /
+            // 多列视图有真正的横向偏移。
+            let has_scroll_x =
+                mode_now == "details" || mode_now == "list" || mode_now == "columns";
+            let apply_x = |app: &mut App, x: f32, tag: &str| -> bool {
+                if col_view {
+                    let Some((xs, ws, _)) = app.columns_layout(idx) else {
+                        return false;
+                    };
+                    if xs.is_empty() {
+                        return false;
+                    }
+                    let last = xs.last().copied().unwrap_or(0.0)
+                        + ws.last().copied().unwrap_or(0.0)
+                        + COL_GAP;
+                    let view_w = app.columns_viewport(idx).0.max(1.0);
+                    let x = x.min((last - view_w).max(0.0)).max(0.0);
+                    app.state.active_mut().panes[idx].scroll_x = x;
+                    app.live_scroll_x[idx] = x;
+                    push_scroll_x(&app.ui, idx, x);
+                    logv!("[{tag}] restore-x pane={idx} mode={mode_now} x={x:.0}");
+                    true
+                } else {
+                    // 详细 / 列表视图：横向就是同一个 Flickable 的 content-x。
+                    // 行还没推下去时 content-width 还是旧值（可能是 0），这时推
+                    // 下去会被 Flickable 夹成 0 —— 等有行了再落。
+                    let rows_now = if idx == 0 {
+                        app.ui.get_file_rows().row_count()
+                    } else {
+                        app.ui.get_file_rows_right().row_count()
+                    };
+                    if rows_now == 0 {
+                        return false;
+                    }
+                    let x = x.max(0.0);
+                    app.state.active_mut().panes[idx].scroll_x = x;
+                    app.live_scroll_x[idx] = x;
+                    push_scroll_x(&app.ui, idx, x);
+                    logv!("[{tag}] restore-x pane={idx} mode={mode_now} x={x:.0}");
+                    true
+                }
+            };
+            // 落位判定：多列视图推一次就算数（列宽表自己会 clamp）；详细 / 列表
+            // 视图要看 Slint 回报的实际 x —— 被 clamp 掉了就下一轮再推，最多 12 次。
+            let land = |app: &mut App, x: f32, tag: &str| -> bool {
+                if !apply_x(app, x, tag) {
                     return false;
                 }
-                let Some((xs, ws, _)) = app.columns_layout(idx) else {
-                    return false;
-                };
-                if xs.is_empty() {
-                    return false;
+                if col_view {
+                    return true;
                 }
-                let last = xs.last().copied().unwrap_or(0.0)
-                    + ws.last().copied().unwrap_or(0.0)
-                    + COL_GAP;
-                let view_w = app.columns_viewport(idx).0.max(1.0);
-                let x = x.min((last - view_w).max(0.0)).max(0.0);
-                app.state.active_mut().panes[idx].scroll_x = x;
-                app.live_scroll_x[idx] = x;
-                push_scroll_x(&app.ui, idx, x);
-                logv!("[{tag}] restore-x pane={idx} x={x:.0}");
-                true
+                app.pending_scroll_x_tries[idx] += 1;
+                let ok = (app.live_scroll_x[idx] - x).abs() <= 1.0;
+                if !ok && app.pending_scroll_x_tries[idx] >= 12 {
+                    // 降级：推了 12 轮还被 Flickable 夹住，放弃等它。位置会停在夹取
+                    // 后的值（记忆里也按夹取值写回），不会一直重试占着轮询。
+                    logv!(
+                        "[scrollx] 放弃恢复 pane={idx} mode={mode_now} want={x:.0} got={:.0} tries=12",
+                        app.live_scroll_x[idx]
+                    );
+                }
+                ok || app.pending_scroll_x_tries[idx] >= 12
             };
             if let Some(x) = self.pending_scroll_x[idx] {
-                if apply_x(self, x, "nav") || !col_view {
+                if land(self, x, "nav") {
                     self.pending_scroll_x[idx] = None;
+                    self.pending_scroll_x_tries[idx] = 0;
                 }
             }
             if let Some(x) = col_scroll_px[idx] {
-                if apply_x(self, x, "view") || !col_view {
+                if land(self, x, "view") || !has_scroll_x {
                     col_scroll_px[idx] = None;
+                    self.pending_scroll_x_tries[idx] = 0;
                 }
             }
 
@@ -10045,10 +10268,23 @@ impl App {
         // 会替它重试，不补就会一直停在失败时的那一份内容上。
         self.retry_failed_panes();
 
-        // 设置标签的导航/标题/分组由 sync_settings 下发：从快照恢复或切标签
-        // 回来时也必须补一次，否则左侧子导航是空的。
-        if self.state.active().kind == crate::state::TabKind::Settings {
-            self.sync_settings();
+        // 切标签就是离开设置页：设置是覆盖式页面，不占标签页。
+        //
+        // 不能只清 Rust 侧的标记。覆盖页本身、侧栏与文件列表的可见性全由 Slint 的
+        // `settings-open` 驱动，而它只在 `sync_tabs` 里从 state 回填 —— 只改 state 时
+        // 界面得等**下一次** `sync_tabs`（通常要等这次列举回来）才收起来。目录读得慢
+        // （网络共享）或读失败（自动重试 3 次后放弃）就永远收不起来，偏偏这时 Esc /
+        // 齿轮又都看 `state.settings_open`（已经是 false）而不响应 —— 用户被卡在
+        // 一个「关不掉」的设置页上。所以这里按 `close_settings_page` 那套把两边一起收。
+        if self.state.settings_open {
+            logv!("[settings] 切标签时关闭设置页（state 与 Slint 一起收）");
+            self.remember_settings_scroll();
+            self.state.close_settings();
+            self.ui.set_settings_open(false);
+            // 覆盖页撤掉后文件区重新可见：列表可能已被 Flickable 夹成 0，
+            // 按记忆推一次（同 close_settings_page）。侧栏同理，旧行矩形作废。
+            self.push_restored_scroll();
+            self.invalidate_sidebar_geom();
         }
     }
 
@@ -10069,7 +10305,7 @@ impl App {
         // 进了下面的可变借用就查不了记忆了。
         let split_wants = {
             let tab = self.state.active();
-            if tab.kind == crate::state::TabKind::Explorer && !tab.is_split {
+            if !tab.is_split {
                 let src = tab.active();
                 Some(self.want_view_sort(src.path.as_deref(), false, &src.view_mode))
             } else {
@@ -10078,9 +10314,6 @@ impl App {
         };
         {
             let tab = self.state.active_mut();
-            if tab.kind != crate::state::TabKind::Explorer {
-                return; // 设置页不分屏
-            }
             if !tab.is_split {
                 let src = tab.active();
                 // 右栏从干净状态新建：同路径，但不继承左栏的搜索词与历史，
@@ -10139,14 +10372,14 @@ impl App {
     /// 这是 Ctrl+W 的动作：分屏时按一次先收回第二栏，再按一次才关整个标签。
     /// 关掉最后一个标签 = 结束会话，与点标签上的 × 完全同一条路。
     fn close_tab_or_unsplit(&mut self) {
-        let (kind, is_split, id) = {
+        let (is_split, id) = {
             let tab = self.state.active();
-            (tab.kind, tab.is_split, tab.id)
+            (tab.is_split, tab.id)
         };
         // 这一栏马上要没了：挂起的"延迟重命名"必须取消，否则它到点后会按
         // 「依然只有一个同路径选中项」的旧条件误进改名。
         self.cancel_rename_defer();
-        if kind == crate::state::TabKind::Explorer && is_split {
+        if is_split {
             logv!("[tab] close_tab: 分屏中，先退出分屏");
             self.toggle_split();
             return;
@@ -10163,9 +10396,7 @@ impl App {
         if self.state.close_tab(id) {
             self.sync_active_tab();
             // 接过来了另一个标签：它可能停在旧内容上（同「切标签」的理由）。
-            if self.state.active().kind == crate::state::TabKind::Explorer {
-                self.reload_active();
-            }
+            self.reload_active();
             return;
         }
         if self.state.tabs.len() == 1 {
@@ -12075,21 +12306,180 @@ impl App {
 }
 
 impl App {
-    /// 打开或切换到设置页标签。
-    fn open_settings_tab(&mut self, subpage: crate::state::SettingsSubpage, force_subpage: bool) {
+    /// 打开设置页（覆盖式页面，不占标签页）。
+    ///
+    /// `force_subpage = false`（齿轮 / 快捷键）：沿用上次停留的子页面；
+    /// `true`（抽屉 / 右键菜单显式指向某页）：强制切到那一页。
+    fn open_settings_page(&mut self, subpage: crate::state::SettingsSubpage, force_subpage: bool) {
+        if self.state.settings_open && !force_subpage {
+            // 齿轮二次点击 = 关掉设置页，回到刚才的文件标签。
+            self.close_settings_page();
+            return;
+        }
+        // 离开旧子页前先把它的滚动位置存进会话，待会儿回来能接着看。
+        self.remember_settings_scroll();
         self.state.open_settings(subpage, force_subpage);
+        // 文件区马上要被设置页盖掉（列表 visible:false）：Flickable 可能把 content-y
+        // 夹回 0 并回调 scroll-changed(0)，那会把记忆里的滚动位置冲掉。挂上「恢复中」
+        // 标记，期间的滚动回调一律忽略，关设置页时由 `push_restored_scroll` 按回去。
+        {
+            let tab = self.state.active_mut();
+            for pane in &mut tab.panes {
+                pane.pending_scroll_restore = true;
+            }
+        }
         self.ui.set_settings_open(true);
-        self.ui.set_filter_text(SharedString::default());
         self.sync_tabs();
+        self.sync_settings();
+        self.restore_settings_scroll();
+    }
+
+    /// 收起设置页：回到原来的文件标签，并把当前滚动位置记进会话。
+    fn close_settings_page(&mut self) {
+        if !self.state.settings_open {
+            return;
+        }
+        self.remember_settings_scroll();
+        self.state.close_settings();
+        self.ui.set_settings_open(false);
+        self.sync_tabs();
+        // **这里不重新列举，也不重跑搜索。**
+        //
+        // 设置页开着的时候只是暂停了 mtime 轮询（见 `retry_failed_panes` / 40ms 那圈），
+        // 关掉后轮询照常继续：真变过的目录会由它自己带滚动/选中记忆地刷新，
+        // 没必要在这里抢着再列一遍。无条件 `reload_active()` 的两个后果都很刺眼：
+        //
+        //  1) 正在「此电脑」全局搜索时，这次列举的结果回到 `apply_list_result`
+        //     会命中「path.is_none() → filter.clear()」，把搜索结果连同搜索词一起
+        //     冲掉，文件区闪回驱动器列表（之后再点一下搜索框才又跑出结果）；
+        //  2) 列表整份重建，Flickable 把 content-y 夹回 0 并回调 scroll-changed(0)，
+        //     记忆里的滚动位置被写成 0 —— 关掉设置页，滚动条就跳回顶部。
+        //
+        // 现在只把界面按还在的状态重推一遍（行模型、过滤词、滚动位置全都没动过）。
         self.sync_nav();
         self.sync_breadcrumbs();
-        self.sync_file_list();
         self.sync_status();
-        self.sync_settings();
-        // 窄窗口 + 多标签时，设置标签（新建在末尾或复用在中间）可能落在视口外；
-        // 按当前活动标签索引滚进可视区，而不是无条件滚到最右端。
-        self.ui
-            .invoke_scroll_tabs_to_index(self.state.active_tab as i32);
+        self.sync_file_list();
+        self.push_restored_scroll();
+        // 侧栏在设置页期间是销毁状态（`if (!root.settings-open) : Sidebar`）：留着的
+        // 行矩形是上一套实例的，重新出现时先清掉，等 `row-geom` 重报（同「收起/展开」）。
+        self.invalidate_sidebar_geom();
+        logv!("[settings] 关闭设置页：保留当前视图（不重列）");
+    }
+
+    /// 解除悬空的「等列举回来再恢复滚动」标记。
+    ///
+    /// `pending_scroll_restore` 只在**有列举在途**时有意义。那次列举一旦被作废
+    /// （导航后马上又改搜索词 → `run_global_search` 加 generation 把它丢掉），就
+    /// 没人再来清它，`on_file_scroll_changed` 会一直把它当"还在恢复"而忽略用户的
+    /// 滚动，虚拟窗口停在原地 —— 表现为「往下滚，后面一片空白没渲染」。
+    /// 设置页开着时不清：那段是有意挂着的（见 `open_settings_page`）。
+    fn drop_orphan_scroll_wait(&mut self) {
+        // 设置页开着时那段是**故意**挂着的（见 `open_settings_page`）。
+        if self.state.settings_open {
+            return;
+        }
+        let cleared = self.state.active_mut().drop_orphan_scroll_wait();
+        for i in cleared {
+            logv!("[scroll] 解除悬空的恢复标记 pane={i}（没有在途列举）");
+        }
+    }
+
+    /// 把各面板记忆里的滚动位置按回 UI。
+    ///
+    /// 用在「界面被临时藏起来再显示」之后（关设置页）：设置页期间列表 `visible:false`，
+    /// Flickable 可能已经把 content-y 夹成 0，行模型没重建则 content-height 也没变，
+    /// 所以这里推一次就能落位。期间 Slint 回推的 clamp 事件由 `pending_scroll_restore`
+    /// 挡掉（见 `open_settings_page`）。
+    fn push_restored_scroll(&mut self) {
+        let (is_split, sy0, sx0, sy1, sx1) = {
+            let tab = self.state.active();
+            (
+                tab.is_split,
+                tab.panes.first().map(|p| p.scroll_y).unwrap_or(0.0),
+                tab.panes.first().map(|p| p.scroll_x).unwrap_or(0.0),
+                tab.panes.get(1).map(|p| p.scroll_y).unwrap_or(0.0),
+                tab.panes.get(1).map(|p| p.scroll_x).unwrap_or(0.0),
+            )
+        };
+        push_scroll(&self.ui, 0, sy0);
+        self.pending_scroll_x[0] = Some(sx0.max(0.0));
+        self.pending_scroll_x_tries[0] = 0;
+        self.live_scroll_x[0] = sx0.max(0.0);
+        if is_split {
+            push_scroll(&self.ui, 1, sy1);
+            self.pending_scroll_x[1] = Some(sx1.max(0.0));
+            self.pending_scroll_x_tries[1] = 0;
+            self.live_scroll_x[1] = sx1.max(0.0);
+        }
+    }
+
+    /// 读某个子页自己的滚动位置。
+    ///
+    /// 五个子页各占一个 Slint 属性：共用一个属性时，离开某页的容器会把位置写回
+    /// 那个共用值，串到刚切过去的页面上（「关于」滚到底 →「通用」也停在底部）。
+    fn settings_scroll_of(&self, subpage: crate::state::SettingsSubpage) -> f32 {
+        use crate::state::SettingsSubpage as S;
+        let y: f32 = match subpage {
+            S::General => self.ui.get_settings_scroll_general(),
+            S::SearchAndIndex => self.ui.get_settings_scroll_search(),
+            S::ContextMenu => self.ui.get_settings_scroll_menu(),
+            S::Shortcuts => self.ui.get_settings_scroll_keys(),
+            S::About => self.ui.get_settings_scroll_about(),
+        };
+        y.max(0.0)
+    }
+
+    /// 把某个子页自己的滚动位置写回它自己的那个 Slint 属性。
+    fn set_settings_scroll_of(&self, subpage: crate::state::SettingsSubpage, y: f32) {
+        use crate::state::SettingsSubpage as S;
+        let y = y.max(0.0);
+        match subpage {
+            S::General => self.ui.set_settings_scroll_general(y),
+            S::SearchAndIndex => self.ui.set_settings_scroll_search(y),
+            S::ContextMenu => self.ui.set_settings_scroll_menu(y),
+            S::Shortcuts => self.ui.set_settings_scroll_keys(y),
+            S::About => self.ui.set_settings_scroll_about(y),
+        }
+    }
+
+    /// 把设置页当前滚动位置记到当前子页名下（像素）。
+    fn remember_settings_scroll(&mut self) {
+        if !self.state.settings_open {
+            return;
+        }
+        let subpage = self.state.settings_subpage;
+        let y = self.settings_scroll_of(subpage);
+        self.state.settings_scroll.insert(subpage, y);
+    }
+
+    /// 把记忆里的滚动位置推回设置页当前子页。
+    fn restore_settings_scroll(&self) {
+        let subpage = self.state.settings_subpage;
+        let y = self
+            .state
+            .settings_scroll
+            .get(&subpage)
+            .copied()
+            .unwrap_or(0.0)
+            .max(0.0);
+        self.set_settings_scroll_of(subpage, y);
+        // 刚切过来的子页，滚动容器是这一帧才建出来的：此刻它还没有内容高度，
+        // 写进去的位置可能被夹回 0，或者被容器创建时的初始化覆盖。等布局落下
+        // 再补一次（16ms，肉眼无感）。期间用户已经切走则不再写。
+        slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
+            crate::app::SESSION.with(|slot| {
+                let Some(app) = slot.borrow().clone() else { return };
+                let Ok(app) = app.try_borrow() else { return };
+                if app.state.settings_open && app.state.settings_subpage == subpage {
+                    app.set_settings_scroll_of(subpage, y);
+                } else {
+                    // 降级：这一帧里用户已经切到别的子页 / 关掉了设置页，旧位置作废
+                    // （不能补写，否则会把刚切过去的那一页拽回旧偏移）。
+                    logv!("[settings] 丢弃过期的滚动补写 subpage={subpage:?} y={y:.1}");
+                }
+            });
+        });
     }
 
     /// 逐个包解压（每个包一个子进程：坏包弹自己的错，不影响别的包）。
@@ -12640,10 +13030,10 @@ impl App {
 
     /// 窗口尺寸变化后重排关于页（防抖 200ms：拖拽缩放会连发一串事件）。
     fn resync_about_soon(&self) {
-        if !self.ui.get_settings_open() {
+        if !self.state.settings_open {
             return;
         }
-        if self.state.active().settings_subpage != crate::state::SettingsSubpage::About {
+        if self.state.settings_subpage != crate::state::SettingsSubpage::About {
             return;
         }
         // 已经排过一次：记下「还要再来一次」，别把后到的尺寸变化丢掉。
@@ -12815,13 +13205,8 @@ impl App {
 
     /// 同步设置页数据到 UI。
     fn sync_settings(&self) {
-        use crate::state::{SettingsSubpage, TabKind};
-        let tab = self.state.active();
-        let current = if tab.kind == TabKind::Settings {
-            tab.settings_subpage
-        } else {
-            SettingsSubpage::General
-        };
+        use crate::state::SettingsSubpage;
+        let current = self.state.settings_subpage;
 
         let tr = |key: &str| i18n::text(&self.config.language, key);
         let nav_items = vec![
@@ -13223,8 +13608,21 @@ impl App {
             let h = model
                 .row_data(i)
                 .map(|it| match it.kind.as_str() {
+                    // 「标签页」那一行是整块：标题条 30 + 每个标签行 34+2；收起态
+                    // 没有标题条，末尾多一行 28px 的 +。和 Slint 里的行高公式一致。
+                    "header" if it.id == "header:tabs" => {
+                        let n = self.state.tabs.len() as f32;
+                        if self.config.sidebar_collapsed {
+                            // 收起态：34px 面板图标把手 + n 个 34px 标签格 + 28px 的 +，
+                            // 每个之间 2px 间距 → 34 + 34n + 28 + 2(n+1)。
+                            n * 36.0 + 64.0
+                        } else {
+                            // 展开态：30px 标题条 + n 个 34px 标签行，行间 2px → 30 + 36n。
+                            30.0 + n * 36.0
+                        }
+                    }
                     "header" => 30.0,
-                    "drive" => 48.0,
+                    "drive" => if self.config.sidebar_collapsed { 34.0 } else { 48.0 },
                     _ => 34.0,
                 })
                 .unwrap_or(34.0);
@@ -13234,68 +13632,420 @@ impl App {
         metrics
     }
 
-    /// 侧栏分区拖拽排序（phase：0 按下 / 1 拖动 / 2 松开）。
-    fn sidebar_header_drag(&mut self, index: usize, phase: i32, y_in_row: f32) {
+    /// 侧栏行拖拽（phase：0 按下 / 1 拖动 / 2 松开）。
+    ///
+    /// 分区标题 / 快速访问 / 网络位置共用这一条通道：按下时按行的 `kind` 分组
+    /// （三组的排序语义、写回目标都不同），之后的落点和让位都由**组内几何**算。
+    /// 视觉与顶部标签页完全一套：被拖的行抬起跟手，组内邻居按目标槽位平滑让位。
+    fn sidebar_row_drag(&mut self, index: usize, phase: i32, y_in_row: f32) {
         let metrics = self.sidebar_row_metrics();
-        let tops: Vec<f32> = metrics.iter().map(|(top, _)| *top).collect();
-        let Some(&row_top) = tops.get(index) else { return };
-        let pointer_y = row_top + y_in_row;
-
-        // 分区列表：header 行索引 + 分区 key。
-        let model = self.ui.get_sidebar_items();
-        let n = model.row_count();
-        let mut headers: Vec<(usize, String)> = Vec::new();
-        for i in 0..n {
-            let Some(it) = model.row_data(i) else { continue };
-            if it.kind != "header" {
-                continue;
+        let Some(&(row_top, _)) = metrics.get(index) else {
+            // 松手时那一行已经不在模型里（拖动期间盘符被拔 / 标签被关，行数变少，
+            // `up` 却带着旧下标的行元素过来）。直接 return 会把拖拽态留在原地：
+            // 被拖的行停在抬起态、邻居的让位偏移不回零，`sidebar_sync_deferred`
+            // 也一直挂着，侧栏从此不再重建。按取消收尾。
+            if phase == 2 {
+                self.cancel_sidebar_row_drag("up 的行已不在模型里");
             }
-            let key = it.id.strip_prefix("header:").unwrap_or("");
-            if matches!(key, "quick" | "recent" | "computer" | "network" | "explorer-net") {
-                headers.push((i, key.to_string()));
-            }
-        }
-        let Some(drag_slot) = headers.iter().position(|(i, _)| *i == index) else {
             return;
         };
+        let pointer_y = row_top + y_in_row;
 
         match phase {
             0 => {
-                self.sidebar_drag = Some(index);
+                let model = self.ui.get_sidebar_items();
+                let Some(item) = model.row_data(index) else { return };
+                let group = match item.kind.as_str() {
+                    "header" => SidebarDragGroup::Header,
+                    "quick" => SidebarDragGroup::Quick,
+                    "network" => SidebarDragGroup::Network,
+                    _ => return,
+                };
+                let members = Self::sidebar_drag_members(&model, group, &self.config);
+                if !members.contains(&index) {
+                    return;
+                }
+                // 分区标题拖动时，它展开着的子项（C/D 盘、快速访问条目、网络位置）
+                // 跟着一起走：只抬标题、孩子留在原地，看着像"拖走一半"。
+                // 子项 = 这个标题之后、下一个标题之前的所有行。
+                let mut follow = vec![false; model.row_count()];
+                if group == SidebarDragGroup::Header {
+                    for j in (index + 1)..model.row_count() {
+                        match model.row_data(j).map(|it| it.kind) {
+                            Some(kind) if kind == "header" => break,
+                            Some(_) => follow[j] = true,
+                            None => break,
+                        }
+                    }
+                }
+                let follow_idx: Vec<usize> = follow
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, f)| if *f { Some(i) } else { None })
+                    .collect();
+                if !follow_idx.is_empty() {
+                    logv!(
+                        "[sidebar] 分区标题拖动带上展开子项 rows={:?}",
+                        follow_idx
+                    );
+                }
+                self.ui
+                    .set_row_follow(slint::ModelRc::new(slint::VecModel::from(follow)));
+                let tops: Vec<f32> = members.iter().map(|i| metrics[*i].0).collect();
+                logv!(
+                    "[sidebar] row down index={index} kind={} group={:?} members={:?} pointer_y={pointer_y:.1}",
+                    item.kind,
+                    group,
+                    members
+                );
+                self.sidebar_drag_beat = None;
+                self.sidebar_drag_slot = -1;
+                self.sidebar_row_drag = Some(SidebarRowDrag {
+                    group,
+                    from: index,
+                    members,
+                    tops,
+                    start_y: pointer_y,
+                    moved: false,
+                });
             }
             1 => {
-                if self.sidebar_drag != Some(index) {
+                let Some(mut drag) = self.sidebar_row_drag.take() else {
                     return;
+                };
+                // 不再要求 `from == index`：`pointer_y` 由「当前行顶端 + 行内偏移」
+                // 算出来，行顶端取的是事件来源那一行，合计仍等于指针的内容坐标，
+                // 所以落点几何不受影响；而一旦行元素因重建换了实例，事件就会
+                // 从别的行过来，按旧逻辑这里会把整段拖动直接丢掉。
+                // 抖动不算拖动：4px 在 34px 高的行上太敏感（手抖 / 高 DPI /
+                // 触摸板轻扫都会越过），一次普通点击会先把行画成「拖起」状态。
+                let was_moved = drag.moved;
+                drag.moved = drag.moved || (pointer_y - drag.start_y).abs() > 4.0;
+                if drag.moved && !was_moved {
+                    logv!(
+                        "[sidebar] row drag armed group={:?} from={} travel={:.1}",
+                        drag.group,
+                        drag.from,
+                        pointer_y - drag.start_y
+                    );
                 }
-                let (_, indicator_y) = Self::header_drop_slot(
-                    &tops,
-                    &metrics,
-                    &headers,
-                    drag_slot,
-                    pointer_y,
-                );
-                self.ui.set_sidebar_drop_y(indicator_y);
-                self.ui.set_sidebar_drop_visible(true);
+                if drag.moved {
+                    // 一移动就置位：clicked 有可能比 up 事件先到。
+                    self.suppress_sidebar_click = Some(std::time::Instant::now());
+                    let n_rows = self.ui.get_sidebar_items().row_count();
+                    let from_pos = drag.members.iter().position(|i| *i == drag.from).unwrap_or(0);
+                    let (slot, indicator_y) = self.sidebar_group_slot(&metrics, &drag, pointer_y);
+                    let (slides, _landing_y) = Self::sidebar_group_slides(
+                        &metrics,
+                        &drag.members,
+                        &drag.tops,
+                        from_pos,
+                        slot,
+                        n_rows,
+                    );
+                    let slides_log = slides.clone();
+                    self.ui
+                        .set_row_slides(slint::ModelRc::new(slint::VecModel::from(slides)));
+                    self.ui.set_row_drag(drag.from as i32);
+                    self.ui.set_row_drag_dy(pointer_y - drag.start_y);
+                    // 拖动心跳：槽位变化必定记一条；否则最多 200ms 一条。
+                    // 用户报「拖到一半卡住」时，看这份日志的时间戳就能分清是
+                    // 「指针事件不再进来」（日志停在某一帧）还是「事件在、落点算错」。
+                    let beat_due = self
+                        .sidebar_drag_beat
+                        .is_none_or(|t| t.elapsed().as_millis() >= 200);
+                    if slot as i32 != self.sidebar_drag_slot || beat_due {
+                        self.sidebar_drag_beat = Some(std::time::Instant::now());
+                        self.sidebar_drag_slot = slot as i32;
+                        logv!(
+                            "[sidebar] drag move group={:?} from={} pointer_y={pointer_y:.1} slot={slot} indicator_y={indicator_y:.1} row_h={:.1} n_rows={n_rows} slides={slides_log:?}",
+                            drag.group,
+                            drag.from,
+                            metrics.get(drag.from).map(|(_, h)| *h).unwrap_or(0.0)
+                        );
+                    }
+                }
+                self.sidebar_row_drag = Some(drag);
             }
             2 => {
-                self.ui.set_sidebar_drop_visible(false);
-                if self.sidebar_drag != Some(index) {
-                    self.sidebar_drag = None;
+                self.ui.set_row_drag(-1);
+                self.ui.set_row_drag_dy(0.0);
+                self.clear_row_follow();
+                self.restore_sidebar_slides();
+                let Some(drag) = self.sidebar_row_drag.take() else {
+                    return;
+                };
+                if !drag.moved {
+                    logv!(
+                        "[sidebar] row drag release without move (up on index={index}) from={} group={:?}",
+                        drag.from,
+                        drag.group
+                    );
+                    self.after_sidebar_drag_ended();
                     return;
                 }
-                self.sidebar_drag = None;
-                let (drop_slot, _) = Self::header_drop_slot(
-                    &tops,
-                    &metrics,
-                    &headers,
-                    drag_slot,
-                    pointer_y,
+                self.suppress_sidebar_click = Some(std::time::Instant::now());
+                let (slot, _) = self.sidebar_group_slot(&metrics, &drag, pointer_y);
+                logv!(
+                    "[sidebar] drop group={:?} from={} slot={} pointer_y={pointer_y:.1} up_index={index} members={:?}",
+                    drag.group,
+                    drag.from,
+                    slot,
+                    drag.members
                 );
-                crate::logv!(
-                    "[sidebar] header drop index={index} slot={drop_slot} pointer_y={pointer_y:.1} headers={:?}",
-                    headers.iter().map(|(i, k)| (*i, tops[*i], k.as_str())).collect::<Vec<_>>()
-                );
-                let drag_key = headers[drag_slot].1.clone();
+                self.apply_sidebar_reorder(drag.group, drag.from, slot);
+                self.after_sidebar_drag_ended();
+            }
+            _ => {}
+        }
+    }
+
+    /// 侧栏拖动收尾后的补活：拖动期间被推迟的模型重建在这里补一次。
+    ///
+    /// 不推迟的代价很直接：重建会销毁被抓住的行元素，指针拖到一半就冻结、
+    /// 松手落在别的行上时 `up` 带着别的 index（真机日志里那条
+    /// `row drag release ignored: up on index=6 but from=0` 就是它）。
+    fn after_sidebar_drag_ended(&mut self) {
+        if std::mem::take(&mut self.sidebar_sync_deferred) {
+            logv!("[sidebar] 拖动结束，补一次被推迟的模型重建");
+            self.sync_sidebar();
+        }
+    }
+
+    /// 把当前标签顺序写进配置并落盘（不含窗口几何 —— 那由 `destroy_session` 负责）。
+    ///
+    /// 顶栏 / 侧栏垂直标签页共用：拖完就存，别等退出。
+    fn persist_tab_order(&mut self) {
+        self.config.last_tabs = if self.tabs_discarded {
+            Vec::new()
+        } else {
+            self.state
+                .tabs
+                .iter()
+                .map(|t| crate::config::TabSnapshot {
+                    paths: t
+                        .panes
+                        .iter()
+                        .map(|p| p.path.as_ref().map(|x| x.to_string_lossy().into_owned()))
+                        .collect(),
+                    active_pane: t.active_pane,
+                    is_settings: false,
+                })
+                .collect()
+        };
+        self.config.last_active_tab = self.state.active_tab;
+        self.config.save();
+        logv!(
+            "[tab] order persisted tabs={} active={}",
+            self.config.last_tabs.len(),
+            self.config.last_active_tab
+        );
+    }
+
+    /// 兜底清掉侧栏行拖拽（正常由 `up` 的 phase 2 收尾）。
+    ///
+    /// 和 `cancel_tab_drag` 同一个道理：只要那一次 `up` 送不到（松开时指针在
+    /// 窗口外、拖动中侧栏模型被重建把行元素销毁、原生菜单抢走鼠标捕获、窗口
+    /// 失焦），Rust 侧就会一直认为「还在拖」——被拖的行停在抬起态、邻居的让位
+    /// 偏移也永远不回零，看起来就是「拖到一半卡住」，而且下一次拖动会带着残留
+    /// 的让位几何一起算，落点跟着错。这里负责把它清干净并留证据。
+    fn cancel_sidebar_row_drag(&mut self, why: &str) {
+        let Some(drag) = self.sidebar_row_drag.take() else {
+            return;
+        };
+        self.after_sidebar_drag_ended();
+        self.sidebar_drag_beat = None;
+        self.sidebar_drag_slot = -1;
+        self.ui.set_row_drag(-1);
+        self.ui.set_row_drag_dy(0.0);
+        self.clear_row_follow();
+        self.restore_sidebar_slides();
+        if drag.moved {
+            logal!(
+                "!! [sidebar] stuck row drag cleared ({why}): group={:?} from={} members={:?} left_pressed={}",
+                drag.group,
+                drag.from,
+                drag.members,
+                self.ui.get_mouse_left_pressed()
+            );
+        } else {
+            logv!(
+                "[sidebar] dropped stale row drag start ({why}): from={}",
+                drag.from
+            );
+        }
+    }
+
+    /// 拖松手后把所有行的让位偏移清回 0。
+    ///
+    /// 直接清空模型（而不是灌一串 0）：Slint 那边 `row-slides.length > i` 会回落到
+    /// 0px，同时 `animate` 让卡片滑回原位。
+    fn clear_row_follow(&self) {
+        self.ui
+            .set_row_follow(slint::ModelRc::new(slint::VecModel::from(Vec::<bool>::new())));
+    }
+
+    fn restore_sidebar_slides(&mut self) {
+        self.ui
+            .set_row_slides(slint::ModelRc::new(slint::VecModel::from(Vec::<f32>::new())));
+    }
+
+    /// 当前有哪些行参与拖动 / 排序（按视觉顺序）。
+    ///
+    /// - `Header`：五个固定分区标题（此电脑之外的分区顺序可配置）。
+    /// - `Quick`：出现在侧栏、且用户固定过的快速访问条目（含回收站）。
+    /// - `Network`：用户自己添加的网络位置；系统检测出的映射盘不参与。
+    fn sidebar_drag_members(
+        model: &slint::ModelRc<SidebarItem>,
+        group: SidebarDragGroup,
+        config: &Config,
+    ) -> Vec<usize> {
+        let mut out = Vec::new();
+        for i in 0..model.row_count() {
+            let Some(item) = model.row_data(i) else { continue };
+            let id = item.id.to_string();
+            let keep = match group {
+                SidebarDragGroup::Header => {
+                    item.kind == "header"
+                        && matches!(
+                            id.strip_prefix("header:").unwrap_or(""),
+                            "quick" | "recent" | "computer" | "network" | "explorer-net" | "tabs"
+                        )
+                }
+                SidebarDragGroup::Quick => {
+                    item.kind == "quick"
+                        && config
+                            .quick_items
+                            .iter()
+                            .any(|q| q.id == id.strip_prefix("quick:").unwrap_or(""))
+                }
+                SidebarDragGroup::Network => {
+                    item.kind == "network"
+                        && config
+                            .network_locations
+                            .iter()
+                            .any(|n| n.path.eq_ignore_ascii_case(id.strip_prefix("net:").unwrap_or("")))
+                }
+            };
+            if keep {
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    /// 组内落点：分区标题按「分区中心」判（一个分区 = 标题到下一个标题），
+    /// 条目按「行中心」判。返回 (插入槽位, 指示线 y)。
+    fn sidebar_group_slot(
+        &self,
+        metrics: &[(f32, f32)],
+        drag: &SidebarRowDrag,
+        pointer_y: f32,
+    ) -> (usize, f32) {
+        match drag.group {
+            SidebarDragGroup::Header => {
+                let model = self.ui.get_sidebar_items();
+                let headers: Vec<(usize, String)> = drag
+                    .members
+                    .iter()
+                    .filter_map(|i| {
+                        model.row_data(*i).map(|it| {
+                            (*i, it.id.strip_prefix("header:").unwrap_or("").to_string())
+                        })
+                    })
+                    .collect();
+                let tops: Vec<f32> = metrics.iter().map(|(top, _)| *top).collect();
+                let drag_slot = drag.members.iter().position(|i| *i == drag.from).unwrap_or(0);
+                Self::header_drop_slot(&tops, metrics, &headers, drag_slot, pointer_y)
+            }
+            _ => Self::sidebar_drop_slot(metrics, &drag.members, drag.from, pointer_y),
+        }
+    }
+
+    /// 组内让位偏移表（下标 = 合并模型行下标，非组员恒 0）。
+    ///
+    /// 被拖的行不在这里（它跟手，用 `drag-dy`）；其余组员按「假设被拖行已插到
+    /// `slot` 之后的顺序」找到自己的目标位置，偏移 = 目标位置那一行的顶端 - 自己
+    /// 的顶端。顶栏标签条能写死 ±153px，这里不行：行高 30/34/48 不等，分区标题
+    /// 之间还夹着整段条目。
+    fn sidebar_group_slides(
+        metrics: &[(f32, f32)],
+        members: &[usize],
+        tops: &[f32],
+        from_pos: usize,
+        slot: usize,
+        n_rows: usize,
+    ) -> (Vec<f32>, f32) {
+        let mut out = vec![0.0_f32; n_rows];
+        let m = members.len();
+        if m == 0 || from_pos >= m || tops.len() != m {
+            let y = tops.get(from_pos).copied().unwrap_or(0.0);
+            return (out, y);
+        }
+        // 每个成员「块」的视觉高度 = 该行到下一个成员之前的全部行（含展开子项）。
+        //
+        // 这是原来最大的坑：旧实现按 `tops[target_pos] - tops[p]` 让位，等价于假设
+        // 每个块一样高。分区块高度差得远（此电脑 2 个盘 ≈ 130，快速访问 4 项 ≈ 176），
+        // 拿别人的旧顶端当目标就会滑过头 —— 真机截图里「快速访问被让位到特别下面、
+        // 中间留一大片空白」就是它。
+        let block_h = |p: usize| -> f32 {
+            let start = members[p];
+            let end = if p + 1 < m { members[p + 1] } else { n_rows };
+            let start_top = metrics.get(start).map(|(t, _)| *t).unwrap_or(0.0);
+            let mut bottom = start_top;
+            for r in start..end {
+                if let Some(&(t, h)) = metrics.get(r) {
+                    bottom = bottom.max(t + h);
+                }
+            }
+            (bottom - start_top).max(0.0) + 2.0 // + 行间距
+        };
+        // 目标顺序：把被拖块摘出来插到 `slot`（slot 是「其余块」里的下标，
+        // 与 `sidebar_group_slot` 的落点判定同一套）。
+        let mut order: Vec<usize> = (0..m).filter(|p| *p != from_pos).collect();
+        let at = slot.min(order.len());
+        order.insert(at, from_pos);
+        // 从第一块顶端开始按目标顺序累加 → 每块的目标顶端（总高不变，整块不留空洞）。
+        let mut y = tops.get(0).copied().unwrap_or(0.0);
+        let mut final_top = vec![0.0_f32; m];
+        for p in &order {
+            final_top[*p] = y;
+            y += block_h(*p);
+        }
+        for p in 0..m {
+            if p != from_pos {
+                out[members[p]] = final_top[p] - tops[p];
+            }
+        }
+        // 分区标题的展开子项跟着自己的标题一起让位：子项不是成员（不参与排序），
+        // 但视觉上属于那个分区。标题滑走、孩子留在原地，整块就"断开"了。
+        let mut owner: Option<usize> = None;
+        for r in 0..n_rows {
+            if members.contains(&r) {
+                owner = Some(r);
+            } else if let Some(h) = owner {
+                out[r] = out[h];
+            }
+        }
+        (out, final_top[from_pos])
+    }
+
+    /// 松手后真正重排：按组写回配置并重建侧栏。
+    fn apply_sidebar_reorder(&mut self, group: SidebarDragGroup, from: usize, slot: usize) {
+        let model = self.ui.get_sidebar_items();
+        let Some(row) = model.row_data(from) else {
+            // 降级：拖动结束时那一行已经被重建掉了（模型换了实例）。没有行就无从
+            // 知道拖的是谁，只能放弃这次重排 —— 留一条，别让它静默消失。
+            logv!("[sidebar] 重排放弃：up 的行 index={from} 已不在模型里");
+            return;
+        };
+        match group {
+            SidebarDragGroup::Header => {
+                let drag_key = row.id.strip_prefix("header:").unwrap_or("").to_string();
+                if drag_key.is_empty() {
+                    logv!("[sidebar] 分区重排放弃：行 id={:?} 没有 header: 前缀", row.id);
+                    return;
+                }
                 let mut order: Vec<String> = self
                     .config
                     .sidebar_order
@@ -13303,16 +14053,20 @@ impl App {
                     .filter(|k| **k != drag_key)
                     .cloned()
                     .collect();
-                // `drop_slot` 是「看得见的标题」里的槽位，而 order 里还留着被隐藏
+                // `slot` 是「看得见的标题」里的槽位，而 order 里还留着被隐藏
                 // 的分区（勾回来要回原来的位置）、以及本来就空着的分区。直接把它
                 // 当全量下标插，中间夹着几个看不见的就整体偏格，拖到顶会落在中间。
-                let visible: Vec<String> = headers
-                    .iter()
-                    .map(|(_, k)| k.clone())
+                let visible: Vec<String> = Self::sidebar_drag_members(&model, group, &self.config)
+                    .into_iter()
+                    .filter_map(|i| {
+                        model.row_data(i).map(|it| {
+                            it.id.strip_prefix("header:").unwrap_or("").to_string()
+                        })
+                    })
                     .filter(|k| *k != drag_key)
                     .collect();
-                let insert_at = Self::sidebar_insert_index(&order, &visible, drop_slot);
-                order.insert(insert_at, drag_key.clone());
+                let insert_at = Self::sidebar_insert_index(&order, &visible, slot);
+                order.insert(insert_at.min(order.len()), drag_key);
                 if order != self.config.sidebar_order {
                     self.config.sidebar_order = order;
                     self.config.save();
@@ -13320,7 +14074,66 @@ impl App {
                     self.sync_sidebar();
                 }
             }
-            _ => {}
+            SidebarDragGroup::Quick => {
+                let key = row.id.strip_prefix("quick:").unwrap_or("").to_string();
+                let Some(from_slot) = self.config.quick_items.iter().position(|q| q.id == key)
+                else {
+                    // 降级：这一行在配置里已经不存在（多半是拖动期间被别处删掉了）。
+                    logv!("[sidebar] 快速访问重排放弃：配置里找不到 id={:?}", row.id);
+                    return;
+                };
+                // rows 只含当前显示的行；用落点对应的 id 反查配置里的插入位置，
+                // 避免某个系统目录因路径不存在被跳过时槽位错位。
+                let others: Vec<String> = Self::sidebar_drag_members(&model, group, &self.config)
+                    .into_iter()
+                    .filter(|i| *i != from)
+                    .filter_map(|i| {
+                        model
+                            .row_data(i)
+                            .map(|r| r.id.strip_prefix("quick:").unwrap_or("").to_string())
+                    })
+                    .collect();
+                let entry = self.config.quick_items.remove(from_slot);
+                let insert_at = if let Some(target) = others.get(slot) {
+                    self.config
+                        .quick_items
+                        .iter()
+                        .position(|q| &q.id == target)
+                        .unwrap_or(self.config.quick_items.len())
+                } else {
+                    others
+                        .last()
+                        .and_then(|last| self.config.quick_items.iter().position(|q| &q.id == last))
+                        .map(|p| p + 1)
+                        .unwrap_or(self.config.quick_items.len())
+                };
+                self.config
+                    .quick_items
+                    .insert(insert_at.min(self.config.quick_items.len()), entry);
+                self.config.save();
+                self.sidebar_fingerprint = 0;
+                self.sync_sidebar();
+            }
+            SidebarDragGroup::Network => {
+                let path = row.id.strip_prefix("net:").unwrap_or("");
+                let Some(from_slot) = self
+                    .config
+                    .network_locations
+                    .iter()
+                    .position(|item| item.path.eq_ignore_ascii_case(path))
+                else {
+                    // 降级：网络位置在拖动期间被移除（右键删掉 + 还没重建完）。
+                    logv!("[sidebar] 网络位置重排放弃：配置里找不到 path={path:?}");
+                    return;
+                };
+                let entry = self.config.network_locations.remove(from_slot);
+                self.config
+                    .network_locations
+                    .insert(slot.min(self.config.network_locations.len()), entry);
+                self.config.save();
+                self.sidebar_fingerprint = 0;
+                self.sync_sidebar();
+            }
         }
     }
 
@@ -13497,6 +14310,11 @@ impl App {
         };
         let nodes = vec![
             item(
+                "sidebarshow:vertical-tabs",
+                self.tr("垂直标签页").as_str(),
+                self.config.vertical_tabs,
+            ),
+            item(
                 "sidebarshow:network",
                 self.tr("网络位置").as_str(),
                 self.config.show_network,
@@ -13536,6 +14354,10 @@ impl App {
     /// 是同一个开关），托盘显隐由动作状态驱动，所以这里改动作、重排设置页。
     fn toggle_sidebar_section(&mut self, key: &str) {
         logv!("[sidebar] 显隐切换 {key}");
+        if key == "vertical-tabs" {
+            self.toggle_vertical_tabs();
+            return;
+        }
         if key == "staging" {
             let Some(idx) = self.actions.iter().position(|a| a.id == "builtin.stage") else {
                 return;
@@ -13683,9 +14505,7 @@ impl App {
         if closed > 0 {
             logv!("[tab] 批量关闭 {scope:?} 锚点={anchor} 关闭 {closed} 个");
             self.sync_active_tab();
-            if self.state.active().kind == crate::state::TabKind::Explorer {
-                self.reload_active();
-            }
+            self.reload_active();
         }
         true
     }
@@ -13893,197 +14713,6 @@ impl App {
         logln!("[net] 取消固定网络位置 {path}");
     }
 
-    /// 侧栏网络位置拖拽排序（phase：0 按下 / 1 拖动 / 2 松开）。
-    /// 只在**用户添加过的**条目之间重排，系统检测出的映射盘不参与。
-    fn sidebar_network_drag(&mut self, index: usize, phase: i32, y_in_row: f32) {
-        let metrics = self.sidebar_row_metrics();
-        let Some(&(row_top, _)) = metrics.get(index) else {
-            return;
-        };
-        let pointer_y = row_top + y_in_row;
-        let model = self.ui.get_sidebar_items();
-
-        // 参与排序的行（用户添加过的网络位置）及其 y 区间。
-        let rows: Vec<usize> = (0..model.row_count())
-            .filter(|i| {
-                model
-                    .row_data(*i)
-                    .map(|row| {
-                        row.kind == "network"
-                            && self
-                                .config
-                                .network_locations
-                                .iter()
-                                .any(|item| {
-                                    item.path.eq_ignore_ascii_case(
-                                        row.id.strip_prefix("net:").unwrap_or(""),
-                                    )
-                                })
-                    })
-                    .unwrap_or(false)
-            })
-            .collect();
-
-        match phase {
-            0 => {
-                if rows.contains(&index) {
-                    self.network_drag = Some((index, pointer_y, false));
-                }
-            }
-            1 => {
-                let Some((from, start_y, moved)) = self.network_drag else {
-                    return;
-                };
-                if from != index {
-                    return;
-                }
-                let moved = moved || (pointer_y - start_y).abs() > 4.0;
-                self.network_drag = Some((from, start_y, moved));
-                if !moved {
-                    return;
-                }
-                // 一移动就置位：clicked 有可能比 up 事件先到。
-                self.suppress_sidebar_click = Some(std::time::Instant::now());
-                let (_, indicator_y) =
-                    Self::network_drop_slot(&metrics, &rows, from, pointer_y);
-                self.ui.set_sidebar_drop_y(indicator_y);
-                self.ui.set_sidebar_drop_visible(true);
-            }
-            2 => {
-                self.ui.set_sidebar_drop_visible(false);
-                let Some((from, _, moved)) = self.network_drag.take() else {
-                    return;
-                };
-                if from != index || !moved {
-                    return;
-                }
-                self.suppress_sidebar_click = Some(std::time::Instant::now());
-                let Some(row) = model.row_data(from) else { return };
-                let path = row.id.strip_prefix("net:").unwrap_or("");
-                let Some(from_slot) = self
-                    .config
-                    .network_locations
-                    .iter()
-                    .position(|item| item.path.eq_ignore_ascii_case(path))
-                else {
-                    return;
-                };
-                let (slot, _) = Self::network_drop_slot(&metrics, &rows, from, pointer_y);
-                crate::logv!(
-                    "[sidebar] net drop from={from} slot={slot} pointer_y={pointer_y:.1} rows={rows:?}"
-                );
-                let entry = self.config.network_locations.remove(from_slot);
-                self.config
-                    .network_locations
-                    .insert(slot.min(self.config.network_locations.len()), entry);
-                self.config.save();
-                self.sidebar_fingerprint = 0;
-                self.sync_sidebar();
-            }
-            _ => {}
-        }
-    }
-
-    /// 侧栏「快速访问」拖拽排序（含回收站；phase 与网络位置一致）。
-    /// 落点计算复用 `network_drop_slot`，顺序直接落到 `config.quick_items` 并保存。
-    fn sidebar_quick_drag(&mut self, index: usize, phase: i32, y_in_row: f32) {
-        let metrics = self.sidebar_row_metrics();
-        let Some(&(row_top, _)) = metrics.get(index) else {
-            return;
-        };
-        let pointer_y = row_top + y_in_row;
-        let model = self.ui.get_sidebar_items();
-        let rows: Vec<usize> = (0..model.row_count())
-            .filter(|i| {
-                model
-                    .row_data(*i)
-                    .map(|row| {
-                        row.kind == "quick"
-                            && self.config.quick_items.iter().any(|q| {
-                                q.id == row.id.strip_prefix("quick:").unwrap_or("")
-                            })
-                    })
-                    .unwrap_or(false)
-            })
-            .collect();
-
-        match phase {
-            0 => {
-                if rows.contains(&index) {
-                    self.quick_drag = Some((index, pointer_y, false));
-                }
-            }
-            1 => {
-                let Some((from, start_y, moved)) = self.quick_drag else {
-                    return;
-                };
-                if from != index {
-                    return;
-                }
-                let moved = moved || (pointer_y - start_y).abs() > 4.0;
-                self.quick_drag = Some((from, start_y, moved));
-                if !moved {
-                    return;
-                }
-                self.suppress_sidebar_click = Some(std::time::Instant::now());
-                let (_, indicator_y) = Self::network_drop_slot(&metrics, &rows, from, pointer_y);
-                self.ui.set_sidebar_drop_y(indicator_y);
-                self.ui.set_sidebar_drop_visible(true);
-            }
-            2 => {
-                self.ui.set_sidebar_drop_visible(false);
-                let Some((from, _, moved)) = self.quick_drag.take() else {
-                    return;
-                };
-                if from != index || !moved {
-                    return;
-                }
-                self.suppress_sidebar_click = Some(std::time::Instant::now());
-                let Some(row) = model.row_data(from) else { return };
-                let key = row.id.strip_prefix("quick:").unwrap_or("").to_string();
-                let Some(from_slot) = self.config.quick_items.iter().position(|q| q.id == key) else {
-                    return;
-                };
-                let (slot, _) = Self::network_drop_slot(&metrics, &rows, from, pointer_y);
-                // rows 只含当前显示的行；用落点对应的 id 反查配置里的插入位置，
-                // 避免某个系统目录因路径不存在被跳过时槽位错位。
-                let others: Vec<String> = rows
-                    .iter()
-                    .copied()
-                    .filter(|i| *i != from)
-                    .filter_map(|i| {
-                        model.row_data(i).map(|r| {
-                            r.id.strip_prefix("quick:").unwrap_or("").to_string()
-                        })
-                    })
-                    .collect();
-                let entry = self.config.quick_items.remove(from_slot);
-                let insert_at = if let Some(target) = others.get(slot) {
-                    self.config
-                        .quick_items
-                        .iter()
-                        .position(|q| &q.id == target)
-                        .unwrap_or(self.config.quick_items.len())
-                } else {
-                    others
-                        .last()
-                        .and_then(|last| {
-                            self.config.quick_items.iter().position(|q| &q.id == last)
-                        })
-                        .map(|p| p + 1)
-                        .unwrap_or(self.config.quick_items.len())
-                };
-                self.config
-                    .quick_items
-                    .insert(insert_at.min(self.config.quick_items.len()), entry);
-                self.config.save();
-                self.sidebar_fingerprint = 0;
-                self.sync_sidebar();
-            }
-            _ => {}
-        }
-    }
-
     /// 读失败的面板过 3 秒自动重试一次（最多 3 次）。
     ///
     /// 网络共享慎一下是最常见的失败原因，用户没理由为它手动 F5。
@@ -14113,12 +14742,14 @@ impl App {
             }
             return;
         }
+        // 「搜索态」也要排掉：那段时间面板的 path 可能是空（全局搜索结果页），
+        // 重试只会把盘符列表再拉一遍（结果同样会被 apply_list_result 丢掉）。
         let still_failed = self
             .state
             .tabs
             .get(tab_index)
             .and_then(|t| t.panes.get(pane))
-            .is_some_and(|p| p.list_failed);
+            .is_some_and(|p| p.list_failed && !p.in_global_search());
         if !still_failed {
             return;
         }
@@ -14153,7 +14784,8 @@ impl App {
             .panes
             .iter()
             .enumerate()
-            .filter(|(_, p)| p.list_failed && p.path.is_some())
+            // 只重试带真实路径的面板（此电脑 / 回收站不需要），搜索态同理。
+            .filter(|(_, p)| p.list_failed && p.path.is_some() && !p.in_global_search())
             .map(|(i, _)| i)
             .collect();
         for pane in panes {
@@ -14193,34 +14825,150 @@ impl App {
     /// 顶部标签拖拽插入排序（phase：0 按下 / 1 拖动 / 2 松开，x 为行内局部横坐标）。
     /// 拖动期间只更新 Slint 的视觉状态，不重建 tabs 模型，落点线的滑动、
     /// 被拖标签淡出、目标标签高亮才能连续播放；松手才真正重排。
-    fn tab_drag(&mut self, index: usize, phase: i32, x_in_row: f32) {
-        let n = self.state.tabs.len();
-        if index >= n {
+    /// 标签激活（顶栏标签条 / 侧栏垂直标签页共用）。
+    fn activate_tab_by_id(&mut self, id: u32) {
+        // 拖动交换松手会补发一次 clicked，丢弃它（400ms 上限，不误伤下次点击）。
+        if let Some(at) = self.suppress_tab_click.take() {
+            if at.elapsed() < std::time::Duration::from_millis(400) {
+                logv!(
+                    "[tab] click id={id} dropped ({}ms after drag)",
+                    at.elapsed().as_millis()
+                );
+                return;
+            }
+        }
+        // 与 [nc-hit] 对照：有这行说明点击到了 Slint，没有则是被 HTCAPTION 吞了。
+        logv!(
+            "[tab] click id={id} found={} active={}",
+            self.state.tab_by_id(id).is_some(),
+            self.state.active_tab
+        );
+        if let Some(index) = self.state.tab_by_id(id) {
+            // 切标签会换掉搜索框的内容：旧标签挂起的搜索词先结算。
+            self.flush_pending_search();
+            self.state.active_tab = index;
+            self.sync_active_tab();
+            self.push_sidebar_tabs_scroll();
+            // 切过去之后**一律重列**：后台标签没人盯文件系统（1 秒轮询只看
+            // 当前栏），在另一个标签里对同一目录新建 / 删除之后切回来，
+            // 看到的还是旧内容（真机：新建文件夹 + 新建文本文档，切到已经
+            // 打开同一目录的标签，什么都没变）。代价是一次目录列举。
+            self.reload_active();
+        }
+    }
+
+    /// 新建标签页（顶栏 + / 侧栏 + 共用）：沿用当前面板的目录与排序。
+    fn new_tab_from_current(&mut self) {
+        self.flush_pending_search();
+        let current = self.state.active().active().path.clone();
+        let sort = self.state.active().active().sort;
+        self.state.new_tab(current, sort);
+        self.sync_active_tab();
+        self.push_sidebar_tabs_scroll();
+        self.reload_active();
+        self.ui.invoke_scroll_tabs_to_end();
+        // 「+」新建标签是否进入地址栏编辑由设置开关控制（默认关闭）。
+        // sync_active_tab 会清编辑态，所以必须放在整条链路最后。
+        if self.config.auto_edit_path_on_new_tab {
+            self.ui.invoke_begin_path_edit();
+        }
+    }
+
+    /// 让侧栏里「垂直标签页」把当前标签滚进可视区（新建 / 切换标签后调用）。
+    ///
+    /// 顶栏标签条有 `scroll-to-end` / `scroll-to-index`，侧栏这边只要「当前标签
+    /// 别被藏在折叠区外」——新建的标签永远在最后，切过去的标签也一样。
+    fn push_sidebar_tabs_scroll(&mut self) {
+        if !self.config.vertical_tabs {
             return;
         }
-        // 标签宽 150px + 间距 3px。mouse-x 是相对行元素的局部坐标，
-        // 行本身不移动，所以无需补偿 Flickable 的 content-x。
-        let pointer_x = index as f32 * 153.0 + x_in_row;
+        self.sidebar_tabs_push = self.sidebar_tabs_push.wrapping_add(1);
+        self.ui.set_sidebar_tabs_push(self.sidebar_tabs_push);
+    }
+
+    /// 侧栏行几何作废（收起 / 展开、拖分界线改宽度、切垂直标签页之后调用）。
+    ///
+    /// `sidebar_rects` 是 Slint 上报的行矩形副本，对应的是**上一套**行高与位置：
+    /// 收起态驱动器行 48→34、展开的「标签页」整块高度随标签数变化，改宽度则全部
+    /// x/width 都变。不清掉的话，松开后第一帧的拖动落点会按旧矩形算到邻行上。
+    /// 清空后由 `row-geom` 的变化重新上报，通常同一帧内补齐。
+    fn invalidate_sidebar_geom(&self) {
+        self.sidebar_rects.borrow_mut().clear();
+    }
+
+    /// 「垂直标签页」开关：标签条在顶栏 / 侧栏之间搬家。
+    fn toggle_vertical_tabs(&mut self) {
+        self.config.vertical_tabs = !self.config.vertical_tabs;
+        self.config.save();
+        logv!("[sidebar] vertical-tabs={}", self.config.vertical_tabs);
+        self.ui.set_vertical_tabs(self.config.vertical_tabs);
+        // 侧栏 items 里那块「标签页」只在这个模式下存在，而它**不在**指纹里
+        // （指纹算的是分区内容/顺序/显隐）。光改 `vertical-tabs` 属性不重建模型的话：
+        // 打开后侧栏里那块要等下一次别的刷新才冒出来，关掉后又会赖着不走 ——
+        // 真机上就是「开关切了、界面没反应」。
+        self.sidebar_fingerprint = 0;
+        self.sync_sidebar();
+        // 行几何一并作废：旧矩形对应的是上一套分区，拖动落点会算到错的行上。
+        self.invalidate_sidebar_geom();
+        // 新位置里把当前标签送进可视区：侧栏那边靠 push 计时器补滚，
+        // 顶栏靠 scroll-to-index（它上次的 content-x 是按旧宽度算的）。
+        if self.config.vertical_tabs {
+            self.push_sidebar_tabs_scroll();
+        } else {
+            let active = self.state.active_tab as i32;
+            self.ui.invoke_scroll_tabs_to_index(active);
+        }
+    }
+
+    fn tab_drag(&mut self, index: usize, phase: i32, x_in_row: f32) {
+        self.tab_drag_axis(index, phase, x_in_row, false);
+    }
+
+    /// 侧栏里的纵向标签页拖动：公式与顶栏标签条完全相同，只是轴换成 y。
+    fn sidebar_tab_drag(&mut self, index: usize, phase: i32, y_in_row: f32) {
+        self.tab_drag_axis(index, phase, y_in_row, true);
+    }
+
+    /// 标签拖动交换的统一实现（顶栏横排 / 侧栏竖排共用）。
+    ///
+    /// 两者唯一的区别是格子尺寸与轴向：顶栏 150px + 3px 间距（stride 153），
+    /// 侧栏标签行 34px + 2px 间距（stride 36）。`offset_in_row` 是相对行元素的
+    /// 局部坐标，行本身不移动，所以不用补偿 Flickable 的滚动量。
+    fn tab_drag_axis(&mut self, index: usize, phase: i32, offset_in_row: f32, vertical: bool) {
+        let n = self.state.tabs.len();
+        if index >= n {
+            // 同 `sidebar_row_drag`：松手时标签已经被关掉了（关标签不经过
+            // `cancel_tab_drag`），不清的话被拖标签一直半透明、落点竖线也留着。
+            if phase == 2 {
+                self.cancel_tab_drag("up 的标签已不在（大概中途被关）");
+            }
+            return;
+        }
+        let stride = if vertical { 36.0_f32 } else { 153.0_f32 };
+        // 真正重排需要的位移：顶栏约 1/4 个标签宽，侧栏标签行矮，用 20px。
+        let reorder_threshold = if vertical { 20.0_f32 } else { 40.0_f32 };
+        let pointer = index as f32 * stride + offset_in_row;
         let slot_of = |px: f32| -> usize {
-            ((px / 153.0).floor() as isize)
-                .clamp(0, n.saturating_sub(1) as isize) as usize
+            ((px / stride).floor() as isize).clamp(0, n.saturating_sub(1) as isize) as usize
         };
 
         match phase {
             0 => {
-                logv!("[tab] down index={index} x_in_row={x_in_row:.1} pointer_x={pointer_x:.1}");
-                self.tab_drag = Some((index, pointer_x, false));
+                logv!(
+                    "[tab] down index={index} offset_in_row={offset_in_row:.1} pointer={pointer:.1} vertical={vertical}"
+                );
+                self.tab_drag = Some((index, pointer, false));
             }
             1 => {
                 let Some((from, start_x, moved)) = self.tab_drag else {
                     return;
                 };
-                if from != index {
-                    return;
-                }
+                // 同侧栏：不要求 `from == index`（`pointer` 由「当前行起点 + 行内
+                // 偏移」算出，合计仍是指针的内容坐标）。行元素一旦因重建换了实例，
+                // 事件会从别的行过来，旧逻辑会把整段拖动直接丢掉。
                 // 抖动不算拖动：4px 太敏感（手抖 / 高 DPI / 触摸板轻扫都会越过），
                 // 于是一次普通点击会先把标签画成「拖起」状态，看着像误触发拖动。
-                let moved = moved || (pointer_x - start_x).abs() > 10.0;
+                let moved = moved || (pointer - start_x).abs() > 10.0;
                 let was_moved = moved && self.tab_drag.is_some_and(|(_, _, m)| !m);
                 self.tab_drag = Some((from, start_x, moved));
                 if !moved {
@@ -14228,18 +14976,18 @@ impl App {
                 }
                 if was_moved {
                     logv!(
-                        "[tab] drag armed from={from} travel={:.1} pointer_x={pointer_x:.1}",
-                        pointer_x - start_x
+                        "[tab] drag armed from={from} travel={:.1} pointer={pointer:.1}",
+                        pointer - start_x
                     );
                 }
                 // 这里只切"视觉拖动态"。**不要**在这里丢弃 clicked：
                 // 松手时位移可能仍然不足（见 phase 2 的距离门槛），那时用户其实只想点标签。
                 // 用「被拖标签的视觉中心点」判槽位：抓在标签左缘还是右缘都不影响，
                 // 必须把标签拖过邻居中线才让位，不会一点边缘就乱跳。
-                let dragged_center_x = from as f32 * 153.0 + 75.0 + (pointer_x - start_x);
+                let dragged_center = from as f32 * stride + stride / 2.0 + (pointer - start_x);
                 self.ui.set_tab_drag_index(from as i32);
-                self.ui.set_tab_drag_dx(pointer_x - start_x);
-                self.ui.set_tab_drop_slot(slot_of(dragged_center_x) as i32);
+                self.ui.set_tab_drag_dx(pointer - start_x);
+                self.ui.set_tab_drop_slot(slot_of(dragged_center) as i32);
             }
             2 => {
                 let Some((from, start_x, moved)) = self.tab_drag.take() else {
@@ -14248,26 +14996,29 @@ impl App {
                 self.ui.set_tab_drag_index(-1);
                 self.ui.set_tab_drag_dx(0.0);
                 self.ui.set_tab_drop_slot(-1);
-                if from != index || !moved {
+                if !moved {
+                    logv!(
+                        "[tab] drag release without move (up on index={index}) from={from} vertical={vertical}"
+                    );
                     return;
                 }
                 // 真正重排需要明显位移（约 1/4 个标签宽）：落点用 floor 划槽，
                 // 点在标签右边缘时左边一点抖动就会跨到下一槽，于是"点一下就换了位置"。
                 // 位移不足时按点击处理：不重排，也不抑制 clicked。
-                if (pointer_x - start_x).abs() < 40.0 {
+                if (pointer - start_x).abs() < reorder_threshold {
                     logv!(
-                        "[tab] drag ignored: travel={:.1}px < 40px from={}",
-                        pointer_x - start_x,
+                        "[tab] drag ignored: travel={:.1}px < {reorder_threshold}px from={}",
+                        pointer - start_x,
                         from
                     );
                     return;
                 }
                 self.suppress_tab_click = Some(std::time::Instant::now());
-                let dragged_center_x = from as f32 * 153.0 + 75.0 + (pointer_x - start_x);
-                let to = slot_of(dragged_center_x);
+                let dragged_center = from as f32 * stride + stride / 2.0 + (pointer - start_x);
+                let to = slot_of(dragged_center);
                 logv!(
                     "[tab] drag release from={from} to={to} travel={:.1} tabs={}",
-                    pointer_x - start_x,
+                    pointer - start_x,
                     self.state.tabs.len()
                 );
                 if to == from || to >= self.state.tabs.len() {
@@ -14285,6 +15036,10 @@ impl App {
                     .tab_by_id(active_id)
                     .unwrap_or(self.state.active_tab);
                 self.sync_tabs();
+                // 拖动换位后**立刻**落盘：以前只有 `destroy_session` 会写
+                // `last_tabs`，拖完直接关到托盘 / 任务管理器结束 / 崩溃都会把
+                // 新顺序丢掉（真机：侧栏垂直标签页拖完，重开还是旧顺序）。
+                self.persist_tab_order();
             }
             _ => {}
         }
@@ -14293,7 +15048,7 @@ impl App {
     /// 计算拖拽落点：参照项中「垂直中心在指针上方」的数量即插入槽位；
     /// 返回 (槽位, 指示线 y)。落点的判据是**每一行自己的中心**，
     /// 不再用「下一行顶部」推中点（那样最后一行会被撑到下个分区或列表末尾）。
-    fn network_drop_slot(
+    fn sidebar_drop_slot(
         metrics: &[(f32, f32)],
         rows: &[usize],
         from: usize,
@@ -15319,12 +16074,8 @@ impl App {
                                             .trf("已创建 {} 个快捷方式", &[n.to_string()]);
                                         app.set_status_job(msg);
                                         // 「创建快捷方式」会往当前目录里放新条目，
-                                        // 重新列举才能看到它。设置页没有目录可刷，
-                                        // 切走的标签也不该被点亮“加载中”。
-                                        if app.state.active().kind
-                                            == crate::state::TabKind::Explorer
-                                            && app.state.active().active().path == keep_path
-                                        {
+                                        // 重新列举才能看到它。切走的标签也不该被点亮“加载中”。
+                                        if app.state.active().active().path == keep_path {
                                             app.reload_active();
                                         }
                                     }
@@ -15464,7 +16215,7 @@ impl App {
         }
         if id == CMD_MANAGE_ACTIONS {
             // 显式管理动作：force_subpage = true，聚焦并切换到本地右键菜单页
-            self.open_settings_tab(crate::state::SettingsSubpage::ContextMenu, true);
+            self.open_settings_page(crate::state::SettingsSubpage::ContextMenu, true);
             return;
         }
         // 回收站视图动作。
@@ -16150,9 +16901,6 @@ impl App {
         {
             let mut rerun = Vec::new();
             for (index, tab) in self.state.tabs.iter().enumerate() {
-                if tab.kind != crate::state::TabKind::Explorer {
-                    continue;
-                }
                 for (pane_idx, pane) in tab.panes.iter().enumerate() {
                     if pane.filter.trim().is_empty() {
                         continue;
@@ -16288,6 +17036,15 @@ impl App {
     /// 同上，顺便记下加载完要选中的条目（「在文件夹中显示」）。
     fn navigate_active_reveal(&mut self, path: Option<PathBuf>, select: Option<PathBuf>) {
         logv!("[nav] 导航 → {:?} reveal={:?}", path, select);
+        // 导航就是离开设置页：侧栏（垂直标签页模式下设置开着时仍可见）里点盘符 /
+        // 快速访问，必须把覆盖式设置页收起来，否则新目录被设置页盖住、看起来没反应。
+        // 这里只翻状态 + 同步一次 UI，不调 close_settings_page（那会多列一遍目录）。
+        if self.state.settings_open {
+            self.remember_settings_scroll();
+            self.state.close_settings();
+            self.ui.set_settings_open(false);
+            self.sync_tabs();
+        }
         // 目标变了：上一轮排队待落的横向位置作废，否则会落到新目录上。
         self.pending_scroll_x = [None, None];
         self.flush_pending_search();
@@ -17683,7 +18440,7 @@ impl App {
     /// 真正处理一次放下：`winit` 送来的外部拖入，和回收站条目拖回的收尾，
     /// 都走这一条（后者没有 CF_HDROP，拿不到 `DroppedFile` 事件）。
     fn process_dropped_paths(&mut self, paths: Vec<PathBuf>) {
-        if paths.is_empty() || self.ui.get_settings_open() {
+        if paths.is_empty() || self.state.settings_open {
             return;
         }
         // 同一次放下可能来两遍，但**只有「来自回收站」那种**：winit 的
@@ -18409,6 +19166,9 @@ fn setup_timers(app: &Rc<RefCell<App>>) {
         if app.tab_drag.is_some() && !app.ui.get_mouse_left_pressed() {
             app.cancel_tab_drag("poll");
         }
+        if app.sidebar_row_drag.is_some() && !app.ui.get_mouse_left_pressed() {
+            app.cancel_sidebar_row_drag("poll");
+        }
     }
 
     // 光标是否正在移动（拖放判定要区分「点着滑」与「按住拖」）。
@@ -18492,6 +19252,10 @@ fn setup_timers(app: &Rc<RefCell<App>>) {
                 while let Ok(result) = app.list_rx.try_recv() {
                     app.apply_list_result(result);
                 }
+                // 兜底：列举结果被作废时（generation 变了 / 被搜索接管）没人来清
+                // 「恢复中」标记，之后用户的滚动会被一直忽略 —— 虚拟窗口停在旧位置，
+                // 往下滚后面全是空白。任何时刻只要没有在途列举，这个标记就是悬空的。
+                app.drop_orphan_scroll_wait();
                 while let Ok(result) = app.deep_rx.try_recv() {
                     app.apply_deep_result(result);
                 }
@@ -18766,7 +19530,7 @@ fn setup_timers(app: &Rc<RefCell<App>>) {
             .start(TimerMode::Repeated, Duration::from_millis(250), move || {
                 let Some(app) = timer_app.upgrade() else { return };
                 let Ok(mut app) = app.try_borrow_mut() else { return };
-                if app.ui.get_settings_open() {
+                if app.state.settings_open {
                     return;
                 }
                 app.poll_dir_signals();
@@ -18811,11 +19575,8 @@ fn setup_timers(app: &Rc<RefCell<App>>) {
                 }
                 // 搜索设置页可见时刷新看板指标：索引构建中条目数会持续增长，
                 // 只刷高频字段，不重建驱动器模型（避免打断悬停 / 开关动画）。
-                let on_search_settings = {
-                    let tab = app.state.active();
-                    tab.kind == crate::state::TabKind::Settings
-                        && tab.settings_subpage == crate::state::SettingsSubpage::SearchAndIndex
-                };
+                let on_search_settings = app.state.settings_open
+                    && app.state.settings_subpage == crate::state::SettingsSubpage::SearchAndIndex;
                 if on_search_settings {
                     app.sync_search_stats(false);
                 }
@@ -18962,6 +19723,7 @@ fn setup_keyboard(app: &Rc<RefCell<App>>) {
                     app.ui.set_mouse_left_pressed(false);
                     // 同一原因：标签拖拽也收不到那一次 `up`，状态得一并清掉。
                     app.cancel_tab_drag("blur");
+                    app.cancel_sidebar_row_drag("blur");
                     // 拖出文件的手势同理：按下时已登记好待拖路径，`up` 落在别的
                     // 窗口就永远等不到。不清掉的话，回到窗口随便移动一下鼠标就
                     // 会凭空拖出文件（双击打开文件后回来点击就触发拖动）。
@@ -19139,6 +19901,29 @@ fn setup_keyboard(app: &Rc<RefCell<App>>) {
             || app.ui.get_network_dialog_open()
         {
             return EventResult::Propagate;
+        }
+        // 设置页是覆盖式页面：它开着时，文件列表那套全局快捷键一律不生效 ——
+        // 否则回车会去打开设置页背后那份列表的选中项。Esc = 收起设置页。
+        if app.state.settings_open {
+            if matches!(
+                logical_key,
+                Key::Named(slint::winit_030::winit::keyboard::NamedKey::Escape)
+            ) {
+                app.close_settings_page();
+                return EventResult::PreventDefault;
+            }
+            return EventResult::Propagate;
+        }
+        // 拖动中按 Esc：主动放手（正常由 `up` 收尾；这一条给「松手事件丢了」留出路）。
+        if (app.sidebar_row_drag.is_some() || app.tab_drag.is_some())
+            && matches!(
+                logical_key,
+                Key::Named(slint::winit_030::winit::keyboard::NamedKey::Escape)
+            )
+        {
+            app.cancel_sidebar_row_drag("esc");
+            app.cancel_tab_drag("esc");
+            return EventResult::PreventDefault;
         }
         // 原生菜单打开时前台在菜单线程的窗口上，按键根本不会到 Rove；这里不再需要菜单开关。
 
@@ -19319,61 +20104,19 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_new_tab_requested(move || {
             let Some(app) = app.upgrade() else { return };
-            app.borrow_mut().flush_pending_search();
-            let (current, sort) = {
-                let Ok(app) = app.try_borrow() else { return; };
-                (app.state.active().active().path.clone(), app.state.active().active().sort)
-            };
-            app.borrow_mut().state.new_tab(current, sort);
-            let Ok(mut app) = app.try_borrow_mut() else { return; };
-            app.sync_active_tab();
-            app.reload_active();
-            app.ui.invoke_scroll_tabs_to_end();
-            // 「+」新建标签是否进入地址栏编辑由设置开关控制（默认关闭）。
-            // sync_active_tab 会清编辑态，所以必须放在整条链路最后。
-            // begin-path-edit 预填当前路径并自动聚焦全选。
-            if app.config.auto_edit_path_on_new_tab {
-                app.ui.invoke_begin_path_edit();
-            }
+            defer_app_mut("new_tab", &app, |app| {
+                app.new_tab_from_current();
+            });
         });
     }
     {
         let app = Rc::downgrade(app);
         upgrade().on_tab_activated(move |id| {
+            let id = id;
             let Some(app) = app.upgrade() else { return };
-            let Ok(mut app) = app.try_borrow_mut() else { return; };
-            // 拖动交换松手会补发一次 clicked，丢弃它（400ms 上限，不误伤下次点击）。
-            if let Some(at) = app.suppress_tab_click.take() {
-                if at.elapsed() < std::time::Duration::from_millis(400) {
-                    logv!(
-                        "[tab] click id={} dropped ({}ms after drag)",
-                        id,
-                        at.elapsed().as_millis()
-                    );
-                    return;
-                }
-            }
-            // 与 [nc-hit] 对照：有这行说明点击到了 Slint，没有则是被 HTCAPTION 吞了。
-            logv!(
-                "[tab] click id={} found={} active={}",
-                id,
-                app.state.tab_by_id(id as u32).is_some(),
-                app.state.active_tab
-            );
-            if let Some(index) = app.state.tab_by_id(id as u32) {
-                // 切标签会换掉搜索框的内容：旧标签挂起的搜索词先结算。
-                app.flush_pending_search();
-                app.state.active_tab = index;
-                app.sync_active_tab();
-                // 切过去之后**一律重列**：后台标签没人盯文件系统（1 秒轮询只看
-                // 当前栏），在另一个标签里对同一目录新建 / 删除之后切回来，
-                // 看到的还是旧内容（真机：新建文件夹 + 新建文本文档，切到已经
-                // 打开同一目录的标签，什么都没变）。代价是一次目录列举。
-                // 设置页没有目录，不用列。
-                if app.state.active().kind == crate::state::TabKind::Explorer {
-                    app.reload_active();
-                }
-            }
+            defer_app_mut("tab_activated", &app, move |app| {
+                app.activate_tab_by_id(id as u32);
+            });
         });
     }
     {
@@ -19476,29 +20219,85 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
             logv!("[crumb] edit-click x={:.1} content-x={:.1}", x, content_x);
         });
     }
+    // 拖拽侧栏分界线导致的收起 / 展开：UI 已经自己改了显示态，这里只负责落盘。
     {
         let app = Rc::downgrade(app);
-        // 侧栏分区拖拽排序。
-        upgrade().on_sidebar_header_drag(move |index, phase, y| {
+        upgrade().on_sidebar_collapsed_changed(move |collapsed| {
             let Some(app) = app.upgrade() else { return };
-            app.borrow_mut()
-                .sidebar_header_drag(index as usize, phase as i32, y);
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
+            if app.config.sidebar_collapsed == collapsed {
+                return;
+            }
+            app.config.sidebar_collapsed = collapsed;
+            app.config.save();
+            logv!("[sidebar] collapsed={} (by drag)", collapsed);
+            // 回填一次：拖拽期间 UI 已经切过，这里保证与配置一致（不会触发额外重建）。
+            app.ui.set_sidebar_collapsed(collapsed);
+            // 行高换了一套（收起态驱动器 34、展开「标签页」整块也更高/更矮）：
+            // 旧矩形全部作废，别让切换后的第一帧拿它算落点。
+            app.invalidate_sidebar_geom();
+            logv!("[sidebar] 收起/展开后几何作废");
+        });
+    }
+    {
+        // 侧栏条目拖拽排序（分区标题 / 快速访问 / 网络位置共用一条通道）。
+        let app = Rc::downgrade(app);
+        upgrade().on_sidebar_row_drag(move |index, phase, y| {
+            let (index, phase, y) = (index, phase, y);
+            let Some(app) = app.upgrade() else { return };
+            defer_app_mut("sidebar_row_drag", &app, move |app| {
+                app.sidebar_row_drag(index as usize, phase as i32, y);
+            });
+        });
+    }
+    {
+        // 垂直标签页（标签条搬进侧栏）里的标签操作，全部复用顶栏那几条实现。
+        let app = Rc::downgrade(app);
+        upgrade().on_sidebar_tab_activated(move |id| {
+            let id = id;
+            let Some(app) = app.upgrade() else { return };
+            defer_app_mut("sidebar_tab_activated", &app, move |app| {
+                app.activate_tab_by_id(id as u32);
+            });
         });
     }
     {
         let app = Rc::downgrade(app);
-        upgrade().on_sidebar_network_drag(move |index, phase, y| {
+        upgrade().on_sidebar_tab_closed(move |id| {
+            let id = id;
             let Some(app) = app.upgrade() else { return };
-            app.borrow_mut()
-                .sidebar_network_drag(index as usize, phase as i32, y);
+            defer_app_mut("sidebar_tab_closed", &app, move |app| {
+                app.close_tab_by_id(id as u32);
+            });
         });
     }
     {
         let app = Rc::downgrade(app);
-        upgrade().on_sidebar_quick_drag(move |index, phase, y| {
+        upgrade().on_sidebar_tab_context_requested(move |id| {
+            let id = id;
             let Some(app) = app.upgrade() else { return };
-            app.borrow_mut()
-                .sidebar_quick_drag(index as usize, phase as i32, y);
+            defer_app_mut("sidebar_tab_context", &app, move |app| {
+                app.show_tab_context_menu(id as u32);
+            });
+        });
+    }
+    {
+        let app = Rc::downgrade(app);
+        upgrade().on_sidebar_new_tab_requested(move || {
+            let Some(app) = app.upgrade() else { return };
+            defer_app_mut("sidebar_new_tab", &app, |app| {
+                app.new_tab_from_current();
+            });
+        });
+    }
+    {
+        let app = Rc::downgrade(app);
+        upgrade().on_sidebar_tab_drag(move |index, phase, y| {
+            let (index, phase, y) = (index, phase, y);
+            let Some(app) = app.upgrade() else { return };
+            defer_app_mut("sidebar_tab_drag", &app, move |app| {
+                app.sidebar_tab_drag(index as usize, phase as i32, y);
+            });
         });
     }
     {
@@ -20137,6 +20936,11 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
                     _ => {}
                 }
             }
+            // 详细 / 列表视图只有横向偏移、没有「列窗口」概念：记录位置就够了，
+            // 不能往下走重建窗口那段（那是按列虚拟化算的）。
+            if app.pane_view_mode(pi) != "columns" {
+                return;
+            }
             // 窗口没真的变（同一列内的小位移）就不重建：apply 里的窗口比对
             // 用的是 `columns_window_for` 的结果，这里只在越列时才刷新。
             if app.visible_cache.is_some()
@@ -20344,7 +21148,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
             let Some(app) = app.upgrade() else { return };
             // force_subpage = false：已打开过则仅聚焦，不改变用户正在看的子页面
             app.borrow_mut()
-                .open_settings_tab(crate::state::SettingsSubpage::General, false);
+                .open_settings_page(crate::state::SettingsSubpage::General, false);
         });
     }
     // 「自动检查更新」开关：关掉后启动时不再查，「检查更新」按钮仍可用。
@@ -20409,7 +21213,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
             if is_update_notice {
                 // 不清 `update_notice`：这条还挂在状态栏上，再点就还是「去关于页」。
                 // 只有检查结果变了（已是最新）或者显示被别的消息顶掉才算结束。
-                app.borrow_mut().open_settings_tab(crate::state::SettingsSubpage::About, true);
+                app.borrow_mut().open_settings_page(crate::state::SettingsSubpage::About, true);
                 return;
             }
             match ops::clipboard::set_text(&text) {
@@ -20454,12 +21258,14 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
                 "about" => crate::state::SettingsSubpage::About,
                 _ => crate::state::SettingsSubpage::General,
             };
-            app.state.active_mut().settings_subpage = subpage;
+            // 离开旧子页前先把它滚到的位置记进会话，切回来还能接着看。
+            app.remember_settings_scroll();
+            app.state.settings_subpage = subpage;
             // 注意：进「搜索与索引」**不**加载索引。那里的数字来自缓存文件头
             // （`index::cache_meta`），看一眼统计不该占几十兆内存；真正要用索引
             // 的是全盘搜索和吸附窗，它们各自会触发加载。
             app.sync_settings();
-            app.sync_tabs(); // 修复核心：点击后立即刷新标签栏标题，无需切标签！
+            app.restore_settings_scroll();
         });
     }
 
@@ -20860,9 +21666,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
             // 实时全局生效：刷新所有已打开的文件标签页
             let n = app.state.tabs.len();
             for i in 0..n {
-                if app.state.tabs[i].kind == crate::state::TabKind::Explorer {
-                    app.reload_tab(i);
-                }
+                app.reload_tab(i);
             }
         });
         // 通用设置：显示语言（即时换整套文案）与启动时打开。
@@ -21299,6 +22103,9 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
             app.visible_cache = None;
             app.visible_cache_right = None;
             app.refresh_visible_rows();
+            // 行的 x/width 全变了：矩形副本同样作废（每帧重清，代价是一次 clear，
+            // 行会在同一帧由 `row-geom` 重新上报）。
+            app.invalidate_sidebar_geom();
         });
     }
 }
@@ -24293,6 +25100,10 @@ fn create_session(
             )));
     }
     ui.set_staging_expanded(config.staging_expanded);
+    // 侧栏收起态 / 垂直标签页 / 标签区标题：都来自持久化配置。
+    ui.set_sidebar_collapsed(config.sidebar_collapsed);
+    ui.set_vertical_tabs(config.vertical_tabs);
+    ui.set_tabs_label(i18n::text(&config.language, "标签页"));
     logln!(
         "[win-restore] first_run={} w={} h={} x={} y={} maximized={}",
         first_run, w, h, config.window_x, config.window_y, config.window_maximized
@@ -24366,21 +25177,19 @@ fn create_session(
             // 「上次的标签页(包括分屏)」：按快照重建标签与各栏路径。
             let sort = app.state.active().active().sort;
             let mut tabs = Vec::new();
-            for (i, snap) in startup_snapshot.1.iter().enumerate() {
+            for snap in startup_snapshot.1.iter() {
+                // 旧版快照里可能存着「设置页标签」：设置已改成覆盖式页面，不再占
+                // 标签页，这类快照直接跳过（否则恢复出来会变成一个空白的此电脑标签）。
+                if snap.is_settings {
+                    continue;
+                }
                 let first = snap
                     .paths
                     .first()
                     .and_then(|p| p.as_ref())
                     .map(PathBuf::from);
-                let mut tab = if snap.is_settings {
-                    crate::state::TabState::new_settings(
-                        (i + 1) as u32,
-                        crate::state::SettingsSubpage::default(),
-                    )
-                } else {
-                    crate::state::TabState::new((i + 1) as u32, first, sort)
-                };
-                if !snap.is_settings && snap.paths.len() > 1 {
+                let mut tab = crate::state::TabState::new(tabs.len() as u32 + 1, first, sort);
+                if snap.paths.len() > 1 {
                     let second = snap
                         .paths
                         .get(1)
@@ -24392,6 +25201,10 @@ fn create_session(
                     tab.active_pane = snap.active_pane.min(tab.panes.len().saturating_sub(1));
                 }
                 tabs.push(tab);
+            }
+            if tabs.is_empty() {
+                // 快照里全是设置页（旧版）时兜底：开一个「此电脑」。
+                tabs.push(crate::state::TabState::new(1, None, sort));
             }
             app.state.tabs = tabs;
             app.state.active_tab = startup_snapshot.2.min(app.state.tabs.len() - 1);
@@ -24406,12 +25219,10 @@ fn create_session(
                 .tabs
                 .iter()
                 .flat_map(|t| {
-                    t.panes.iter().enumerate().filter_map(move |(pi, p)| {
-                        if t.kind != crate::state::TabKind::Explorer {
-                            return None;
-                        }
-                        Some((t.id, pi, p.generation, p.path.clone(), p.sort))
-                    })
+                    t.panes
+                        .iter()
+                        .enumerate()
+                        .map(move |(pi, p)| (t.id, pi, p.generation, p.path.clone(), p.sort))
                 })
                 .collect();
             // 名单必须在发出列举之前填好：worker 可能比后台核对先跑完，
@@ -24516,9 +25327,10 @@ fn create_session(
         // （见 tab_bar.slint 的 scroll-pending）。已在可视区内则不会移动。
         let active_tab = app.state.active_tab as i32;
         app.ui.invoke_scroll_tabs_to_index(active_tab);
-        // 快照恢复出来的标签可能直接就是设置页：补一次导航/标题下发。
-        if app.state.active().kind == crate::state::TabKind::Settings {
+        // 快照恢复出来的设置页（旧版持久化里可能有）忽略：设置不再是标签页。
+        if app.state.settings_open {
             app.sync_settings();
+            app.restore_settings_scroll();
         }
 
         // 自动化/外部唤起钩子：ROVE_SEARCH 预填搜索词并触发完整搜索
@@ -24913,7 +25725,8 @@ pub fn destroy_session() {
                         .map(|p| p.path.as_ref().map(|x| x.to_string_lossy().into_owned()))
                         .collect(),
                     active_pane: t.active_pane,
-                    is_settings: t.kind == crate::state::TabKind::Settings,
+                    // 设置不再占标签页：恒为 false（仅用于兼容旧版快照格式）。
+                    is_settings: false,
                 })
                 .collect()
         };

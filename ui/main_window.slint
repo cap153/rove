@@ -2,7 +2,7 @@ import { I18n } from "i18n.slint";
 // 让根组件把全局导出给 Rust（否则 include_modules! 不会生成公开类型）。
 export { I18n } from "i18n.slint";
 import { Theme, FileRow, GridLine, TabInfo, SidebarItem, StagingItem, BreadcrumbSegment, IconClose, SettingsNavItem, SettingsActionGroup, SettingsShortcutGroup, SettingsDriveItem, TypeFilterItem, AboutItem, AboutCell, AboutNote, AboutComponent } from "common.slint";
-import { TabBar } from "tab_bar.slint";
+import { TabBar, WindowControls } from "tab_bar.slint";
 import { Sidebar } from "sidebar.slint";
 import { FileList } from "file_list.slint";
 import { StagingTray } from "staging_tray.slint";
@@ -97,7 +97,7 @@ export component MainWindow inherits Window {
     in-out property <[TabInfo]> tabs: [];
     in-out property <int> active-tab: 0;
     in-out property <bool> tab-loading: false;
-    /// 当前激活的是否为设置页标签。
+    /// 当前激活的是否为设置页（覆盖式页面，不占标签页）。
     in-out property <bool> settings-open: false;
     /// 设置页内是否有文本框持有键盘焦点（由 SettingsPage 上报）。
     /// 键盘处理器据此放行按键，否则全局 keymap 会把 Enter 吃掉。
@@ -138,6 +138,13 @@ export component MainWindow inherits Window {
     in-out property <string> settings-page-title: I18n.strings[59];
     in-out property <string> settings-page-desc: "";
     in-out property <bool> settings-show-add: true;
+    /// 设置页各子页自己的滚动位置（Rust 在下发子页后写回记忆值）。
+    /// 必须按页分开：一个共用属性会让「关于」的滚动位置串到「通用」上。
+    in-out property <length> settings-scroll-general: 0px;
+    in-out property <length> settings-scroll-search: 0px;
+    in-out property <length> settings-scroll-menu: 0px;
+    in-out property <length> settings-scroll-keys: 0px;
+    in-out property <length> settings-scroll-about: 0px;
     // 是否显示隐藏文件（来自 config.show_hidden，驱动设置页「通用」开关）。
     in-out property <bool> show-hidden: false;
     callback show_hidden_toggled(bool);
@@ -332,13 +339,34 @@ export component MainWindow inherits Window {
     }
     in-out property <string> path-edit-text: "";
     /// 侧栏分区拖拽排序指示器（Rust 计算落点）。
-    in-out property <bool> sidebar-drop-visible: false;
-    in-out property <length> sidebar-drop-y: 0px;
-    /// 标签拖动交换的视觉状态（Rust 计算，透传给 TabBar）。
+    /// 标签拖动交换的视觉状态（Rust 计算，透传给 TabBar / 垂直标签区）。
     in-out property <int> tab-drag-index: -1;
     in-out property <int> tab-drop-slot: -1;
-    /// 被拖标签跟手位移（像素，相对它自己的槽位）。
+    /// 被拖标签跟手位移（像素，相对它自己的槽位）。顶栏标签条读它当横向位移，
+    /// 垂直标签页读它当纵向位移（两者不会同时显示）。
     in-out property <length> tab-drag-dx: 0px;
+    /// 请求把侧栏里的当前标签滚进可视区（新建 / 切换标签后 Rust 自增）。
+    in-out property <int> sidebar-tabs-push: 0;
+    /// 侧栏收起（只显示图标）与「垂直标签页」开关，都由 Rust 持久化。
+    in-out property <bool> sidebar-collapsed: false;
+    in-out property <bool> vertical-tabs: false;
+    /// 垂直标签页标题「标签页」（Rust 下发 i18n 文案）。
+    in-out property <string> tabs-label: "";
+    /// 侧栏条目拖动视觉：被拖的行 + 跟手位移 + 每行让位偏移（Rust 算好）。
+    in-out property <int> row-drag: -1;
+    in-out property <length> row-drag-dy: 0px;
+    in-out property <[length]> row-slides: [];
+    /// 拖动分区标题时跟着走的展开子项（与 `sidebar-items` 平行；空 = 无）。
+    in-out property <[bool]> row-follow: [];
+    /// 拖拽导致的收起 / 展开（拖到最窄自动收起、从收起态向右拖出展开）：
+    /// 由 Rust 落盘。
+    callback sidebar_collapsed_changed(bool);
+    /// 垂直标签页里的标签操作（点击 / 关闭 / 右键 / 新建 / 拖动）。
+    callback sidebar_tab_activated(id: int);
+    callback sidebar_tab_closed(id: int);
+    callback sidebar_tab_context_requested(id: int);
+    callback sidebar_new_tab_requested();
+    callback sidebar_tab_drag(index: int, phase: int, y: length);
     /// 拖拽落点提示（Rust 在拖出期间按光标位置写入）。
     /// 以前这些提示是 GDI 直接画在窗口 DC 上的，Skia（Direct3D 12）下会被交换链
     /// 整块盖掉，所以改成 Slint 内部绘制。
@@ -507,8 +535,17 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
         root.split-avail = max(0px, root.width - root.sidebar-w);
     }
 
+    /// 收起态宽度：只放得下一列 20px 图标 + 选中胶囊的内缩。
+    pure function sidebar-collapsed-width() -> length {
+        return 46px;
+    }
+
     function sync-sidebar-width() {
-        root.sidebar-w = min(root.sidebar-want, root.max-sidebar-width());
+        // 收起只改显示宽度，`sidebar-want`（用户拖出来的展开宽度）原样保留，
+        // 再展开时回到用户设定的值。
+        root.sidebar-w = root.sidebar-collapsed
+            ? root.sidebar-collapsed-width()
+            : min(root.sidebar-want, root.max-sidebar-width());
     }
 
     // 分屏比例约束：任何一栏都不得窄于 min-pane-width（否则图标被裁切并出现横向滚动条）。
@@ -537,6 +574,13 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
     // 用户拖拽了宽度：want 变化后同步显示（保持两栏最小值约束）
     changed sidebar-want => {
         root.sync-sidebar-width();
+    }
+
+    // 收起 / 展开：显示宽度、两栏可用宽度、分屏比例都要跟着重算。
+    changed sidebar-collapsed => {
+        root.sync-sidebar-width();
+        root.sync-split-avail();
+        root.clamp-split-ratio();
     }
 
     // 页面/标签切换时 Rust 会回推 want，这里重新受限
@@ -592,9 +636,7 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
         let last = segs[segs.length - 1];
         return last.path == "" ? last.label : last.path;
     }
-    callback sidebar_header_drag(index: int, phase: int, y: length);
-    callback sidebar_network_drag(index: int, phase: int, y: length);
-    callback sidebar_quick_drag(index: int, phase: int, y: length);
+    callback sidebar_row_drag(index: int, phase: int, y: length);
     callback sidebar_item_activated(id: string);
     /// 侧边栏条目行的窗口几何（拖动落点判定用）。
     callback sidebar_rect(id: string, x: length, y: length, w: length, h: length);
@@ -795,6 +837,8 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
             tabs: root.tabs;
             active-tab: root.active-tab;
             loading: root.tab-loading;
+            vertical-tabs: root.vertical-tabs;
+            settings-open: root.settings-open;
             drag-index: root.tab-drag-index;
             drop-slot: root.tab-drop-slot;
             drag-dx: root.tab-drag-dx;
@@ -824,12 +868,22 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
         }
 
         // ---- 工具栏（设置页整体收起，内容从标签栏下方直接开始）----
+        //
+        // 垂直标签页：顶栏整行（标签 + 窗口按钮）都不渲染，窗口按钮改挂到本行
+        // 搜索框右边 —— 所以这一行在「垂直标签页 + 设置页打开」时仍要留着，
+        // 否则设置页开着就既没法关窗口、也没地方拖窗口。
         Rectangle {
-            visible: !root.settings-open;
-            height: root.settings-open ? 0px : 44px;
+            visible: !root.settings-open || root.vertical-tabs;
+            // 对着 VS Code 那种紧凑标题栏收一档：两种模式都 34px（原来顶栏模式 44px）。
+            height: (root.settings-open && !root.vertical-tabs) ? 0px : 34px;
             // 暗色靠 bg-toolbar 把工具栏从底色里拎出来；亮色回到 bg-main，
             // 与下方列表白底自然过渡，不需要色块。
-            background: Theme.dark ? Theme.bg-toolbar : Theme.bg-main;
+            //
+            // 垂直标签页：这一行与左侧侧栏要连成一整块（VS Code 的标题栏 + 侧栏），
+            // 所以背景直接取侧栏色。
+            background: root.vertical-tabs
+                ? Theme.bg-sidebar
+                : (Theme.dark ? Theme.bg-toolbar : Theme.bg-main);
 
             // 工具栏空白处点击：退出一切输入聚焦
             TouchArea {
@@ -848,31 +902,40 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                 spacing: 4px;
                 // ⚠️ 严禁在此处加 alignment: center！那是水平居中，会导致整行被挤压缩在屏幕中央！
                 padding-left: 8px;
-                padding-right: 10px;
+                // 垂直标签页：关闭按钮要能贴死窗口右上角，右侧不留内边距。
+                padding-right: root.vertical-tabs ? 0px : 10px;
 
                 // 导航按钮组（间距收拢至 2px，紧凑协调）
-                nav-btn {
+                // 设置页打开时（只有垂直标签页下本行还留着）全部让位，只留窗口按钮。
+                if (!root.settings-open) : nav-btn {
                     direction: "left";
                     enabled: root.can-go-back;
                     clicked => { root.nav_back(); }
                 }
-                nav-btn {
+                if (!root.settings-open) : nav-btn {
                     direction: "right";
                     enabled: root.can-go-forward;
                     clicked => { root.nav_forward(); }
                 }
-                nav-btn {
+                if (!root.settings-open) : nav-btn {
                     direction: "up";
                     enabled: root.can-go-up;
                     clicked => { root.nav_up(); }
                 }
 
                 // 面包屑地址栏（复刻 Pulse：常态即为 28px 圆角输入框，与右侧搜索框严格统一）
-                Rectangle {
+                if (!root.settings-open) : Rectangle {
                     horizontal-stretch: 1;
+                    // 必须给一个「想要的宽度」：地址栏里全是用百分比定宽的 Flickable，
+                    // 不给 preferred-width 时它的 preferred 是 0 —— 布局永远认为地址栏
+                    // 不需要位置，压缩时也不会从它身上扣，于是最小窗口下直接被搜索框挤没。
+                    preferred-width: 240px;
                     min-width: 0px; // 窄窗口下允许压缩到 0，绝不把其他按钮挤出窗口
-                    height: 30px;
-                    y: (parent.height - self.height) / 2;
+                    // 跟着 34px 的工具栏一起压到 28px。
+                    //  · 顶栏模式：行底那 1px 分界线画在本行内部，居中读起来偏下 → 上提 1px；
+                    //  · 垂直标签页：那条分界线已经不画了，可用高度就是整行 → 纯几何居中。
+                    height: 28px;
+                    y: (parent.height - self.height) / 2 - (root.vertical-tabs ? 0px : 1px);
                     border-radius: 7px;
                     background: Theme.bg-input;
                     border-width: 1px;
@@ -945,6 +1008,11 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                         // 标记，等 content-width / 视口宽度真正变化时再补，直到一致为止。
                         private property <[BreadcrumbSegment]> breadcrumbs-watch: root.breadcrumbs;
                         private property <bool> scroll-end-pending: true;
+                        /// 是否「钉在尾部」：一直贴到最右，显示当前目录那几段。
+                        /// 用户手动横向滚动后置 false（那时尊重他的位置）。
+                        /// 窗口变窄时必须靠它补滚：content-x 不动的话，可视窗口
+                        /// 变小 → 尾部那几段直接被裁到视口外面（"面包屑不见了"）。
+                        private property <bool> pinned-end: true;
                         private property <int> scroll-end-tries: 0;
                         // 「布局停稳」判定：content-width 连续两档不变才算定。
                         //
@@ -961,6 +1029,7 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
 
                         /// 滚到最右；布局没停稳就留着待办标记，下一档再来。
                         function apply-scroll-end() {
+                            crumbs-flick.pinned-end = true;
                             crumbs-flick.content-x = min(0px, crumbs-flick.width - crumbs-flick.content-width);
                             crumbs-flick.scroll-end-tries += 1;
                             if (abs(crumbs-flick.content-width - crumbs-flick.last-content-w) <= 1px) {
@@ -1001,7 +1070,20 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                         changed width => {
                             if (crumbs-flick.scroll-end-pending) {
                                 crumbs-flick.apply-scroll-end();
+                            } else if (crumbs-flick.pinned-end) {
+                                // 窗口变窄/变宽：恢复「尾部可见」。
+                                // 之前只在待办时补滚，用户不切换目录就一直停在
+                                // 旧偏移 —— 视口一窄，当前目录那一段就被裁掉了。
+                                crumbs-flick.content-x = min(0px,
+                                    crumbs-flick.width - crumbs-flick.content-width);
                             }
+                            root.crumb_dbg(
+                                crumbs-flick.width,
+                                crumbs-flick.content-width,
+                                crumbs-flick.content-x,
+                                root.breadcrumbs.length,
+                                crumbs-layout.preferred-width,
+                            );
                         }
 
                         // 16ms 一档、最多约 20 档（≈320ms）：布局一旦落定就停，
@@ -1040,6 +1122,7 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                                 let d = event.delta-y != 0px ? event.delta-y : event.delta-x;
                                 if (d != 0px) {
                                     crumbs-flick.scroll-end-pending = false;
+                                    crumbs-flick.pinned-end = false;
                                     let min-x = min(0px, crumbs-flick.width - crumbs-flick.content-width);
                                     crumbs-flick.content-x = max(min-x, min(0px, crumbs-flick.content-x + d));
                                     return EventResult.accept;
@@ -1151,8 +1234,9 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     }
                 }
 
-                // 刷新按钮（28px x 28px，与左侧导航按钮尺寸完全对称）
-                Rectangle {
+                // 刷新按钮（28px x 28px，与左侧导航按钮尺寸完全对称）。
+                // 垂直标签页下不显示：这个动作走右键菜单。
+                if (!root.vertical-tabs) : Rectangle {
                     width: 28px;
                     height: 28px;
                     y: (parent.height - self.height) / 2;
@@ -1182,8 +1266,9 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     }
                 }
 
-                // 新建文件夹按钮（改用矢量十字，高度绝对与刷新按钮水平对齐）
-                Rectangle {
+                // 新建文件夹按钮（改用矢量十字，高度绝对与刷新按钮水平对齐）。
+                // 垂直标签页下不显示：顶栏让位后工具栏要更紧凑，这个动作走右键菜单。
+                if (!root.vertical-tabs) : Rectangle {
                     width: 28px;
                     height: 28px;
                     y: (parent.height - self.height) / 2;
@@ -1211,8 +1296,8 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     }
                 }
 
-                // 视图切换（Pulse 式下拉）。
-                Rectangle {
+                // 视图切换（Pulse 式下拉）：垂直标签页下同样走右键菜单。
+                if (!root.vertical-tabs) : Rectangle {
                     width: 28px;
                     height: 28px;
                     y: (parent.height - self.height) / 2;
@@ -1241,12 +1326,17 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                 }
 
                 // 分屏切换按钮（放在视图按钮与搜索框之间）。28x28，激活时高亮。
-                Rectangle {
+                // 高亮与顶栏「打开设置页」同款：主题色淡底 + 主题色图标（不是实底白图标）。
+                // 设置页打开时让位：只有垂直标签页下本行还留着（为了窗口按钮），
+                // 不然分屏按钮会孤零零地挂在设置页顶上。
+                if (!root.settings-open) : Rectangle {
                     width: 28px;
                     height: 28px;
                     y: (parent.height - self.height) / 2;
                     border-radius: 6px;
-                    background: root.is-split ? Theme.accent : (split-ta.has-hover ? Theme.bg-hover : transparent);
+                    background: root.is-split
+                        ? Theme.accent.transparentize(0.82)
+                        : (split-ta.has-hover ? Theme.bg-hover : transparent);
                     animate background { duration: 100ms; easing: ease-out; }
 
                     Image {
@@ -1254,9 +1344,10 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                         y: (parent.height - self.height) / 2;
                         width: 14px;
                         height: 14px;
-                        // 分屏态是主题色实底，图标必须用白色那张。
                         source: root.is-split
-                            ? @image-url("../assets/ui/split-white.png")
+                            ? (Theme.dark
+                                ? @image-url("../assets/ui/split-accent-dark.png")
+                                : @image-url("../assets/ui/split-accent-light.png"))
                             : (Theme.dark
                                 ? @image-url("../assets/ui/split-on-dark.png")
                                 : @image-url("../assets/ui/split-on-light.png"));
@@ -1273,10 +1364,22 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                 }
 
                 // 当前目录过滤搜索（全局 MFT 搜索为后续阶段）。
+                //
+                // 窄窗口必须跟着让位：Slint 的收缩是按 stretch 比例分的，之前这里是
+                // stretch 0 + 固定 200px，窗口一窄就只有地址栏往 0 压（最小窗口时
+                // 地址栏完全看不见）。现在给同样的 stretch 1：两边等比让位，最低
+                // 压到 100px，剩下的宽度留给地址栏。
                 Rectangle {
-                    width: 200px;
-                    height: 30px;
-                    y: (parent.height - 30px) / 2;
+                    visible: !root.settings-open;
+                    // 设置页打开时压到 0 宽、不参与拉伸：id 还在（filter-input 别处要引用），
+                    // 但不给布局留位置 —— 否则这一整条空白会被它"占住"却点不动。
+                    preferred-width: root.settings-open ? 0px : 200px;
+                    min-width: root.settings-open ? 0px : 100px;
+                    max-width: root.settings-open ? 0px : 200px;
+                    horizontal-stretch: root.settings-open ? 0 : 1;
+                    height: 28px;
+                    // 与地址栏同一条公式，保证两个输入框上下留白完全一致。
+                    y: (parent.height - self.height) / 2 - (root.vertical-tabs ? 0px : 1px);
                     border-radius: 7px;
                     background: Theme.bg-input;
                     border-width: 1px;
@@ -1381,11 +1484,43 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                         overflow: elide;
                     }
                 }
+
+                // 垂直标签页：顶栏那行没了，这里补上「拖窗口的空白 + 窗口按钮」。
+                // 空白给 40px：够按住拖动，又尽量把宽度还给地址栏 / 搜索框。
+                //
+                // 设置页打开时地址栏 / 搜索框 / 导航按钮全让位（它们的 prefers/stretch
+                // 都压成 0 了），这一条就自己撑开吃满整段空白 —— 全窗口始终只有**这一层**
+                // 拖动区，不叠第二层，也就不存在两层抢同一个按下。设置页关掉退回 40px。
+                //
+                // 用 preferred-width 而不是 width：布局里给 width 会把 min/max 钉死，
+                // stretch 再大也撑不开。
+                if (root.vertical-tabs) : WindowMoveArea {
+                    preferred-width: 40px;
+                    min-width: 40px;
+                    horizontal-stretch: root.settings-open ? 1 : 0;
+                    height: parent.height;
+
+                    TouchArea {
+                        clicked => { root.clear-all-focus(); }
+                        double-clicked => { root.window_maximize(); }
+                    }
+                }
+                if (root.vertical-tabs) : WindowControls {
+                    settings-open: root.settings-open;
+                    settings_requested => {
+                        root.clear-all-focus();
+                        root.settings_requested();
+                    }
+                    window_minimize => { root.window_minimize(); }
+                    window_maximize => { root.window_maximize(); }
+                    window_close => { root.window_close(); }
+                }
             }
 
             // 工具栏与下方文件区之间的 1px 分界线：只在暗色画。
             // 亮色下 #F3F4F5 接 #FFFFFF 本身就有层次，画线反而生硬。
-            if (Theme.dark) : Rectangle {
+            // 垂直标签页：与侧栏同色、连成一体，这条线去掉（否则会把整块切开）。
+            if (Theme.dark && !root.vertical-tabs) : Rectangle {
                 x: 0px;
                 y: parent.height - 1px;
                 width: 100%;
@@ -1409,6 +1544,25 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                 if (!root.settings-open) : Sidebar {
                     width: root.sidebar-w;
                     height: 100%;
+                    collapsed: root.sidebar-collapsed;
+                    vertical-tabs: root.vertical-tabs;
+                    tabs: root.tabs;
+                    active-tab: root.active-tab;
+                    tab-loading: root.tab-loading;
+                    tabs-label: root.tabs-label;
+                    tab-drag-index: root.tab-drag-index;
+                    tab-drop-slot: root.tab-drop-slot;
+                    tab-drag-dy: root.tab-drag-dx;
+                    tabs-push: root.sidebar-tabs-push;
+                    drag-row: root.row-drag;
+                    drag-dy: root.row-drag-dy;
+                    row-slides: root.row-slides;
+                    row-follow: root.row-follow;
+                    sidebar_tab_activated(id) => { root.sidebar_tab_activated(id); }
+                    sidebar_tab_closed(id) => { root.sidebar_tab_closed(id); }
+                    sidebar_tab_context_requested(id) => { root.sidebar_tab_context_requested(id); }
+                    sidebar_new_tab_requested => { root.sidebar_new_tab_requested(); }
+                    sidebar_tab_drag(index, phase, y) => { root.sidebar_tab_drag(index, phase, y); }
                     items: root.sidebar-items;
                     active-id: root.sidebar-active-id;
                     loading: root.file-loading;
@@ -1417,8 +1571,6 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     // 双向绑定：托盘标题栏点击改的是内部 expanded，必须回流到
                     // MainWindow 才能触发 changed 上报给 Rust 落盘。
                     staging-expanded <=> root.staging-expanded;
-                    drop-visible: root.sidebar-drop-visible;
-                    drop-y: root.sidebar-drop-y;
                     drop-highlight-id <=> root.sidebar-drop-id;
                     query-push: root.drop-geom-query;
                     item_activated(id) => {
@@ -1435,14 +1587,8 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     background_clicked => {
                         root.clear-all-focus();
                     }
-                    header_drag(index, phase, y) => {
-                        root.sidebar_header_drag(index, phase, y);
-                    }
-                    network_drag(index, phase, y) => {
-                        root.sidebar_network_drag(index, phase, y);
-                    }
-                    quick_drag(index, phase, y) => {
-                        root.sidebar_quick_drag(index, phase, y);
+                    row_drag(index, phase, y) => {
+                        root.sidebar_row_drag(index, phase, y);
                     }
                     staging_item_removed(index) => {
                         root.staging_item_removed(index);
@@ -1809,6 +1955,11 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     width: 100%;
                     height: 100%;
                     visible: root.settings-open;
+                    scroll-general: root.settings-scroll-general;
+                    scroll-search: root.settings-scroll-search;
+                    scroll-menu: root.settings-scroll-menu;
+                    scroll-keys: root.settings-scroll-keys;
+                    scroll-about: root.settings-scroll-about;
                     nav-items: root.settings-nav-items;
                     action-groups: root.settings-action-groups;
                     shortcut-groups: root.settings-shortcut-groups;
@@ -1925,7 +2076,8 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
             }
             }
 
-            // 3. 拖拽热区浮层：跨骑在分界线上（左 4px / 右 4px），完全不占排版像素，静止完全透明
+            // 3. 拖拽热区浮层：跨骑在分界线上（左 4px / 右 4px），完全不占排版像素，静止完全透明。
+            // 收起态也保留：向右手拖即可把侧栏拉出来，不必去点顶栏的按钮。
             if (!root.settings-open) : Rectangle {
                 x: root.sidebar-w - 4px;
                 y: 0px;
@@ -1950,9 +2102,30 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     mouse-cursor: col-resize;
                     moved => {
                         if (self.pressed) {
-                            let new_w = self.absolute-position.x + self.mouse-x;
-                            // 单栏最小 70px；上限由当前窗口宽度决定（双栏另算）
-                            let clamped_w = max(70px, min(root.max-sidebar-width(), new_w));
+                            // 热区跨骑在分界线上，所以「绝对位置 + 行内偏移」就是
+                            // 指针的绝对横坐标，收起 / 展开两种状态都成立。
+                            let raw_w = self.absolute-position.x + self.mouse-x;
+                            // 收起阈 48px、展开阈 52px：两个阈值必须「收起更小」，
+                            // 否则在临界点来回拖会在两种状态之间反复横跳（死区抵消）。
+                            if (!root.sidebar-collapsed && raw_w < root.sidebar-collapsed-width() + 2px) {
+                                // 拖到最窄（拖进收起后的宽度范围）：自动收起。
+                                // `sidebar-want` 不动 —— 下次展开仍是用户原先拉的宽度。
+                                root.sidebar-collapsed = true;
+                                root.sidebar_collapsed_changed(true);
+                                return;
+                            }
+                            if (root.sidebar-collapsed) {
+                                // 收起态向右拉：越过收起宽度一小段就展开，宽度跟着指针走。
+                                if (raw_w > root.sidebar-collapsed-width() + 6px) {
+                                    root.sidebar-collapsed = false;
+                                    root.sidebar_collapsed_changed(false);
+                                    root.sidebar-want = max(70px, min(root.max-sidebar-width(), raw_w));
+                                    root.clamp-split-ratio();
+                                }
+                                return;
+                            }
+                            // 展开态：下限 70px，上限由当前窗口宽度决定（双栏另算）。
+                            let clamped_w = max(70px, min(root.max-sidebar-width(), raw_w));
                             root.sidebar-want = clamped_w;
                             root.clamp-split-ratio();
                         }

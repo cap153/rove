@@ -445,6 +445,7 @@ pub const ZH: &[&str] = &[
     "已复制 {} 个回收站项目", // 427
     "已剪切 {} 项", // 428
     "已复制 {} 项", // 429
+    "垂直标签页", // 430
 ];
 
 pub const EN: &[&str] = &[
@@ -879,6 +880,7 @@ pub const EN: &[&str] = &[
     "Copied {} Recycle Bin items", // 427
     "Cut {} items", // 428
     "Copied {} items", // 429
+    "Vertical tabs", // 430
 ];
 
 /// 把设置里的语言选项解析成实际使用的字典。

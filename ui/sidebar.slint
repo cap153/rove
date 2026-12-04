@@ -1,5 +1,75 @@
-import { Theme, SidebarItem, StagingItem } from "common.slint";
+import { Theme, SidebarItem, StagingItem, TabInfo, IconClose } from "common.slint";
 import { StagingTray } from "staging_tray.slint";
+
+// 收起态的单行图标：按行类型取 Windows 原生图标 / 单字色块 / 分区小图。
+//
+// 只在收起态用得到（展开态的行有各自的 20px 图 + 文字布局，几十行重复不值得），
+// 但行类型判断在这里收成一处，收起/展开切换时不会出现两套图标规则。
+component row-glyph inherits Rectangle {
+    in property <SidebarItem> item;
+
+    // 分区标题：黑白小图，暗色/亮色各一套（和展开态同一批资源）。
+    if (item.kind == "header" && item.id == "header:quick") : Image {
+        width: 100%;
+        height: 100%;
+        image-fit: contain;
+        source: Theme.dark
+            ? @image-url("../assets/ui/quick-on-dark.png")
+            : @image-url("../assets/ui/quick-on-light.png");
+    }
+    if (item.kind == "header" && item.id == "header:recent") : Image {
+        width: 100%;
+        height: 100%;
+        image-fit: contain;
+        source: Theme.dark
+            ? @image-url("../assets/ui/recent-on-dark.png")
+            : @image-url("../assets/ui/recent-on-light.png");
+    }
+    if (item.kind == "header" && item.id == "header:computer") : Image {
+        width: 100%;
+        height: 100%;
+        image-fit: contain;
+        source: Theme.dark
+            ? @image-url("../assets/ui/computer-on-dark.png")
+            : @image-url("../assets/ui/computer-on-light.png");
+    }
+    if (item.kind == "header"
+        && item.id != "header:quick" && item.id != "header:recent" && item.id != "header:computer") : Image {
+        width: 100%;
+        height: 100%;
+        image-fit: contain;
+        source: Theme.dark
+            ? @image-url("../assets/ui/net-on-dark.png")
+            : @image-url("../assets/ui/net-on-light.png");
+    }
+
+    // 普通条目：原生系统图标优先。
+    if (item.kind != "header" && item.icon.width > 0) : Image {
+        width: 100%;
+        height: 100%;
+        source: item.icon;
+        image-fit: contain;
+    }
+
+    // 兜底：单字占位色块（驱动器 / 回收站等没有原生图标的行）。
+    if (item.kind != "header" && item.icon.width <= 0) : Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 5px;
+        background: item.icon-color.transparentize(0.84);
+
+        Text {
+            text: item.icon-text;
+            color: item.icon-color;
+            font-size: 10px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            width: 100%;
+            height: 100%;
+        }
+    }
+}
 
 // 左侧导航栏。数据完全由 Rust 驱动（SidebarItem 平铺模型，kind = "header"
 // 的条目作为分区标题渲染）。分区自上而下：快速访问 / 最近使用 /
@@ -10,6 +80,76 @@ export component Sidebar inherits Rectangle {
     in-out property <bool> loading: false;
     in-out property <[StagingItem]> staging-items: [];
     in-out property <bool> staging-expanded: true;
+    /// 收起态：整栏只剩图标（宽度由外层压到 46px），文字、容量条、暂存托盘都不画。
+    in property <bool> collapsed: false;
+
+    // ---- 垂直标签页（标签条从顶栏搬进侧栏）----
+    in property <bool> vertical-tabs: false;
+    in property <[TabInfo]> tabs: [];
+    in property <int> active-tab: 0;
+    in property <bool> tab-loading: false;
+    /// 标签区标题（Rust 下发，走 i18n）。
+    in property <string> tabs-label: "";
+    /// 标签拖动交换的视觉状态，与顶栏标签条共用一套（两者不会同时显示）。
+    in property <int> tab-drag-index: -1;
+    in property <int> tab-drop-slot: -1;
+    /// 外部（Rust）请求把当前标签滚进侧栏可视区：新建 / 切换标签后自增。
+    in property <int> tabs-push: 0;
+    private property <bool> tabs-scroll-pending: false;
+    private property <int> tabs-scroll-tries: 0;
+    changed tabs-push => {
+        root.tabs-scroll-pending = true;
+        root.tabs-scroll-tries = 4;
+    }
+    changed active-tab => {
+        if (root.vertical-tabs) {
+            root.tabs-scroll-pending = true;
+            root.tabs-scroll-tries = 4;
+        }
+    }
+    // 新标签刚进模型时布局还没跟上来，16ms 一档补几帧（公式幂等，重复算无害）。
+    Timer {
+        interval: 16ms;
+        running: root.tabs-scroll-pending;
+        triggered => {
+            root.scroll-tabs-into-view();
+            root.tabs-scroll-tries -= 1;
+            if (root.tabs-scroll-tries <= 0) {
+                root.tabs-scroll-pending = false;
+            }
+        }
+    }
+    /// 把当前标签那一行滚进侧栏可视区：只在需要时做最小位移。
+    ///
+    /// 不能读标签区元素自己的 id —— 它声明在 `if (root.vertical-tabs)` 里面，
+    /// Slint 不允许跨 `if` 边界访问。所以按行高直接算（和上面的 for 循环同一套
+    /// 数字：标题行 30 + 间距 2，标签行 34 + 间距 2）。
+    function scroll-tabs-into-view() {
+        if (!root.vertical-tabs) {
+            return;
+        }
+        let head = root.collapsed ? 0px : 32px; // 标题行 30px + spacing 2px
+        let top = 8px + head + root.active-tab * 36px; // tabs 区 padding-top 8px
+        let bottom = top + 34px;
+        let view-h = flick.height;
+        let max-scroll = max(0px, flick.content-height - view-h);
+        if (view-h <= 0px) {
+            return;
+        }
+        if (top + flick.content-y < 0px) {
+            flick.content-y = min(0px, -top);
+        } else if (bottom + flick.content-y > view-h) {
+            flick.content-y = max(-max-scroll, view-h - bottom);
+        }
+    }
+    /// 纵向跟手位移（像素）。顶栏那是横向的同名属性，语义一致、轴向不同。
+    in property <length> tab-drag-dy: 0px;
+    callback sidebar_tab_activated(id: int);
+    callback sidebar_tab_closed(id: int);
+    callback sidebar_tab_context_requested(id: int);
+    callback sidebar_new_tab_requested();
+    /// 纵向标签拖动：phase 0 按下 / 1 拖动 / 2 松开，y 为行内局部纵坐标。
+    callback sidebar_tab_drag(index: int, phase: int, y: length);
 
     callback item_activated(id: string);
     /// 条目行的窗口逻辑几何（拖动落点判定用）。
@@ -39,17 +179,26 @@ export component Sidebar inherits Rectangle {
     callback background_clicked();
     /// 右键按下（仅上报，由外层决定行为，例如「网络位置」标题弹出添加弹窗）。
     callback item_right_clicked(id: string);
-    // 分区标题拖拽排序：phase 0=按下 1=拖动 2=松开，y 为指针相对行内的偏移。
-    callback header_drag(index: int, phase: int, y: length);
-    /// 网络位置条目拖拽排序，参数含义同 header_drag。
-    callback network_drag(index: int, phase: int, y: length);
-    /// 「快速访问」条目拖拽排序（含回收站），参数含义同 header_drag。
-    callback quick_drag(index: int, phase: int, y: length);
-    in property <bool> drop-visible: false;
+    // 侧栏条目拖拽排序（分区标题 / 网络位置 / 快速访问 / 驱动器共用一条通道）：
+    // phase 0=按下 1=拖动 2=松开，y 为指针相对行内的偏移。
+    //
+    // 以前分区标题、网络位置、快速访问各有一个回调、各记一份拖动状态，视觉上
+    // 却只有一条落点指示线。现在统一成一条：Rust 按行的 kind 决定分组，让位偏移
+    // 也由它算（行高不等、分区标题之间还夹着条目，Slint 这边算不出来）。
+    callback row_drag(index: int, phase: int, y: length);
+    /// 正在拖的行（合并模型下标；-1 = 无）。被拖的行抬高、跟手。
+    in property <int> drag-row: -1;
+    /// 被拖行的跟手位移（像素）。外层槽位格不动，只有里面的卡片滑。
+    in property <length> drag-dy: 0px;
+    /// 每行的让位偏移（Rust 按「组内目标槽位」算好，非组员恒 0）。
+    in property <[length]> row-slides: [];
+    /// 拖动分区标题时，它的展开子项（C/D 盘、快速访问条目、网络位置）是否
+    /// 跟着一起走：整块抬起才不会「标题飞了、孩子留在原地」。
+    /// 与 `sidebar-items` 平行；不在拖动中时为空（length 为 0 → 全部 false）。
+    in property <[bool]> row-follow: [];
     /// 拖拽悬停到哪一行（item.id；空 = 没有）。落点高亮由 Slint 画：
     /// GDI 那套在 Skia/Direct3D 12 下会被交换链盖掉。
     in property <string> drop-highlight-id: "";
-    in property <length> drop-y: 0px;
     /// 「添加到暂存盘」动作被关掉时，临时暂存盘整块不渲染（Rust 下发）。
     in property <bool> staging-visible: true;
     callback staging_item_removed(index: int);
@@ -60,10 +209,10 @@ export component Sidebar inherits Rectangle {
     // 动态取暂存托盘的真实高度，杜绝预设高度与折叠状态不同步引发的断层。
     // （曾用 `staging-expanded ? 224px : 36px` 推演，但托盘头部点击只改内部
     // expanded、不外传，外层算式停在旧值 → 折叠后底部残留一大块幽灵空白。）
-    property <length> tray-h: root.staging-visible ? tray.height : 0px;
+    property <length> tray-h: (root.staging-visible && !root.collapsed) ? tray.height : 0px;
 
     background: Theme.bg-sidebar;
-    min-width: 70px;
+    min-width: root.collapsed ? 44px : 70px;
     max-width: 10000px;
     horizontal-stretch: 0;
     // 允许纵向被压缩（内容在 Flickable 内滚动），把底部空间让给暂存托盘。
@@ -79,355 +228,730 @@ export component Sidebar inherits Rectangle {
         // 关键：允许外层布局压缩侧栏，否则 min-height 会撑满整个
         // 纵向空间，把底部固定的暂存托盘挤出窗口。
         min-height: 0px;
-        content-height: max(items-layout.preferred-height, self.height);
+        content-height: max(content.preferred-height, self.height);
         interactive: true;
-        // 核心修复 1：彻底关闭鼠标拖动把侧栏当手机屏幕平移的行为
+        // 核心修复 1：彻底关闭鼠标拖动把侧栏当平移的行为
         mouse-drag-pan-enabled: false;
 
-        // 拖拽排序落点指示线（内容坐标系，绘制在条目之上）。
-        if (root.drop-visible) : Rectangle {
-            x: 2px;
-            y: root.drop-y - 1.5px;
-            width: parent.width - 4px;
-            height: 3px;
-            border-radius: 1.5px;
-            background: Theme.accent;
-        }
-
-        // 侧栏空白处点击：通知外层退出聚焦
+        // 侧栏空白处点击：通知外层退出聚焦。放在内容之前 = 内容盖在它上面，
+        // 行自己吃掉自己范围内的点击，剩下的空白才落到这里。
         TouchArea {
             width: 100%;
-            height: 100%;
+            height: max(parent.height, content.preferred-height);
             clicked => {
                 root.background_clicked();
             }
         }
 
-        items-layout := VerticalLayout {
+        content := VerticalLayout {
             x: 0px;
             y: 0px;
-            width: parent.width;
-            spacing: 2px;
-            padding-top: 8px;
-            padding-bottom: 12px;
+            width: 100%;
+            spacing: 0px;
 
-            for item[i] in root.items : Rectangle {
-                width: parent.width;
-                height: item.kind == "header" ? 30px : (item.kind == "drive" ? 48px : 34px);
-                background: transparent;
 
-                // 拖动落点需要每行的窗口几何。`item-ta` 覆盖整行，几何等价于行矩形；
-                // 用字符串属性当触发器：滚动 / 展开 / 排序都会重发，天然纠正偏移。
-                private property <string> row-geom:
-                    "\{root.geom-epoch}|\{item.id}|\{round(item-ta.absolute-position.x / 1px)},\{round(item-ta.absolute-position.y / 1px)},"
-                    + "\{round(item-ta.width / 1px)},\{round(item-ta.height / 1px)}";
-                changed row-geom => {
-                    root.sidebar_rect(item.id, item-ta.absolute-position.x,
-                                      item-ta.absolute-position.y,
-                                      item-ta.width, item-ta.height);
-                }
+            // ---- 分区条目区（坐标系 = 第一行顶端为 8px）----
+            items-wrap := Rectangle {
+                width: 100%;
+                height: items-layout.preferred-height;
 
-                // 高亮块：两套质感。
-                //  · 暗色 —— 内缩 8px 的圆角胶囊 + 1px 淡紫边（深底需要这层边界）。
-                //  · 亮色 —— 原版整行贴边浅绿底 + 贴边竖条，不加任何外框。
-                // 两种情况都画在行内部，外层行仍保持整宽，拖动落点几何不受影响。
-                if (item.kind != "header") : Rectangle {
-                    x: Theme.dark ? 8px : 0px;
-                    y: Theme.dark ? 1px : 0px;
-                    width: Theme.dark ? (parent.width - 16px) : parent.width;
-                    height: Theme.dark ? (parent.height - 2px) : parent.height;
-                    border-radius: Theme.dark ? 8px : 0px;
-                    background: (root.active-id == item.id)
-                        ? Theme.bg-selected
-                        : ((root.drop-highlight-id != "" && item.id == root.drop-highlight-id)
-                            ? Theme.bg-selected
-                            : (item-ta.has-hover ? Theme.bg-hover : transparent));
-                    border-width: (Theme.dark && root.active-id == item.id) ? 1px : 0px;
-                    border-color: Theme.accent.transparentize(0.45);
-                    animate background { duration: 100ms; easing: ease-out; }
+                items-layout := VerticalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    spacing: 2px;
+                    padding-top: 8px;
+                    padding-bottom: 12px;
 
-                    // 拖拽悬停：和文件行一样的虚线框。
-                    if (root.drop-highlight-id != "" && item.id == root.drop-highlight-id) : Path {
-                        x: 1px;
-                        y: 1px;
-                        width: parent.width - 2px;
-                        height: parent.height - 2px;
-                        stroke: Theme.accent;
-                        stroke-width: 1px;
-                        stroke-dash-array: [4px, 3px];
-                        MoveTo { x: 0; y: 0; }
-                        LineTo { x: parent.width / 1px; y: 0; }
-                        LineTo { x: parent.width / 1px; y: parent.height / 1px; }
-                        LineTo { x: 0; y: parent.height / 1px; }
-                        LineTo { x: 0; y: 0; }
-                    }
-
-                    // 选中态指示条：暗色是胶囊内的圆角小竖条，亮色是贴边通高竖条。
-                    if (root.active-id == item.id) : Rectangle {
-                        x: Theme.dark ? 3px : 0px;
-                        y: Theme.dark ? (parent.height - 14px) / 2 : 0px;
-                        width: 3px;
-                        height: Theme.dark ? 14px : parent.height;
-                        border-radius: Theme.dark ? 1.5px : 0px;
-                        background: Theme.accent;
-                    }
-                }
-
-                item-ta := TouchArea {
-                    width: 100%;
-                    height: 100%;
-
-                    clicked => {
-                        root.item_activated(item.id);
-                    }
-
-                    // 分区标题支持拖拽排序（按下/拖动/松开三阶段上报）。
-                    // 网络位置条目同样支持拖拽（只在用户添加的条目之间）。
-                    pointer-event(event) => {
-                        if (item.kind == "header") {
-                            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
-                                root.header_drag(i, 0, self.mouse-y);
-                            } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) {
-                                root.header_drag(i, 2, self.mouse-y);
-                            }
-                        }
-                        if (item.kind == "network") {
-                            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
-                                root.network_drag(i, 0, self.mouse-y);
-                            } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) {
-                                root.network_drag(i, 2, self.mouse-y);
-                            }
-                        }
-                        if (item.kind == "quick") {
-                            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
-                                root.quick_drag(i, 0, self.mouse-y);
-                            } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) {
-                                root.quick_drag(i, 2, self.mouse-y);
-                            }
-                        }
-                        if (event.button == PointerEventButton.right) {
-                            // 右键菜单/弹窗等松开再弹（跟资源管理器一致）。
-                            if (event.kind == PointerEventKind.up) {
-                                root.item_right_clicked(item.id);
-                            }
-                            return EventResult.accept;
-                        }
-                        return EventResult.reject;
-                    }
-                    moved => {
-                        if (item.kind == "header" && self.pressed) {
-                            root.header_drag(i, 1, self.mouse-y);
-                        }
-                        if (item.kind == "network" && self.pressed) {
-                            root.network_drag(i, 1, self.mouse-y);
-                        }
-                        if (item.kind == "quick" && self.pressed) {
-                            root.quick_drag(i, 1, self.mouse-y);
-                        }
-                    }
-                }
-
-                if (item.kind == "header") : HorizontalLayout {
-                    x: 16px;
-                    width: parent.width - 32px;
-                    height: parent.height;
-                    spacing: 6px;
-
-                    // 段头左侧的图标。用 id 判断而不是文案：切换语言时不用重算。
-                    // 布局里写死 height 会被贴到行顶，改用「撑满行高 + contain」居中。
-                    if (item.id == "header:quick") : Image {
-                        width: 12px;
-                        vertical-stretch: 1;
-                        image-fit: contain;
-                        source: Theme.dark
-                            ? @image-url("../assets/ui/quick-on-dark.png")
-                            : @image-url("../assets/ui/quick-on-light.png");
-                    }
-                    if (item.id == "header:recent") : Image {
-                        width: 12px;
-                        vertical-stretch: 1;
-                        image-fit: contain;
-                        source: Theme.dark
-                            ? @image-url("../assets/ui/recent-on-dark.png")
-                            : @image-url("../assets/ui/recent-on-light.png");
-                    }
-                    if (item.id == "header:computer") : Image {
-                        width: 12px;
-                        vertical-stretch: 1;
-                        image-fit: contain;
-                        source: Theme.dark
-                            ? @image-url("../assets/ui/computer-on-dark.png")
-                            : @image-url("../assets/ui/computer-on-light.png");
-                    }
-                    if (item.id == "header:network" || item.id == "header:explorer-net") : Image {
-                        width: 12px;
-                        vertical-stretch: 1;
-                        image-fit: contain;
-                        source: Theme.dark
-                            ? @image-url("../assets/ui/net-on-dark.png")
-                            : @image-url("../assets/ui/net-on-light.png");
-                    }
-
-                    Text {
-                        text: item.label;
-                        color: item-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
-                        font-size: 11px;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                    }
-
-                    // 右侧折叠指示箭头（实心三角风格，与底部暂存托盘一致）
-                    if (item.icon-text != "") : Text {
-                        text: item.icon-text;
-                        color: item-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
-                        font-size: 9px; // 实心符号在 9px 时与 11px 标题比例最协调
-                        font-family: Theme.symbol-font-family;
-                        vertical-alignment: center;
-                        horizontal-alignment: right;
-                    }
-                }
-
-                if (item.kind != "header" && item.kind != "drive") : HorizontalLayout {
-                    x: Theme.dark ? 16px : 10px;
-                    width: Theme.dark ? (parent.width - 30px) : (parent.width - 18px);
-                    height: parent.height;
-                    spacing: 8px;
-
-                    // 图标展示：优先渲染 Windows 原生系统图标，未加载或非 Windows 时回退单字占位色块
-                    Rectangle {
-                        width: 20px;
-                        height: 20px;
-                        y: (parent.height - 20px) / 2;
+                    for item[i] in root.items : sec-row := Rectangle {
+                        width: parent.width;
+                        // 收起态只有 18px 角标，驱动器行没必要占 48px（会比标签行高一截），
+                        // 统一压到 34px；展开态仍保留 48px 给容量条。
+                        // 「标签页」那一行是个**整块**：标题条 + 每个标签行 34px + 2px 间距
+                        // （收起态没有标题条，末尾多一行 28px 的 +）。行高必须等于这块的
+                        // 自然高度，落点/让位才和视觉一致。
+                        // 收起态：34px 面板图标把手 + n 个 34px 标签格 + 28px 的 +，
+                        // 每个之间 2px 间距 → 34 + 34n + 28 + 2(n+1) = 36n + 64。
+                        // 展开态：30px 标题条 + n 个 34px 标签行，行间 2px → 30 + 36n。
+                        height: item.id == "header:tabs"
+                            ? (root.collapsed
+                                ? (root.tabs.length * 36px + 64px)
+                                : (30px + root.tabs.length * 36px))
+                            : (item.kind == "header" ? 30px : (item.kind == "drive" && !root.collapsed ? 48px : 34px));
                         background: transparent;
+                        // 被拖起的行抬到最上层，直接盖过正在让位的邻居；
+                        // 跟着走的子项紧贴在它下面一层。
+                        z: root.drag-row == i ? 20 : (root.row-follow.length > i && root.row-follow[i] ? 19 : 0);
 
-                        // 1. 原生系统图标（透明底，无缝融入侧边栏）
-                        if (item.icon.width > 0) : Image {
+                        // 拖动落点需要每行的窗口几何。`item-ta` 覆盖整行，几何等价于行矩形；
+                        // 用字符串属性当触发器：滚动 / 展开 / 排序都会重发，天然纠正偏移。
+                        private property <string> row-geom:
+                            "\{root.geom-epoch}|\{item.id}|\{round(item-ta.absolute-position.x / 1px)},\{round(item-ta.absolute-position.y / 1px)},"
+                            + "\{round(item-ta.width / 1px)},\{round(item-ta.height / 1px)}";
+                        changed row-geom => {
+                            root.sidebar_rect(item.id, item-ta.absolute-position.x,
+                                              item-ta.absolute-position.y,
+                                              item-ta.width, item-ta.height);
+                        }
+
+                        private property <bool> dragging: root.drag-row == i;
+                        /// 这一行是被拖分区标题的展开子项：跟手位移与标题一致，
+                        /// 并抬到普通行之上（但不盖过被拖的那张卡片）。
+                        private property <bool> following:
+                            !self.dragging && root.row-follow.length > i && root.row-follow[i];
+                        // 邻居让位：Rust 按组内目标槽位算好每行的偏移下发。这里不能
+                        // 照抄顶栏的「固定一格」——行高 30/34/48 不等，分区标题之间
+                        // 还夹着整段条目，被拖的分区跨过去要挪的距离每次都不一样。
+                        private property <length> slide-y: root.row-slides.length > i ? root.row-slides[i] : 0px;
+                        animate slide-y { duration: 150ms; easing: ease-out; }
+
+                        // 命中区永远不动（和顶栏标签条同一套：动的是上面的卡片）。
+                        //
+                        // 关键：它声明在卡片**之前**，也就是压在卡片下面 —— 卡片里标签行
+                        // 的 tab-ta、× 、+ 这些自己的命中区才抢得到按下；而「标签页」的
+                        // 标题条本身没有命中区，按下就落到这一层。于是它和其它分区标题
+                        // 走的是同一条拖动通道、同一个坐标系（mouse-y 相对整行），不会
+                        // 出现两个元素各报一份坐标导致的抖动/闪烁。
+                        item-ta := TouchArea {
                             width: 100%;
                             height: 100%;
-                            source: item.icon;
-                            image-fit: contain;
-                        }
 
-                        // 2. 兜底占位小方块（亮暗一致：跟随条目自身的颜色）
-                        if (item.icon.width <= 0) : Rectangle {
-                            width: 20px;
-                            height: 20px;
-                            border-radius: 5px;
-                            background: item.icon-color.transparentize(0.84);
-
-                            Text {
-                                text: item.icon-text;
-                                color: item.icon-color;
-                                font-size: 10px;
-                                font-weight: 700;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                                width: 100%;
-                                height: 100%;
+                            clicked => {
+                                root.item_activated(item.id);
                             }
-                        }
-                    }
 
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        spacing: 0px;
-                        height: parent.height;
-
-                        Text {
-                            text: item.label;
-                            // 选中只靠左侧竖条 / 底色表达，文字统一黑字常规字重
-                            // （变色、加粗都会让人以为那是另一类东西）。
-                            color: (item.kind == "hint") ? Theme.text-secondary : Theme.text-primary;
-                            font-size: 12.5px;
-                            font-weight: 400;
-                            vertical-alignment: center;
-                            overflow: elide;
-                            height: item.detail == "" ? parent.height : parent.height / 2;
-                        }
-
-                        if (item.detail != "") : Text {
-                            text: item.detail;
-                            color: Theme.text-secondary;
-                            font-size: 10.5px;
-                            vertical-alignment: center;
-                            overflow: elide;
-                            height: parent.height / 2;
-                        }
-                    }
-                }
-
-                // 驱动器行：复刻 Pulse（第一行：图标 + 卷标 + 右侧紧凑容量；第二行：通栏全宽彩色容量条）
-                if (item.kind == "drive") : VerticalLayout {
-                    x: Theme.dark ? 16px : 10px;
-                    width: Theme.dark ? (parent.width - 32px) : (parent.width - 20px);
-                    height: parent.height;
-                    alignment: center;
-                    spacing: 6px;
-
-                    // 第一行：[图标] 驱动器名 ......... [268G / 831G]
-                    HorizontalLayout {
-                        spacing: 8px;
-                        // 注意：严禁在此处加 alignment: center，否则会导致整行元素在横向被强行居中挤压
-
-                        Rectangle {
-                            width: 18px;
-                            height: 18px;
-                            border-radius: 5px;
-                            background: item.icon-color.transparentize(0.84);
-
-                            Text {
-                                text: item.icon-text;
-                                color: item.icon-color;
-                                font-size: 10px;
-                                font-weight: 700;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
+                            // 四种可拖行共用一条通道：Rust 按 item.kind 分组。
+                            pointer-event(event) => {
+                                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                                    root.row_drag(i, 0, self.mouse-y);
+                                } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) {
+                                    root.row_drag(i, 2, self.mouse-y);
+                                }
+                                if (event.button == PointerEventButton.right) {
+                                    // 右键菜单/弹窗等松开再弹（跟资源管理器一致）。
+                                    if (event.kind == PointerEventKind.up) {
+                                        root.item_right_clicked(item.id);
+                                    }
+                                    return EventResult.accept;
+                                }
+                                return EventResult.reject;
+                            }
+                            moved => {
+                                if (self.pressed) {
+                                    root.row_drag(i, 1, self.mouse-y);
+                                }
                             }
                         }
 
-                        Text {
-                            text: item.label;
-                            color: Theme.text-primary;
-                            font-size: 12.5px;
-                            font-weight: 400;
-                            horizontal-alignment: left; // 显式左对齐
-                            vertical-alignment: center;
-                            overflow: elide;
-                            horizontal-stretch: 1;
-                        }
-
-                        // 右对齐的已用/总量紧凑文本
-                        Text {
-                            text: item.detail;
-                            color: Theme.text-secondary;
-                            font-size: 10.5px;
-                            font-family: Theme.mono-font-family;
-                            vertical-alignment: center;
-                            horizontal-alignment: right;
-                        }
-                    }
-
-                    // 第二行：通栏圆角容量条（灰色底槽 + 动态彩色填充）
-                    Rectangle {
-                        width: 100%;
-                        height: 4px;
-                        border-radius: 2px;
-                        background: Theme.text-primary.transparentize(0.90);
-
+                        // 外层槽位格（含 item-ta）永远不动，只有这张卡片在滑。
                         Rectangle {
                             x: 0px;
-                            y: 0px;
-                            width: parent.width * max(0.0, min(1.0, item.usage));
+                            y: root.drag-row == i
+                                ? root.drag-dy
+                                : (sec-row.following ? root.drag-dy : slide-y);
+                            width: parent.width;
                             height: parent.height;
-                            border-radius: 2px;
-                            background: item.icon-color;
+                            // 抬起感：和顶部标签完全一致（阴影 + 底色 + 描边）。
+                            background: root.drag-row == i
+                                ? (Theme.dark ? Theme.bg-popup : Theme.bg-active-tab)
+                                : transparent;
+                            drop-shadow-blur: root.drag-row == i ? 10px : 0px;
+                            drop-shadow-color: root.drag-row == i ? (Theme.dark ? #00000066 : #00000024) : transparent;
+                            drop-shadow-offset-y: root.drag-row == i ? 2px : 0px;
+                            animate background { duration: 120ms; easing: ease-out; }
+
+                            // ---- 垂直标签页（整体当一个分区行，参与拖动与排序）----
+                            if (root.vertical-tabs && item.id == "header:tabs") : VerticalLayout {
+                                width: 100%;
+                                spacing: 2px;
+
+                            // 标题行：「标签页」+ 右侧 +（收起态不画标题）
+                            if (!root.collapsed) : Rectangle {
+                                height: 30px;
+                                background: transparent;
+
+                                HorizontalLayout {
+                                    x: 16px;
+                                    width: parent.width - 32px;
+                                    height: parent.height;
+                                    spacing: 6px;
+
+                                    Image {
+                                        width: 12px;
+                                        vertical-stretch: 1;
+                                        image-fit: contain;
+                                        source: Theme.dark
+                                            ? @image-url("../assets/ui/panels-top-left-on-dark.png")
+                                            : @image-url("../assets/ui/panels-top-left-on-light.png");
+                                    }
+
+                                    Text {
+                                        text: root.tabs-label;
+                                        color: item-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+
+                                    // 新增标签页按钮：紧挨标题右侧，和标签行的 ×、分区箭头同列。
+                                    //
+                                    // 外层撑满行高、里层 18px 小块居中：布局里写死 18px 高的子元素
+                                    // 会贴着行顶，行的上下留白就不对称了。
+                                    Rectangle {
+                                        width: 18px;
+                                        height: parent.height;
+
+                                        Rectangle {
+                                            width: 18px;
+                                            height: 18px;
+                                            y: (parent.height - 18px) / 2;
+                                            border-radius: 4px;
+                                            background: newtab-ta.has-hover ? Theme.bg-hover : transparent;
+                                        }
+
+                                        Image {
+                                            width: 10px;
+                                            height: 10px;
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            source: Theme.dark
+                                                ? @image-url("../assets/ui/tabplus-on-dark.png")
+                                                : @image-url("../assets/ui/tabplus-on-light.png");
+                                            opacity: newtab-ta.has-hover ? 1.0 : 0.82;
+                                        }
+
+                                        newtab-ta := TouchArea {
+                                            width: 100%;
+                                            height: 100%;
+                                            clicked => { root.sidebar_new_tab_requested(); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 收起态：和其它分区标题收起后完全同一套 —— 一枚 12px 图标，
+                            // 高亮胶囊的几何与 hover 来源（item-ta.has-hover）都照抄，
+                            // 不再自带命中区（那样会和 item-ta 各报一份坐标）。
+                            if (root.collapsed) : Rectangle {
+                                width: 100%;
+                                height: 34px;
+                                background: transparent;
+
+                                Rectangle {
+                                    x: Theme.dark ? 3px : 0px;
+                                    y: Theme.dark ? 1px : 0px;
+                                    width: Theme.dark ? (parent.width - 6px) : parent.width;
+                                    height: Theme.dark ? (parent.height - 2px) : parent.height;
+                                    border-radius: Theme.dark ? 6px : 0px;
+                                    background: (root.active-id == item.id)
+                                        ? Theme.bg-selected
+                                        : (item-ta.has-hover ? Theme.bg-hover : transparent);
+                                    animate background { duration: 100ms; easing: ease-out; }
+                                }
+
+                                Image {
+                                    width: 12px;
+                                    height: 12px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    source: Theme.dark
+                                        ? @image-url("../assets/ui/panels-top-left-on-dark.png")
+                                        : @image-url("../assets/ui/panels-top-left-on-light.png");
+                                    opacity: item-ta.has-hover ? 1.0 : 0.82;
+                                }
+                            }
+
+                            for tab[ti] in root.tabs : Rectangle {
+                                width: parent.width;
+                                height: 34px;
+                                background: transparent;
+                                // 被拖起的标签抬到最上层，直接盖过正在让位的邻居。
+                                z: root.tab-drag-index == ti ? 20 : 0;
+
+                                // 与顶栏标签条同一套：外层槽位格与 TouchArea 永远不动，
+                                // 只有里面的卡片在滑，否则 TouchArea 的 mouse-y 会反向跳变。
+                                private property <length> drag-y: max(-ti * 36px,
+                                    min((root.tabs.length - 1 - ti) * 36px, root.tab-drag-dy));
+                                private property <length> slide-y: (root.tab-drag-index < 0 || root.tab-drop-slot < 0 || root.tab-drag-index == ti)
+                                    ? 0px
+                                    : (root.tab-drag-index < root.tab-drop-slot
+                                        ? ((ti > root.tab-drag-index && ti <= root.tab-drop-slot) ? -36px : 0px)
+                                        : ((ti >= root.tab-drop-slot && ti < root.tab-drag-index) ? 36px : 0px));
+                                animate slide-y { duration: 150ms; easing: ease-out; }
+
+                                Rectangle {
+                                    y: root.tab-drag-index == ti ? parent.drag-y : parent.slide-y;
+                                    x: root.collapsed ? 0px : (Theme.dark ? 8px : 0px);
+                                    width: root.collapsed ? parent.width : (Theme.dark ? (parent.width - 16px) : parent.width);
+                                    height: parent.height;
+                                    // 亮色垂直标签页不圆角（整行贴边方块）；暗色仍是圆角卡片。
+                                    border-radius: Theme.dark ? 7px : 0px;
+                                    // 垂直标签页：未选中的行不画常驻底色（展开/收起都一样），
+                                    // 否则整条竖列都是淡紫块；顶栏标签条另有一份样式，不受这里影响。
+                                    background: root.tab-drag-index == ti
+                                        ? (Theme.dark ? Theme.bg-popup : Theme.bg-active-tab)
+                                        : (tab.active
+                                            ? Theme.bg-selected
+                                            : (tab-ta.has-hover ? Theme.bg-hover : transparent));
+                                    border-width: root.tab-drag-index == ti ? 1px : 0px;
+                                    border-color: Theme.accent.transparentize(0.3);
+                                    // 抬起感：和顶栏完全一致的阴影 + 主题色描边。
+                                    drop-shadow-blur: root.tab-drag-index == ti ? 10px : 0px;
+                                    drop-shadow-color: root.tab-drag-index == ti ? (Theme.dark ? #00000066 : #00000024) : transparent;
+                                    drop-shadow-offset-y: root.tab-drag-index == ti ? 2px : 0px;
+                                    animate background { duration: 120ms; easing: ease-out; }
+
+                                    // 收起态：只剩 18px 角标，水平居中（和驱动器行的角标同尺寸，
+                                    // 16px 会显得比下面的 C/D 小一圈）。
+                                    if (root.collapsed) : Rectangle {
+                                        width: 18px;
+                                        height: 18px;
+                                        x: (parent.width - 18px) / 2;
+                                        y: (parent.height - 18px) / 2;
+                                        border-radius: 5px;
+                                        background: Theme.accent.transparentize(0.82);
+
+                                        Text {
+                                            text: tab.icon-text;
+                                            color: Theme.accent;
+                                            font-size: 10px;
+                                            font-weight: 700;
+                                            font-family: Theme.symbol-font-family;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                            width: 100%;
+                                            height: 100%;
+                                        }
+                                    }
+
+                                    // 左右内边距按「绝对位置」对齐其它行：暗色卡片本身内缩 8px，
+                                    // 内部再让 8px → 图标左缘落在 16px，与分区标题 / 条目行一致
+                                    // （以前只让 4px，图标几乎贴着卡片圆角，看着像被切掉了一角）。
+                                    if (!root.collapsed) : HorizontalLayout {
+                                        x: Theme.dark ? 8px : 10px;
+                                        width: parent.width - (Theme.dark ? 24px : 34px);
+                                        height: parent.height;
+                                        spacing: 6px;
+
+                                        // 角标：设置页齿轮 / 盘符字母 / 「此」「回」等单字。
+                                        // 18px 与驱动器行角标同尺寸：16px 时比下面的 C/D 小一圈。
+                                        if (tab.active && root.tab-loading) : Rectangle {
+                                            width: 16px;
+                                            height: 16px;
+                                            y: (parent.height - 16px) / 2;
+                                            border-radius: 8px;
+                                            background: Math.mod(animation-tick(), 800ms) < 400ms
+                                                ? Theme.accent.transparentize(0.55)
+                                                : Theme.accent;
+                                        }
+                                        if (!(tab.active && root.tab-loading)) : Rectangle {
+                                            width: 18px;
+                                            height: 18px;
+                                            y: (parent.height - 18px) / 2;
+                                            border-radius: 5px;
+                                            background: (tab.active || tab-ta.has-hover)
+                                                ? Theme.accent.transparentize(0.82)
+                                                : Theme.accent.transparentize(0.88);
+
+                                            Text {
+                                                text: tab.icon-text;
+                                                color: (tab.active || tab-ta.has-hover)
+                                                    ? Theme.accent
+                                                    : Theme.accent.transparentize(0.25);
+                                                font-size: 10px;
+                                                font-weight: 700;
+                                                font-family: Theme.symbol-font-family;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                                width: 100%;
+                                                height: 100%;
+                                            }
+                                        }
+
+                                        Text {
+                                            text: tab.title;
+                                            color: (tab.active || tab-ta.has-hover)
+                                                ? Theme.text-primary
+                                                : (Theme.dark ? Theme.text-primary.transparentize(0.22) : Theme.text-secondary);
+                                            font-size: 12.5px;
+                                            font-weight: tab.active ? 500 : 400;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                }
+
+                                // 行的命中区：整行可点、可拖、滚轮可滚。
+                                tab-ta := TouchArea {
+                                    width: 100%;
+                                    height: 100%;
+
+                                    clicked => {
+                                        root.sidebar_tab_activated(tab.id);
+                                    }
+
+                                    pointer-event(event) => {
+                                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.middle) {
+                                            root.sidebar_tab_closed(tab.id);
+                                            return EventResult.accept;
+                                        }
+                                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                                            root.sidebar_tab_context_requested(tab.id);
+                                            return EventResult.accept;
+                                        }
+                                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                                            root.sidebar_tab_drag(ti, 0, self.mouse-y);
+                                        } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) {
+                                            root.sidebar_tab_drag(ti, 2, self.mouse-y);
+                                        }
+                                        return EventResult.reject;
+                                    }
+                                    moved => {
+                                        if (self.pressed) {
+                                            root.sidebar_tab_drag(ti, 1, self.mouse-y);
+                                        }
+                                    }
+                                }
+
+                                // 收起态悬停：左上角冒出一个 13px 小关闭按钮（Zen 式），
+                                // 叠在 18px 角标的左上角。必须画在 tab-ta 之后才收得到点击；
+                                // 显示条件带上自己的 has-hover，否则指针一进按钮 tab-ta 就失焦、按钮自灭。
+                                //
+                                // 用 visible 而不是 if：if 的条件不能引用它自己的子元素（子元素只在条件
+                                // 成立时才存在），而这里必须把指针自己悬在按钮上的状态算进去。
+                                collapsed_close := Rectangle {
+                                    visible: root.collapsed && root.tab-drag-index < 0
+                                        && (tab-ta.has-hover || collapsed_close_ta.has-hover);
+                                    // 放在**整行卡片的高亮底**（淡紫 #2F2B40）左上角，不压 18px 角标
+                                    // （角标居中占 x14..32 / y8..26，这里只占 x3..13 / y3..13）。
+                                    x: 1px;
+                                    y: 1px;
+                                    width: 12px;
+                                    height: 12px;
+                                    border-radius: 6px;
+                                    background: collapsed_close_ta.has-hover ? Theme.close-hover : #00000073;
+
+                                    IconClose {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        size: 6px;
+                                        stroke-width: 1.1px;
+                                        icon-color: #FFFFFF;
+                                    }
+
+                                    collapsed_close_ta := TouchArea {
+                                        width: 100%;
+                                        height: 100%;
+                                        clicked => { root.sidebar_tab_closed(tab.id); }
+                                    }
+                                }
+
+                                // 关闭按钮：叠在行尾（收起态不画，用中键关）。
+                                //
+                                // 右缘固定在「距右边 16px」这一列上，和分区箭头、标签区的 +
+                                // 一条竖线；上行高撑满，18px 的小块在里层居中。
+                                if (!root.collapsed) : Rectangle {
+                                    x: parent.width - 34px;
+                                    width: 18px;
+                                    height: parent.height;
+
+                                    Rectangle {
+                                        width: 18px;
+                                        height: 18px;
+                                        y: (parent.height - 18px) / 2;
+                                        border-radius: 5px;
+                                        // 拖动期间让路，避免拖到行尾时误触关标签（判在下面的命中区上）。
+                                        background: tab-close-ta.has-hover ? Theme.close-hover : transparent;
+                                        opacity: (tab.active || tab-ta.has-hover || tab-close-ta.has-hover) ? 1.0 : 0.0;
+                                        animate opacity, background { duration: 100ms; easing: ease-out; }
+
+                                        IconClose {
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            size: 8px;
+                                            stroke-width: 1.1px;
+                                            icon-color: tab-close-ta.has-hover ? #FFFFFF : Theme.text-secondary;
+                                        }
+                                    }
+
+                                    tab-close-ta := TouchArea {
+                                        width: 100%;
+                                        height: 100%;
+                                        enabled: root.tab-drag-index < 0;
+                                        clicked => { root.sidebar_tab_closed(tab.id); }
+                                    }
+                                }
+                            }
+
+                            // 收起态：新增标签页的 + 放在所有标签下方。
+                            if (root.collapsed) : Rectangle {
+                                width: parent.width;
+                                height: 28px;
+                                background: add-new-ta.has-hover ? Theme.bg-hover : transparent;
+
+                                Image {
+                                    width: 12px;
+                                    height: 12px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    source: Theme.dark
+                                        ? @image-url("../assets/ui/tabplus-on-dark.png")
+                                        : @image-url("../assets/ui/tabplus-on-light.png");
+                                    opacity: add-new-ta.has-hover ? 1.0 : 0.82;
+                                }
+
+                                add-new-ta := TouchArea {
+                                    width: 100%;
+                                    height: 100%;
+                                    clicked => { root.sidebar_new_tab_requested(); }
+                                }
+                            }
+                            }
+
+                            // 高亮块：两套质感。
+                            //  · 暗色 —— 内缩 8px 的圆角胶囊 + 1px 淡紫边（深底需要这层边界）。
+                            //  · 亮色 —— 原版整行贴边浅绿底 + 贴边竖条，不加任何外框。
+                            // 两种情况都画在行内部，外层行仍保持整宽，拖动落点几何不受影响。
+                            if (!root.collapsed && item.kind != "header" && item.id != "header:tabs") : Rectangle {
+                                x: Theme.dark ? 8px : 0px;
+                                y: Theme.dark ? 1px : 0px;
+                                width: Theme.dark ? (parent.width - 16px) : parent.width;
+                                height: Theme.dark ? (parent.height - 2px) : parent.height;
+                                border-radius: Theme.dark ? 8px : 0px;
+                                background: (root.active-id == item.id)
+                                    ? Theme.bg-selected
+                                    : ((root.drop-highlight-id != "" && item.id == root.drop-highlight-id)
+                                        ? Theme.bg-selected
+                                        : (item-ta.has-hover ? Theme.bg-hover : transparent));
+                                border-width: (Theme.dark && root.active-id == item.id) ? 1px : 0px;
+                                border-color: Theme.accent.transparentize(0.45);
+                                animate background { duration: 100ms; easing: ease-out; }
+
+                                // 拖拽悬停：和文件行一样的虚线框。
+                                if (root.drop-highlight-id != "" && item.id == root.drop-highlight-id) : Path {
+                                    x: 1px;
+                                    y: 1px;
+                                    width: parent.width - 2px;
+                                    height: parent.height - 2px;
+                                    stroke: Theme.accent;
+                                    stroke-width: 1px;
+                                    stroke-dash-array: [4px, 3px];
+                                    MoveTo { x: 0; y: 0; }
+                                    LineTo { x: parent.width / 1px; y: 0; }
+                                    LineTo { x: parent.width / 1px; y: parent.height / 1px; }
+                                    LineTo { x: 0; y: parent.height / 1px; }
+                                    LineTo { x: 0; y: 0; }
+                                }
+
+                                // 选中态指示条：暗色是胶囊内的圆角小竖条，亮色是贴边通高竖条。
+                                if (root.active-id == item.id) : Rectangle {
+                                    x: Theme.dark ? 3px : 0px;
+                                    y: Theme.dark ? (parent.height - 14px) / 2 : 0px;
+                                    width: 3px;
+                                    height: Theme.dark ? 14px : parent.height;
+                                    border-radius: Theme.dark ? 1.5px : 0px;
+                                    background: Theme.accent;
+                                }
+                            }
+
+                            // 收起态高亮：图标居中，选中靠小胶囊 + 左侧竖条。
+                            // 收起态：亮色和展开态同一套 —— 整行贴边、不圆角、左侧通高竖条；
+                            // 暗色仍是内缩胶囊 + 胶囊内的圆角小竖条。
+                            if (root.collapsed && item.id != "header:tabs") : Rectangle {
+                                x: Theme.dark ? 3px : 0px;
+                                y: Theme.dark ? 1px : 0px;
+                                width: Theme.dark ? (parent.width - 6px) : parent.width;
+                                height: Theme.dark ? (parent.height - 2px) : parent.height;
+                                border-radius: Theme.dark ? 6px : 0px;
+                                background: (root.active-id == item.id)
+                                    ? Theme.bg-selected
+                                    : (item-ta.has-hover ? Theme.bg-hover : transparent);
+                                animate background { duration: 100ms; easing: ease-out; }
+
+                                if (root.active-id == item.id) : Rectangle {
+                                    x: 0px;
+                                    y: Theme.dark ? (parent.height - 14px) / 2 : 0px;
+                                    width: 3px;
+                                    height: Theme.dark ? 14px : parent.height;
+                                    border-radius: Theme.dark ? 1.5px : 0px;
+                                    background: Theme.accent;
+                                }
+                            }
+
+                            // 收起态：只画图标（分区标题 12px / 驱动器 18px / 其余 20px）。
+                            if (root.collapsed && item.id != "header:tabs") : Rectangle {
+                                width: item.kind == "header" ? 12px : (item.kind == "drive" ? 18px : 20px);
+                                height: self.width;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+
+                                row-glyph {
+                                    item: item;
+                                    width: 100%;
+                                    height: 100%;
+                                }
+                            }
+
+                            if (!root.collapsed && item.kind == "header" && item.id != "header:tabs") : HorizontalLayout {
+                                x: 16px;
+                                width: parent.width - 32px;
+                                height: parent.height;
+                                spacing: 6px;
+
+                                // 段头左侧的图标（与收起态共用 row-glyph：用 id 判断而不是
+                                // 文案，切换语言时不用重算）。
+                                row-glyph {
+                                    item: item;
+                                    width: 12px;
+                                    vertical-stretch: 1;
+                                }
+
+                                Text {
+                                    text: item.label;
+                                    color: item-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+
+                                // 右侧折叠箭头（实心三角风格，与底部暂存托盘一致）。
+                                //
+                                // 固定 18px 宽的盒子 + 盒内居中：以前直接用右对齐的
+                                // Text，字形宽度（5~6px）不受控，看着就比标签行的 ×
+                                // 更靠右、和标签区标题的 + 也对不齐一列。
+                                if (item.icon-text != "") : Rectangle {
+                                    width: 18px;
+                                    height: parent.height;
+
+                                    Text {
+                                        text: item.icon-text;
+                                        color: item-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+                                        font-size: 9px; // 实心符号在 9px 时与 11px 标题比例最协调
+                                        font-family: Theme.symbol-font-family;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: center;
+                                        width: 100%;
+                                        height: 100%;
+                                    }
+                                }
+                            }
+
+                            if (!root.collapsed && item.kind != "header" && item.kind != "drive") : HorizontalLayout {
+                                x: Theme.dark ? 16px : 10px;
+                                width: Theme.dark ? (parent.width - 30px) : (parent.width - 18px);
+                                height: parent.height;
+                                spacing: 8px;
+
+                                // 图标展示：原生系统图标优先，未加载或非 Windows 时回退单字
+                                // 占位色块（两条规则都收在 row-glyph 里，与收起态同一份）。
+                                Rectangle {
+                                    width: 20px;
+                                    height: 20px;
+                                    y: (parent.height - 20px) / 2;
+                                    background: transparent;
+
+                                    row-glyph {
+                                        item: item;
+                                        width: 100%;
+                                        height: 100%;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 0px;
+                                    height: parent.height;
+
+                                    Text {
+                                        text: item.label;
+                                        // 选中只靠左侧竖条 / 底色表达，文字统一黑字常规字重
+                                        // （变色、加粗都会让人以为那是另一类东西）。
+                                        color: (item.kind == "hint") ? Theme.text-secondary : Theme.text-primary;
+                                        font-size: 12.5px;
+                                        font-weight: 400;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        height: item.detail == "" ? parent.height : parent.height / 2;
+                                    }
+
+                                    if (item.detail != "") : Text {
+                                        text: item.detail;
+                                        color: Theme.text-secondary;
+                                        font-size: 10.5px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        height: parent.height / 2;
+                                    }
+                                }
+                            }
+
+                            // 驱动器行：复刻 Pulse（第一行：图标 + 卷标 + 右侧紧凑容量；第二行：通栏全宽彩色容量条）
+                            if (!root.collapsed && item.kind == "drive") : VerticalLayout {
+                                x: Theme.dark ? 16px : 10px;
+                                width: Theme.dark ? (parent.width - 32px) : (parent.width - 20px);
+                                height: parent.height;
+                                alignment: center;
+                                spacing: 6px;
+
+                                // 第一行：[图标] 驱动器名 ......... [268G / 831G]
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    // 注意：严禁在此处加 alignment: center，否则会导致整行元素在横向被强行居中挤压
+
+                                    row-glyph {
+                                        item: item;
+                                        width: 18px;
+                                        height: 18px;
+                                    }
+
+                                    Text {
+                                        text: item.label;
+                                        color: Theme.text-primary;
+                                        font-size: 12.5px;
+                                        font-weight: 400;
+                                        horizontal-alignment: left; // 显式左对齐
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+
+                                    // 右对齐的已用/总量紧凑文本
+                                    Text {
+                                        text: item.detail;
+                                        color: Theme.text-secondary;
+                                        font-size: 10.5px;
+                                        font-family: Theme.mono-font-family;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: right;
+                                    }
+                                }
+
+                                // 第二行：通栏圆角容量条（灰色底槽 + 动态彩色填充）
+                                Rectangle {
+                                    width: 100%;
+                                    height: 4px;
+                                    border-radius: 2px;
+                                    background: Theme.text-primary.transparentize(0.90);
+
+                                    Rectangle {
+                                        x: 0px;
+                                        y: 0px;
+                                        width: parent.width * max(0.0, min(1.0, item.usage));
+                                        height: parent.height;
+                                        border-radius: 2px;
+                                        background: item.icon-color;
+                                    }
+                                }
+                            }
                         }
+
                     }
                 }
             }
         }
-
     }
 
     // 核心修复 2：滚动条必须放在 Flickable 外部，作为 Sidebar 的独立浮动层
@@ -490,7 +1014,7 @@ export component Sidebar inherits Rectangle {
     }
 
     tray := StagingTray {
-        visible: root.staging-visible;
+        visible: root.staging-visible && !root.collapsed;
         x: 0px;
         y: parent.height - self.height;
         width: parent.width;
