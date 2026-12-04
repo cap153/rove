@@ -37,86 +37,70 @@ If this project has been useful to you, you can buy the author a coffee ☕️
 
 ---
 
-## 1. Tabs, plus a left/right split
+## Differences from Explorer
 
-Tabs work like a browser. Any tab can be split into two panes showing two different folders, and you can drag files (or whole folders) from one side to the other.
+| Case                                            | Explorer                        | Rove                                                      |
+|-------------------------------------------------|---------------------------------|-----------------------------------------------------------|
+| Collapsing the sidebar                          | Not supported                   | Drag it to its narrowest to collapse; drag right to restore |
+| Viewing several folders at once                 | Needs extra windows             | Tabs, plus a left/right split                             |
+| Finding files                                   | No pinyin for Chinese names     | Pinyin works: `wyyyy` finds `网易云音乐`                   |
+| Locating a folder in an Open / Save dialog      | Click through the folder tree   | Search from the docked bar, with recent folders and pinyin |
+| Moving files between folders                    | Drag between two windows        | Collect in the staging tray, then copy / move once        |
+| Renaming many files                             | Not available                   | Batch rename with highlighting and a live preview         |
+| Context menu                                    | Fixed                           | Built-in items can be toggled, shell items hidden by keyword, custom actions added |
 
-Dragging uses the left button, and what happens depends on the keys and the drive: hold `Ctrl` to **copy**, hold `Shift` to **move**, or press nothing to **move on the same drive and copy across drives**. You can drop onto a folder row, a breadcrumb at the top, or a sidebar entry.
+## Tabs and split view
 
-When split, `Ctrl+W` closes the right pane first, and a second press closes the tab.
+- **Vertical tabs**: turn them on from the right-click menu on `This PC` in the sidebar.
+- When split, `Ctrl+W` closes the right pane first, and a second press closes the tab.
+- The tab bar and the address bar scroll sideways with the mouse wheel.
+- The previous tabs are restored by default; **Settings → General → Start with** switches to opening This PC every time.
 
-With many tabs open, put the mouse wheel over the tab bar to scroll it sideways; an address bar whose path is too long scrolls the same way.
+## Low-memory mode and single instance
 
-Closing the window (the × button) saves the tabs as they are — every tab, its split panes, the folder in each pane and the active one — and they come back on the next launch.
+- **Low-memory mode** (on by default): closing to the tray releases the whole-disk index mapping and returns the working set to the system, taking the resident footprint from over a hundred MB down to single-digit MB; the price is that the first frame after waking has to be paged back in.
+- Single instance: running `rove.exe` again, or using "Open file location" from elsewhere, opens a tab in the window that is already running instead of a second process.
 
-If instead you end the session with **Close all** in the tab bar's right-click menu, or by closing the last tab, the next launch opens a single This PC tab. **Settings → General → Startup with** can make This PC the default instead.
+## Taking over Explorer
 
-## 2. Instant whole-disk search: just type on the "This PC" page
+- Folders opened through the takeover open in a new tab.
+- No administrator rights are needed; only the current user's registry (`HKCU`) is written.
+- `Win+E` is taken over as well.
 
-Type any name into the search box on the **This PC** page and Rove looks through **all your drives**, without clicking into folders one by one. Chinese names also match by pinyin (`jsq` or `jisuanqi` finds `计算器`).
+## Operations
 
-It is fast because of an **index**. In plain words: while the app is idle it writes down "which file/folder lives at which path" into one list and saves that list on disk. Searching then only reads that list instead of walking every directory. Concretely:
+- Dragging uses the left button: hold `Ctrl` to copy, hold `Shift` to move, or press nothing to move on the same drive and copy across drives. Targets are folders, executables, the breadcrumbs, sidebar entries, and the other pane.
+- `Ctrl+Z` / `Ctrl+Y` undo / redo the last file operation (copy, move, rename, new, delete to the Recycle Bin); a batch rename is undone as a whole. Only operations performed by Rove are affected.
+- Double-clicking empty space goes up one level.
+- Network locations follow Explorer, and can also be added by right-clicking a sidebar header.
+- Right-clicking `This PC` in the sidebar customizes the sidebar.
 
-- the list is built quietly in the background and cached, so the next launch reuses it;
-- with administrator rights it reads the NTFS file table directly, which is an order of magnitude faster than a normal walk; without them it walks normally — same results, slower;
-- the "sync index while idle" option refreshes it in the background, so it does not go stale;
-- the **first** run has to scan your drives (tens of seconds to a few minutes, depending on file count). You can keep using the app meanwhile; the status bar reports progress.
+## Whole-disk search
 
-Which drives and paths take part is configurable under **Settings → Search & Index**.
+- Type a name into the search box on the This PC page to search the whole-disk index.
+- The index is built in the background and saved to a file, so it is reused on the next launch; with administrator rights it reads the NTFS file tables, otherwise it walks directories.
+- The first run needs one full scan (tens of seconds to a few minutes, depending on the number of files); Rove stays usable meanwhile and shows progress in the status bar.
+- Typing in a normal folder filters the current folder first, then merges in results from its subfolders.
 
-Typing inside an **ordinary folder** does something else: it filters the current folder immediately and also starts searching its subfolders in the background; results stream in as they are found.
+## Docked search bar
 
-## 3. The pop-up search bar next to Open / Save dialogs
+- While Rove is resident, a search bar appears next to the system Open / Save dialogs; type a folder name and press Enter or click to jump there.
+- It only fills in the path: it does not take over the dialog's own buttons and sends no data anywhere.
+- It keeps working after the main window is closed to the tray.
+- It only works with the system's own Open / Save dialogs.
 
-Finding a folder inside a Windows Open or Save dialog normally means clicking through levels. While Rove is running it docks a small search box next to those dialogs: type a folder name, press Enter or click the result, and the dialog jumps there.
+## Staging tray
 
-It only types the path into the dialog for you — it does not take over the dialog's buttons, and nothing leaves your machine. This keeps working when the main window is closed and Rove is sitting in the tray.
+- **Add to staging tray** on a selection collects files from different folders into the tray in the sidebar; **Copy** or **Move** once, from the destination.
+- Collecting across tabs is supported.
 
-> [!CAUTION]
-> Only the standard Windows Open/Save dialogs are supported.
+## Batch rename
 
-## 4. Staging tray: collect first, move once
+- **Batch rename** on a selection does plain-text or regular-expression replacement, on file names only, extensions only, or both.
+- Every resulting name is previewed live on the right, with the entries that would fail marked (name clash, invalid characters, reserved names, name too long).
+- Nothing is renamed until you confirm, and entries that fail validation are left untouched.
 
-Right-click **Add to staging tray** to gather files from different folders into the tray in the sidebar, then walk to the destination and hit **Copy here** or **Move here** once. Collecting across tabs works too.
-
-## 5. Batch rename
-
-Select a batch of files → right-click → **Batch rename**:
-
-- plain-text replacement or regular expressions; apply to file name, extension, or both;
-- the right side is a **live preview**: you see exactly what each file will become before anything happens, and which rows would fail (duplicate names, illegal characters, reserved names, name too long);
-- nothing is touched until you confirm, and rows that cannot be renamed are left alone.
-
-## 6. Configure the context menu yourself
-
-Under **Settings → Context menu** you can:
-
-- toggle built-in items on and off;
-- hide unwanted system menu items by keyword;
-- add your own actions: a program path plus an argument template (for example `"{path}"`), optionally limited to extensions such as `txt, md`, optionally placed in a submenu.
-
-## 7. Rove can take over Explorer — and give it back
-
-Turn on **Take over Explorer** and double-clicking a folder, a drive, or This PC opens it in Rove instead (in a new tab, inside the window that is already open).
-
-It only writes the current user's registry (`HKCU`), needs no administrator rights, and turning the switch off restores the previous values exactly as they were. Settings you changed yourself afterwards are never overwritten.
-
-## 8. Background resident, autostart, single instance
-
-- Autostart starts Rove **in the background**: no window at login, only a tray icon, with the dialog search bar and a warm index ready to go. (It uses a Run-key entry, not a shortcut in the Startup folder.)
-- Running `rove.exe` a second time, or using "open file location" from elsewhere, does not start a second process — it opens a new tab in the window you already have.
-- **Low Memory Mode** Switch (On by default): When closing the window to the tray, the mapping of the entire disk index is released and the working set is returned to the system. **The memory resident in the tray is reduced from hundreds of MB to single digits MB** (at the cost that the frame needs to be re-swiped when it is brought up again, which is slightly slower).
-
-## 9. Smaller differences worth knowing
-
-- **`Ctrl+Z` undoes and `Ctrl+Y` redoes the last file operation** (copy, move, rename, new folder, delete to the Recycle Bin). Undo only knows about operations Rove itself performed, so files deleted by other programs cannot be undone; a batch rename is reverted as one step.
-- **Almost every shortcut is rebindable,** and you can add extra bindings per action, with per-item or global reset to defaults. (`Esc` to clear the filter is fixed.)
-- **Sort state is kept separately** for This PC, the Recycle Bin, and normal folders, so they never leak into each other. (There is no grouping.)
-- Thumbnails for images, videos and PDFs are cached in **memory and on disk**, so large folders stay smooth. (Network paths are not cached.)
-- Network locations are synced with the ones added in Explorer; you can also add your own by right-clicking the sidebar header.
-- You can customize the sidebar by right-clicking on "This PC".
-
-## Where the data lives
+## Config and data
 
 | What                                                  | Where                                   |
 |-------------------------------------------------------|-----------------------------------------|
@@ -127,7 +111,7 @@ It only writes the current user's registry (`HKCU`), needs no administrator righ
 | Registry backup taken before Explorer takeover        | `%APPDATA%\Rove\shell_integration.json` |
 | Found update, kept until you upgrade                  | `%APPDATA%\Rove\update.json`            |
 
-Deleting these files resets Rove to a fresh state. (Turning off Explorer takeover or autostart deletes the corresponding registry values automatically.)
+Deleting these files resets Rove to a fresh state. Turning off Explorer takeover or autostart deletes the corresponding registry values automatically.
 
 ## Building
 
