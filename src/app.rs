@@ -8516,10 +8516,9 @@ impl App {
             let mut max_w = 0.0f32;
             for di in start..end {
                 if let Some(e) = pane.display_entry(di) {
-                    // ×1.05 + 2：`est_name_w` 是字符宽估算（实测常偏窄 1–3px），
-                    // 按它定列宽会让 Slint 的 elide 把名字结尾啃掉一小截，所以给
-                    // 内容宽留 5% + 2px 的余量（列宽仍由内容决定，只是不贴边）。
-                    let w = est_name_w(&e.name) * 1.05 + 2.0;
+                    // 名称宽度见 `name_col_w`：能实测就实测（GDI），量不到才用字符
+                    // 宽估算表。两侧都留了一点余量，避免 Slint 的 elide 啃掉字尾。
+                    let w = name_col_w(&e.name);
                     if w > max_w {
                         max_w = w;
                     }
@@ -8725,39 +8724,98 @@ impl App {
                     .unwrap_or(tab.active_pane)
                     .min(tab.panes.len().saturating_sub(1))
             };
-            // 按目标那一栏自己的格子换算：两栏视图可以不同。
-            let (cells, rh) = if pane_idx == 1 {
-                (cells1, row_h1)
-            } else {
-                (cells_per_row, row_h)
-            };
-            let row = index / cells;
-            let item_top = row as f32 * rh;
-            let item_bottom = item_top + rh;
-            let current = self.state.active().panes[pane_idx].scroll_y.max(0.0);
-            let target = if item_top < current {
-                item_top
-            } else if item_bottom > current + list_height {
-                item_bottom - list_height
-            } else {
-                current
-            };
-            if (target - current).abs() > 0.5 {
-                self.state.active_mut().panes[pane_idx].scroll_y = target;
-                push_scroll(&self.ui, pane_idx, target);
-                // 这次改位置是我们自己的意图：把重命名“假滚动锁”的预期值同步到新位置，
-                // 否则紧接着的回显会被当成 spurious 又推回旧位置（新建文件夹仍看不到）。
-                if let Some((k0, k1, until)) = self.rename_scroll_guard {
-                    self.rename_scroll_guard = Some(if pane_idx == 0 {
-                        (target, k1, until)
+            // 多列视图的条目坐标是「（第几列, 列内第几行）」，跟图标网格的
+            // 「(行 = index / 每行格子数)」完全不是一套：以前这里照样按网格换算，
+            // 于是搜索结果里右键「打开所在位置」定位到右边某一列时**一帧都不动**
+            // （列的横向位置从来没被算过），只有纵向被推到一个无意义的值。
+            // 这里单独处理：横向按列边界表做最小位移（列宽表没就绪时挂到
+            // `pending_scroll_x` 的重试链上），纵向按列内行高。
+            if self.pane_view_mode(pane_idx) == "columns" {
+                let rows = self.columns_rows_per_col(pane_idx).max(1);
+                if let Some((xs, ws, _)) = self.columns_layout(pane_idx) {
+                    let c = (index / rows).min(xs.len().saturating_sub(1));
+                    let (view_w, _) = self.columns_viewport(pane_idx);
+                    let x0 = xs.get(c).copied().unwrap_or(0.0);
+                    let w = ws.get(c).copied().unwrap_or(0.0);
+                    let cur_x = self.state.active().panes[pane_idx].scroll_x.max(0.0);
+                    // 最小位移：整列装得下就对齐列左，否则让列右贴住视口右。
+                    let target_x = if w >= view_w || x0 < cur_x {
+                        x0
+                    } else if x0 + w > cur_x + view_w {
+                        x0 + w - view_w
                     } else {
-                        (k0, target, until)
-                    });
+                        cur_x
+                    };
+                    if (target_x - cur_x).abs() > 0.5 {
+                        self.state.active_mut().panes[pane_idx].scroll_x = target_x;
+                        self.live_scroll_x[pane_idx] = target_x;
+                        self.pending_scroll_x[pane_idx] = Some(target_x);
+                        self.pending_scroll_x_tries[pane_idx] = 0;
+                        crate::logv!(
+                            "[scroll] reveal columns pane={pane_idx} index={index} col={c} x {cur_x:.1} -> {target_x:.1}"
+                        );
+                    }
                 }
-                crate::logv!(
-                    "[scroll] reveal index={} row={} {:.1} -> {:.1} (view_h={})",
-                    index, row, current, target, list_height
-                );
+                let rh = self.col_row_h(pane_idx);
+                let item_top = (index % rows) as f32 * rh;
+                let current = self.state.active().panes[pane_idx].scroll_y.max(0.0);
+                let target = if item_top < current {
+                    item_top
+                } else if item_top + rh > current + list_height {
+                    item_top + rh - list_height
+                } else {
+                    current
+                };
+                if (target - current).abs() > 0.5 {
+                    self.state.active_mut().panes[pane_idx].scroll_y = target;
+                    push_scroll(&self.ui, pane_idx, target);
+                    // 同网格分支：这是我们自己的滚动意图，重命名“假滚动锁”的
+                    // 预期值要跟着走，否则紧接着的回显会被当成 spurious 推回去。
+                    if let Some((k0, k1, until)) = self.rename_scroll_guard {
+                        self.rename_scroll_guard = Some(if pane_idx == 0 {
+                            (target, k1, until)
+                        } else {
+                            (k0, target, until)
+                        });
+                    }
+                }
+                self.visible_cache = None;
+                self.visible_cache_right = None;
+            } else {
+                // 按目标那一栏自己的格子换算：两栏视图可以不同。
+                let (cells, rh) = if pane_idx == 1 {
+                    (cells1, row_h1)
+                } else {
+                    (cells_per_row, row_h)
+                };
+                let row = index / cells;
+                let item_top = row as f32 * rh;
+                let item_bottom = item_top + rh;
+                let current = self.state.active().panes[pane_idx].scroll_y.max(0.0);
+                let target = if item_top < current {
+                    item_top
+                } else if item_bottom > current + list_height {
+                    item_bottom - list_height
+                } else {
+                    current
+                };
+                if (target - current).abs() > 0.5 {
+                    self.state.active_mut().panes[pane_idx].scroll_y = target;
+                    push_scroll(&self.ui, pane_idx, target);
+                    // 这次改位置是我们自己的意图：把重命名“假滚动锁”的预期值同步到新位置，
+                    // 否则紧接着的回显会被当成 spurious 又推回旧位置（新建文件夹仍看不到）。
+                    if let Some((k0, k1, until)) = self.rename_scroll_guard {
+                        self.rename_scroll_guard = Some(if pane_idx == 0 {
+                            (target, k1, until)
+                        } else {
+                            (k0, target, until)
+                        });
+                    }
+                    crate::logv!(
+                        "[scroll] reveal index={} row={} {:.1} -> {:.1} (view_h={})",
+                        index, row, current, target, list_height
+                    );
+                }
             }
         }
 
@@ -10895,8 +10953,224 @@ fn est_char_w(c: char) -> f32 {
     }
 }
 
+/// 名称的**真实渲染宽度**（多列视图定列宽用），单位与 `est_char_w` 一致（逻辑像素）。
+///
+/// 估算表 `est_char_w` 把「非 CJK 的非 ASCII」一律按 14px 记 —— 组合附加符
+/// （U+0300 grave、U+0AED、U+207A 上标、ZWJ/变体选择符）也各算 14px 的方框。
+/// 一条 kaomoji 名字因此被算成 565px，真实渲染只有 510px：`雨歇歇歇-【雨歇】…
+/// ୧((〃•̀ꇴ•〃))૭⁺✧lamb宅舞金曲.mp4` 就是这么把整列撑宽 117px 的 —— 用户看到的
+/// 「右边空白特别多」。
+///
+/// 这里直接向 GDI 要步进宽度：字号放大 10 倍再量、结果除 10（`lfHeight` 只能是
+/// 整数，直接给 11/12 会带 ±4% 的取整误差），每个名字只量一次并缓存。
+/// 量不到（非 Windows / 建 DC 失败）时返回 None，调用方退回估算表。
+/// 多列定列宽用的「名称 → 渲染宽度」测量（GDI）。
+///
+/// 单独成模块是为了让它有**释放**入口：表挂在 thread_local 上，活到线程结束
+/// 为止；关到托盘只是销毁会话、线程还在，所以得由 `destroy_session` 主动收。
+#[cfg(windows)]
+mod name_w {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject, GetTextExtentPoint32W,
+        GetTextFaceW, SelectObject, HDC, HGDIOBJ, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+        DEFAULT_PITCH, FF_DONTCARE, OUT_DEFAULT_PRECIS, PROOF_QUALITY,
+    };
+
+    /// 量宽时把字号放大 10 倍（`CreateFontW` 的高度只能是整数，直接给 11/12
+    /// 会带 ±4% 的取整误差），量完再除回去。
+    const SCALE: f32 = 10.0;
+    /// 校准标尺：这张表的合计宽度是已知的（`est_char_w` 就是照 11.5px YaHei
+    /// 实测出来的），拿它把 GDI 的量纲折算回「逻辑像素」。
+    const REF: &str = "abcdefghijklmnopqrstuvwxyz0123456789";
+
+    pub(super) struct Metrics {
+        dc: isize,
+        font: isize,
+        /// GDI 量出来的值 × factor = 逻辑像素（同 `est_char_w` 的坐标系）。
+        factor: f32,
+        cache: HashMap<String, f32>,
+    }
+
+    /// 用给定 DC 量一段文字的步进宽度（设备像素，尚未除以 `SCALE`）。
+    ///
+    /// 安全：`dc` 必须是本线程持有的有效 DC（只由 `init` 建、用完即留）。
+    unsafe fn raw_extent(dc: HDC, text: &str) -> f32 {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut size = windows::Win32::Foundation::SIZE::default();
+        if !unsafe { GetTextExtentPoint32W(dc, &wide, &mut size) }.as_bool() {
+            return 0.0;
+        }
+        size.cx as f32
+    }
+
+    /// 建 DC / 字体并做一次校准。返回 None 表示这台机器量不了（之后一律走估算表）。
+    ///
+    /// 安全：建出来的 GDI 对象只存进本线程的 SLOT，由 `release` 或进程退出回收。
+    unsafe fn init() -> Option<Metrics> {
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return None;
+        }
+        // 115px = 11.5px × 10（负数 = 字符高度）。
+        let font = CreateFontW(
+            -115,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            PROOF_QUALITY,
+            u32::from(DEFAULT_PITCH.0 | FF_DONTCARE.0),
+            windows::core::w!("Microsoft YaHei UI"),
+        );
+        if font.is_invalid() {
+            return None;
+        }
+        SelectObject(dc, font.into());
+        // 字体没装上时 GDI 会静默换成别的字体（宽度差 30%），那还不如用估算表：
+        // 这里核对真正选中的字面名。
+        let mut face = [0u16; 64];
+        // 返回的长度**含**结尾的 NUL，去掉再转字符串（否则日志里多一个 \0）。
+        let n = GetTextFaceW(dc, Some(&mut face)).max(0) as usize;
+        let n = face[..n.min(face.len())]
+            .iter()
+            .position(|c| *c == 0)
+            .unwrap_or(n.min(face.len()));
+        let face = String::from_utf16_lossy(&face[..n]);
+        if !face.contains("YaHei") {
+            crate::logv!("[cols] 量宽字体不是 YaHei（{face:?}），列宽退回估算表");
+            return None;
+        }
+        // 校准：DC 的度量单位跟着进程 / 显示器的 DPI 走（150% 缩放下量出来的
+        // 值可能整体偏大或偏小一个常数倍），不能直接当成逻辑像素用 —— 拿上面
+        // 那把标尺折算一次，就和 `est_char_w` 张表落在同一个坐标系里。
+        let raw_ref = raw_extent(dc, REF) / SCALE;
+        let want_ref: f32 = REF.chars().map(super::est_char_w).sum();
+        let factor = if raw_ref > 1.0 { want_ref / raw_ref } else { 0.0 };
+        if !factor.is_finite() || factor <= 0.25 || factor >= 4.0 {
+            crate::logv!("[cols] 量宽校准失败（factor={factor:.3}），列宽退回估算表");
+            return None;
+        }
+        crate::logv!(
+            "[cols] 名称量宽就绪：字体={face:?} 校准系数={factor:.4}（标尺 {want_ref:.1}px）"
+        );
+        Some(Metrics {
+            dc: dc.0 as isize,
+            font: font.0 as isize,
+            factor,
+            cache: HashMap::new(),
+        })
+    }
+
+    thread_local! {
+        static SLOT: RefCell<Option<Metrics>> = const { RefCell::new(None) };
+    }
+
+    /// 量一个名字的宽度（逻辑像素）。量不了返回 None，调用方退回估算表。
+    pub(super) fn measure(name: &str) -> Option<f32> {
+        SLOT.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = unsafe { init() };
+                if slot.is_none() {
+                    return None;
+                }
+            }
+            let m = slot.as_mut()?;
+            if let Some(w) = m.cache.get(name) {
+                return Some(*w);
+            }
+            let dc = HDC(m.dc as *mut core::ffi::c_void);
+            let raw = unsafe { raw_extent(dc, name) } / SCALE;
+            if raw <= 0.0 {
+                // 空名字（`cx == 0`）也算「量到了」：宽度就是 0。
+                if name.is_empty() {
+                    return Some(0.0);
+                }
+                return None;
+            }
+            let w = raw * m.factor;
+            // 缓存上限：来回翻目录也不会无限涨。
+            if m.cache.len() > 4096 {
+                m.cache.clear();
+            }
+            m.cache.insert(name.to_string(), w);
+            Some(w)
+        })
+    }
+
+    /// 释放缓存与 GDI 对象，返回被丢掉的缓存条数。
+    ///
+    /// 关到托盘时线程还活着，`thread_local` 不会自己收 —— 这里把 DC / 字体删掉、
+    /// 表清空；下次真要用（再开窗口进多列视图）时 `init` 会重新建一遍，
+    /// 代价是一次 CreateCompatibleDC + 建字体 + 一次标尺测量（几十微秒）。
+    pub(super) fn release() -> usize {
+        SLOT.with(|cell| {
+            let Some(m) = cell.borrow_mut().take() else {
+                return 0;
+            };
+            let n = m.cache.len();
+            if m.dc != 0 {
+                unsafe {
+                    // 先删 DC（把字体从里面摘出来），再删字体：字体还选在某个 DC 里
+                    // 时 DeleteObject 会失败（ERROR_BUSY），句柄就漏了。
+                    let _ = DeleteDC(HDC(m.dc as *mut core::ffi::c_void));
+                    if m.font != 0 {
+                        let _ = DeleteObject(HGDIOBJ(m.font as *mut core::ffi::c_void));
+                    }
+                }
+            }
+            n
+        })
+    }
+}
+
+#[cfg(windows)]
+fn measure_name_w(name: &str) -> Option<f32> {
+    name_w::measure(name)
+}
+
+/// 释放「名称量宽」用的 GDI 对象与缓存（销毁会话时调用，见 `destroy_session`）。
+///
+/// 这些资源挂在 thread_local 上，活到**线程**结束为止：关到托盘只销毁会话、
+/// 事件循环还在跑，所以必须主动收，否则托盘常驻期间一直占着 1 个 DC + 1 个
+/// 字体句柄和几百 KB 的名字表。
+fn release_name_metrics() {
+    #[cfg(windows)]
+    {
+        let n = name_w::release();
+        if n > 0 {
+            crate::logv!("[cols] 量宽缓存已释放：{n} 条名字 + 1 个 DC / 字体");
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn measure_name_w(_name: &str) -> Option<f32> {
+    None
+}
+
+/// 定列宽用的名称宽度：优先真实测量，量不到才退回估算表。
+///
+/// 实测值只留 2% + 4px：GDI 与 Slint 的排版（kerning / 回退字体）会差几个像素，
+/// 一条字都不许被 `elide` 啃掉；但也不能像估算表那样一律给 5%（那正是「列比最长
+/// 名字宽一截」的来源）。
+fn name_col_w(name: &str) -> f32 {
+    match measure_name_w(name) {
+        Some(w) => w * 1.02 + 4.0,
+        None => est_name_w(name) * 1.05 + 2.0,
+    }
+}
+
 /// 一段（可能拆成多段的）文字的估算像素宽。
-/// 纯名称的宽度估算（多列视图定列宽用，不构造 parts）。
+/// 纯名称的宽度估算（不构造 parts）：`name_col_w` 量不到真实宽度时的兜底。
 fn est_name_w(name: &str) -> f32 {
     name.chars().map(est_char_w).sum()
 }
@@ -25793,6 +26067,19 @@ pub fn destroy_session() {
     spawn_destroy_guard(jobs_running);
     drop(app);
     logv!("[close] step 3/4 session dropped");
+    // 多列视图定列宽用的 GDI 测量资源挂在 thread_local 上，线程不结束就不会自己收：
+    // 关到托盘时把它一起放掉（下次真要用时按需重建）。
+    release_name_metrics();
+    // 缩略图调度用的两个进程级集合也收一下：会话没了就没有「这一屏要哪些图」这回事，
+    // 留着最后一屏的 key（一堆路径字符串，最坏 4096 条）没有意义。
+    // 清掉不会影响下次显示：建会话重建行模型时 `publish_thumb_wanted` 整体替换，
+    // `thumb_skipped` 平时也是每 40ms 被 `take_thumb_skipped` 取空的。
+    if let Ok(mut w) = thumb_wanted().lock() {
+        w.clear();
+    }
+    if let Ok(mut v) = thumb_skipped().lock() {
+        v.clear();
+    }
     // 关到托盘常驻：窗口都没了，这些内存没有理由继续占着。
     //
     // 1) 全盘索引的映射（几十兆的 index.bin 里被读过的页）：等下次真要用

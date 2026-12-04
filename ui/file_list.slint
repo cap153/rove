@@ -2333,7 +2333,14 @@ export component FileList inherits Rectangle {
                     // 本格子左上角相对「整行」的可用区间：
                     //   row-left 可为负（列表最左边在本格子左侧时），
                     //   row-right 是格子左边到列表右边界的距离。
-                    property <length> row-left: 4px - root.item-x(row.index);
+                    //
+                    // 必须减掉 `flick.content-x`：多列视图会横向滚，格子左边是
+                    // **内容坐标**（可能是几千），视口左边界在格子局部坐标里是
+                    // `-content-x - item-x`。少了这一项时，滚到右边的列算出的
+                    // row-left 偏右几千像素 → 浮层宽度撑到整屏、再从视口左边界之外
+                    // 起画，名字开头被侧栏裁掉（真机：多列视图单选浮层只剩后半截）。
+                    // 小图标视图 content-x 恒为 0，这一项等于没加。
+                    property <length> row-left: -flick.content-x + 4px - root.item-x(row.index);
                     property <length> row-right: max(120px,
                         root.overlay-right-x - root.item-x(row.index));
                     property <length> full-row-w: max(80px, self.row-right - self.row-left);
