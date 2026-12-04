@@ -56,6 +56,8 @@ If this project has been useful to you, you can buy the author a coffee ☕️
 - The tab bar and the address bar scroll sideways with the mouse wheel.
 - The previous tabs are restored by default; **Settings → General → Start with** switches to opening This PC every time.
 
+<p align="center"><img src="preview2.png" alt="preview" /></p>
+
 ## Low-memory mode and single instance
 
 - **Low-memory mode** (on by default): closing to the tray releases the whole-disk index mapping and returns the working set to the system, taking the resident footprint from over a hundred MB down to single-digit MB; the price is that the first frame after waking has to be paged back in.
