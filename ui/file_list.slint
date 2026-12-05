@@ -674,7 +674,15 @@ export component FileList inherits Rectangle {
             let idx = r * root.cells-per-row + col;
             return (idx >= 0 && idx < root.total-count) ? idx : -1;
         } else {
+            // 详情 / 单列视图：行元素只铺到 `row-end`（列宽右边界），右侧是
+            // 专门给框选留的空白，不属于任何行。命中判定必须和行元素用同一个
+            // 口径，否则那片空白以及视口外的坐标（侧栏、滚动条）都会被
+            // 当成「同一行的延长」—— 拖放时卡片会写「移动到 <那一行>」。
             if (root.row-h <= 0px) {
+                return -1;
+            }
+            let row-right: length = min(flick.content-width, root.row-end);
+            if (rel-x < 0px || rel-x > row-right) {
                 return -1;
             }
             let idx = floor(rel-y / root.row-h);
@@ -937,7 +945,9 @@ export component FileList inherits Rectangle {
     /// 行（含点击区）的右边界。
     /// 列表视图不画修改时间/类型/大小列，`col-end` 会落到视口之外，
     /// 所以按「名称列右边界 + 8px」算，右侧留下可框选的空白。
-    private property <length> row-end: root.view-mode == "list"
+    /// 行（含点击区）的右边界，导出给 Rust 的 `RubberGeom` 用于背景点击兜底
+    /// 和框选锚点：两侧必须用同一条边界，否则右侧框选留白会被当成某一行。
+    out property <length> row-end: root.view-mode == "list"
         ? root.col-name-x + root.col-name-w + 8px
         : root.col-end;
     /// 路径列紧跟名称列；隐藏时 `col-path-w` 为 0，修改时间自然接上来。

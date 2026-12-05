@@ -392,13 +392,35 @@ export component MainWindow inherits Window {
     in-out property <length> drop-cursor-y: -99999px;
     /// 命中的面包屑段下标（-1 = 没有）。由各段自己写。
     in-out property <int> crumb-drop-hit: -1;
-    /// 拖拽几何查询令牌：Rust 每次开始拖拽前自增一次，侧栏各行收到变化就
-    /// 立刻重新上报自己的窗口几何（侧栏条目高度会随展开态变化，被动上报
-    /// 可能停在上一次布局的坐标）。面包屑不需要它：命中在 Slint 里按实时光标算。
-    in-out property <int> drop-geom-query: 0;
     /// 拖拽悬停命中的面包屑段下标（-1 = 没有）与侧栏条目 id（空 = 没有）。
     in-out property <int> crumb-drop-index: -1;
     in-out property <string> sidebar-drop-id: "";
+    /// 侧栏条目的实时拖拽命中 id（空 = 没有）。Rust 写完光标后直接读这个。
+    in-out property <string> sidebar-drop-hit-live: "";
+    /// 拖拽悬停命中的标签下标与虚线高亮下标。顶栏 / 侧栏标签条共用一份高亮
+    /// （两者不会同时渲染），命中则各写各的，由下面的函数按当前模式取。
+    in-out property <int> tab-drop-index: -1;
+    in-out property <int> tab-drop-hit-top: -1;
+    in-out property <int> tab-drop-hit-side: -1;
+    /// Rust 在 OLE 拖拽反馈里读：当前可见的那条标签栏下的命中下标。
+    public function get-tab-drop-hit() -> int {
+        return root.vertical-tabs ? root.tab-drop-hit-side : root.tab-drop-hit-top;
+    }
+    /// 侧栏条目实时命中（供 OLE 拖拽反馈读取）。
+    public function get-sidebar-drop-hit() -> string {
+        return root.sidebar-drop-hit-live;
+    }
+    // 模式切换 / 侧栏被设置页销毁时，两侧都可能来不及清自己的命中：
+    // 这里统一清，免得外部拖入读到上一次残留的下标。
+    changed vertical-tabs => {
+        root.tab-drop-hit-top = -1;
+        root.tab-drop-hit-side = -1;
+    }
+    changed settings-open => {
+        root.tab-drop-hit-top = -1;
+        root.tab-drop-hit-side = -1;
+        root.sidebar-drop-hit-live = "";
+    }
     /// 文件列表可视高度（Rust 只读，用于虚拟窗口计算；由 FileList 绑定）。
     in-out property <length> list-height;
 /// 视图模式（Pulse 式视图切换）。直通 FileList。
@@ -409,6 +431,10 @@ in-out property <string> view-mode-right: "details";
 in-out property <bool> show-path-column <=> file-list.show-path-column;
 in-out property <bool> show-path-column-right: false;
 out property <int> cells-per-row: file-list.cells-per-row;
+/// 行命中区右边界（两栏各自一份）：Rust 的背景点击兜底 / 框选锚点与
+/// FileList 内部命中判定必须用同一口径，右侧框选留白才不会被判成行。
+out property <length> row-end-out: file-list.row-end;
+out property <length> row-end-out-right: file-list-right.row-end;
 /// 右栏自己的格子几何：「独立视图和排序」下两栏可以是不同视图，
 /// 行高/每行列数必须各取各的，否则右栏的可见窗口会用左栏的尺寸算。
 out property <int> cells-per-row-right: file-list-right.cells-per-row;
@@ -761,7 +787,7 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
 
     /// 文件列表行命中测试（外部拖入定位目标文件夹，Rust 调用）。
     public function row-hit-test(wx: length, wy: length) -> int {
-        file-list.row-hit-test(wx - file-list.absolute-position.x, wy - file-list.absolute-position.y);
+        return file-list.row-hit-test(wx - file-list.absolute-position.x, wy - file-list.absolute-position.y);
     }
 
     /// 获取指定窗口坐标下的目标 pane 和行索引，返回 [pane_index, row_index]。
@@ -842,6 +868,10 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
             drag-index: root.tab-drag-index;
             drop-slot: root.tab-drop-slot;
             drag-dx: root.tab-drag-dx;
+            tab-drop-hit <=> root.tab-drop-hit-top;
+            drop-highlight-index: root.tab-drop-index;
+            drop-cursor-x: root.drop-cursor-x;
+            drop-cursor-y: root.drop-cursor-y;
             tab_drag(index, phase, x) => { root.tab_drag(index, phase, x); }
             tab_activated(id) => {
                 root.clear-all-focus();
@@ -1553,6 +1583,10 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     tab-drag-index: root.tab-drag-index;
                     tab-drop-slot: root.tab-drop-slot;
                     tab-drag-dy: root.tab-drag-dx;
+                    tab-drop-hit <=> root.tab-drop-hit-side;
+                    drop-highlight-index: root.tab-drop-index;
+                    drop-cursor-x: root.drop-cursor-x;
+                    drop-cursor-y: root.drop-cursor-y;
                     tabs-push: root.sidebar-tabs-push;
                     drag-row: root.row-drag;
                     drag-dy: root.row-drag-dy;
@@ -1572,7 +1606,7 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     // MainWindow 才能触发 changed 上报给 Rust 落盘。
                     staging-expanded <=> root.staging-expanded;
                     drop-highlight-id <=> root.sidebar-drop-id;
-                    query-push: root.drop-geom-query;
+                    sidebar-drop-hit <=> root.sidebar-drop-hit-live;
                     item_activated(id) => {
                         root.clear-all-focus();
                         root.sidebar_item_activated(id);

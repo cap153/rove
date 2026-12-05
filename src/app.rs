@@ -11403,11 +11403,11 @@ fn status_is_danger(text: &str) -> bool {
     MARKERS.iter().any(|m| lower.contains(m))
 }
 
-/// 一个可落点的面包屑段：窗口逻辑矩形 + 目标目录（`None` = 不可落点）。
+/// 一个可落点：目标目录（`None` = 不可落点）+ 侧栏条目 id + 回收站标记。
+/// 命中统一在 Slint 侧按实时光标算，这里只保留落点本身，不存矩形。
 #[cfg(windows)]
 #[derive(Clone)]
 struct CrumbDrop {
-    rect: (f32, f32, f32, f32),
     target: Option<std::path::PathBuf>,
     /// 侧栏条目 id（面包屑段为 None）：拖拽悬停时要回传给 Slint 做高亮。
     id: Option<String>,
@@ -11422,21 +11422,19 @@ fn is_unc_host(path: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && !rest.contains('\\'))
 }
 
-/// 按矩形命中落点（返回下标，-1 = 没命中）。
+/// 侧栏命中：光标已由 `crumb_hit_live` 写进 Slint，这里读它回报的条目 id，
+/// 换成拖拽前快照里的下标（-1 = 没命中）。
 ///
-/// 只服务侧栏条目：面包屑的命中在 Slint 里按实时光标算（见 `crumb_hit_live`），
-/// 它那份 `rect` 是空的。
+/// 不用 Rust 矩形快照的原因：收起/展开侧栏后 OLE 模态循环里的布局可能还没
+/// 结算，快照是旧坐标，首次拖拽时整批侧栏落点都会失效。
 #[cfg(windows)]
-fn zone_hit(list: &[CrumbDrop], x: f32, y: f32) -> i32 {
+fn sidebar_hit_live(ui: &MainWindow, list: &[CrumbDrop]) -> i32 {
+    let id = ui.invoke_get_sidebar_drop_hit();
+    if id.is_empty() {
+        return -1;
+    }
     list.iter()
-        .position(|c| {
-            // 回收站没有路径（`target` 是 None），但它是合法落点。
-            (c.target.is_some() || c.recycle)
-                && x >= c.rect.0
-                && x <= c.rect.0 + c.rect.2
-                && y >= c.rect.1
-                && y <= c.rect.1 + c.rect.3
-        })
+        .position(|c| c.id.as_deref() == Some(id.as_str()))
         .map_or(-1, |i| i as i32)
 }
 
@@ -11462,16 +11460,12 @@ fn drag_crumbs(app: &App) -> Vec<CrumbDrop> {
     for i in 0..n {
         let Some(seg) = crumbs.row_data(i) else { continue };
         let path = seg.path.to_string();
-        // 面包屑的命中有「实时光标 + 各段自己的几何」，这里不再需要矩形；
-        // 侧栏条目仍然自带矩形（见 `drag_sidebar_zones`）。
-        let rect = (0.0, 0.0, 0.0, 0.0);
         // 排除：此电脑（path 为空）、当前目录（最后一段）、UNC 主机段。
         let eligible = !path.is_empty()
             && i + 1 != n
             && !is_unc_host(&path)
             && current.as_deref() != Some(std::path::Path::new(&path));
         out.push(CrumbDrop {
-            rect,
             target: eligible.then(|| std::path::PathBuf::from(&path)),
             id: None,
             recycle: false,
@@ -11518,38 +11512,81 @@ fn sidebar_id_to_dir(app: &App, id: &str) -> Option<std::path::PathBuf> {
     Some(dir)
 }
 
-/// 侧边栏可落点条目 + 几何（拖动前快照）。
+/// 侧边栏可落点条目（拖动前快照 id → 目标目录）。
+///
+/// 命中不在 Rust 这边按矩形算：收起/展开后 OLE 模态循环里读到的矩形可能是
+/// 旧布局的，首次拖拽会整批落空。现在由 Slint 按实时光标回报命中的 id，
+/// 这里只提供 id → 目标目录的映射。
 #[cfg(windows)]
 fn drag_sidebar_zones(app: &App) -> Vec<CrumbDrop> {
     let items = app.ui.get_sidebar_items();
     let n = items.row_count();
-    let rects = app.sidebar_rects.borrow();
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let Some(item) = items.row_data(i) else { continue };
         let id = item.id.to_string();
         // 回收站不是目录，但可以当落点：拖上去松手 = 删除到回收站。
         if id == "quick:recycle" {
-            if let Some(rect) = rects.get(&id).copied() {
-                out.push(CrumbDrop {
-                    rect,
-                    target: None,
-                    id: Some(id.clone()),
-                    recycle: true,
-                });
-            }
+            out.push(CrumbDrop {
+                target: None,
+                id: Some(id),
+                recycle: true,
+            });
             continue;
         }
         let Some(target) = sidebar_id_to_dir(app, &id) else { continue };
-        let Some(rect) = rects.get(&id).copied() else { continue };
         out.push(CrumbDrop {
-            rect,
             target: Some(target),
-            id: Some(id.clone()),
+            id: Some(id),
             recycle: false,
         });
     }
     out
+}
+
+/// 标签页可落点条目（顶栏 / 侧栏竖排共用同一份，Slint 侧按当前模式命中）。
+///
+/// 命中在 Slint 里按实时光标算，所以这里不需要矩形；只快照每个标签的目标
+/// 目录。分屏标签取**当前聚焦的那一栏**（和标签标题同源），不是左栏。
+///
+/// 回收站标签和侧栏的回收站条目走同一条路：`recycle = true`、无目录，
+/// 落下 = 删除到回收站（由 `apply_zone_drop` 处理）。
+///
+/// 不作为落点、悬停时直接写「没有可放置的位置」的情况：
+/// - 当前标签（原地放下没意义）；
+/// - 此电脑（`path == None`，含全局搜索那种共用空路径的状态）；
+/// - 搜索态（`filter` 非空，结果列表没有单一落点目录）。
+#[cfg(windows)]
+fn drag_tabs(app: &App) -> Vec<CrumbDrop> {
+    let current = app.state.active().active().path.clone();
+    let recycle = crate::fs::drives::recycle_virtual_path();
+    app.state
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(i, tab)| {
+            // 分屏时只认聚焦分屏：和 `TabState::title()` / 标签角标同一套口径。
+            let pane = tab.active();
+            let dir = pane.path.clone();
+            if dir.as_deref() == Some(recycle.as_path()) {
+                return CrumbDrop {
+                    target: None,
+                    id: None,
+                    recycle: true,
+                };
+            }
+            let eligible = i != app.state.active_tab
+                && dir.is_some()
+                && pane.filter.trim().is_empty()
+                && dir.as_ref().is_some_and(|p| !is_unc_host(&p.to_string_lossy()))
+                && current.as_deref() != dir.as_deref();
+            CrumbDrop {
+                target: if eligible { dir } else { None },
+                id: None,
+                recycle: false,
+            }
+        })
+        .collect()
 }
 
 /// 深搜批次去重：同一个路径只留一条。
@@ -11619,7 +11656,9 @@ fn drop_into_crumb(app: &mut App, paths: &[std::path::PathBuf], target: &std::pa
         app.set_status_job(app.tr("禁止移动自己"));
         return;
     }
-    let pane = app.state.active().active_pane;
+    // 揭示（选中 + 滚进视野）要记在「显示目标目录的那一栏」上：落到别的标签、
+    // 或面包屑跳到当前没在看的目录时，那里没有一栏能显示新文件，就不排揭示。
+    let pane = app.pane_showing_dir(target);
     app.expect_new_entries(paths, target, pane);
     let sources = paths.to_vec();
     let dest_dir = target.to_path_buf();
@@ -15164,8 +15203,11 @@ impl App {
     ///
     /// `sidebar_rects` 是 Slint 上报的行矩形副本，对应的是**上一套**行高与位置：
     /// 收起态驱动器行 48→34、展开的「标签页」整块高度随标签数变化，改宽度则全部
-    /// x/width 都变。不清掉的话，松开后第一帧的拖动落点会按旧矩形算到邻行上。
-    /// 清空后由 `row-geom` 的变化重新上报，通常同一帧内补齐。
+    /// x/width 都变。不清掉的话，松开后第一帧的**侧栏行拖动排序**落点会按旧矩形
+    /// 算到邻行上。清空后由 `row-geom` 的变化重新上报，通常同一帧内补齐。
+    ///
+    /// 注意：文件拖拽的落点判定**不读**这份副本（命中在 Slint 侧按实时光标算，
+    /// 见 `sidebar_hit_live`），所以这里只影响行拖动排序，不用再为拖拽前补报。
     fn invalidate_sidebar_geom(&self) {
         self.sidebar_rects.borrow_mut().clear();
     }
@@ -15540,9 +15582,22 @@ impl App {
 
     /// 预测复制/移动完成后在目标目录里出现的新路径，让列表把它们滚进可视区。
     /// Shell 的同名冲突可能改名，预测不准时列举结果里找不到 → 不会滚动，不会误滚。
-    fn expect_new_entries(&mut self, sources: &[PathBuf], dest_dir: &Path, pane: usize) {
+    /// `pane` = 会显示 `dest_dir` 的那一栏；`None` 表示这个目录当前没有任何一栏
+    /// 在显示（拖到别的标签、或面包屑跳到别处）。
+    fn expect_new_entries(&mut self, sources: &[PathBuf], dest_dir: &Path, pane: Option<usize>) {
         // 揭示只在**这个面板**的列举结果上生效：跨分屏拖放时目标栏不是聚焦栏，
         // 而揭示的消费条件以前写死成“聚焦栏”，于是新文件既不滚进视野也不选中。
+        //
+        // `None` 时**什么都不记**：以前一律写聚焦栏，落到另一个标签 / 别的目录时
+        // 这份「待选中」会挂到一个根本不显示该目录的面板上 —— 目标标签不会选中
+        // 新文件，而且等用户哪天走进那个目录时会被莫名其妙地选中 + 滚动。
+        let Some(pane) = pane else {
+            crate::logv!(
+                "[reveal] 目标目录不在当前标签的任何一栏：不排揭示 dir={:?}",
+                dest_dir
+            );
+            return;
+        };
         self.reveal_pane = Some(pane);
         self.scroll_to_paths = sources
             .iter()
@@ -15550,6 +15605,15 @@ impl App {
             .collect();
         // 粘贴/移动/还原完成后选中新条目（与资源管理器一致）。
         self.scroll_select = !self.scroll_to_paths.is_empty();
+    }
+
+    /// 当前标签里哪一栏正显示这个目录（`None` = 没有一栏在显示）。
+    fn pane_showing_dir(&self, dir: &Path) -> Option<usize> {
+        self.state
+            .active()
+            .panes
+            .iter()
+            .position(|p| p.path.as_deref() == Some(dir))
     }
 
     /// 暂存盘内容复制/移动到当前目录。
@@ -15584,7 +15648,7 @@ impl App {
 
         let sources: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
         let pane = self.state.active().active_pane;
-        self.expect_new_entries(&sources, &dest, pane);
+        self.expect_new_entries(&sources, &dest, Some(pane));
         let kind = if is_move {
             JobKind::Move {
                 sources,
@@ -16880,7 +16944,7 @@ impl App {
         self.state.clipboard_paths = paths.clone();
         self.state.clipboard_operation = if is_move { "move".into() } else { "copy".into() };
         let pane = self.state.active().active_pane;
-        self.expect_new_entries(&paths, &dest, pane);
+        self.expect_new_entries(&paths, &dest, Some(pane));
         let kind = if is_move {
             JobKind::Move {
                 sources: paths,
@@ -17694,6 +17758,9 @@ struct RubberGeom {
     cell_h: f32,
     /// 图标网格均分后的间隙（与 file_list.slint 的 grid-gap 同源）。
     grid_gap: f32,
+    /// 详情 / 单列视图行的右边界（与 file_list.slint 的 `row-end` 同源）。
+    /// 右侧是为框选留的空白，不属于任何行；不能再用「横向全宽」。
+    row_end: f32,
 }
 
 impl RubberGeom {
@@ -17726,6 +17793,11 @@ impl RubberGeom {
             } else {
                 ui.get_grid_gap_out() as f32
             },
+            row_end: if right {
+                ui.get_row_end_out_right() as f32
+            } else {
+                ui.get_row_end_out() as f32
+            },
         }
     }
 
@@ -17743,8 +17815,15 @@ impl RubberGeom {
                 self.cell_h - 8.0,
             )
         } else {
-            // 列表视图横向全宽
-            (0.0, di as f32 * self.row_h, 5000.0, self.row_h)
+            // 详情 / 单列视图：行只铺到列宽右边界，右侧留白是给框选的空白，
+            // 不属于任何行。以前写死 5000px「横向全宽」，导致那片空白里的
+            // 单击 / 双击 / 拖放都被记成压在这某一行上。
+            (
+                0.0,
+                di as f32 * self.row_h,
+                self.row_end.max(1.0),
+                self.row_h,
+            )
         }
     }
 }
@@ -18506,12 +18585,10 @@ impl App {
                 }
                 snap
             };
-            // 先主动问一次几何：面包屑段 / 侧栏行收到令牌会同步重报当前坐标，
-            // 避免用到「上一次布局 / 上一次横滚」留下的旧矩形（新建、关闭标签
-            // 之后最容易踩到，表现为可落点区域整体偏移）。
-            let q = self.ui.get_drop_geom_query();
-            self.ui.set_drop_geom_query(q.wrapping_add(1));
-            // 落点优先级：面包屑 → 侧栏条目 → 文件行。前两者的几何只能在这里快照。
+            // 落点优先级：面包屑 → 侧栏条目 → 标签页 → 文件行。四块的命中都在
+            // Slint 侧按实时光标算（OLE 模态循环里 Rust 的矩形快照会停在收起/展开
+            // 前的旧布局，那正是「首次拖拽整批落空」的老坑），这里只快照
+            // id → 目标目录。
             let mut crumbs = drag_crumbs(self);
             let crumb_count = crumbs.len();
             logv!(
@@ -18526,6 +18603,8 @@ impl App {
                     .collect::<Vec<_>>()
             );
             crumbs.extend(drag_sidebar_zones(self));
+            let tab_start = crumbs.len();
+            crumbs.extend(drag_tabs(self));
 
             let pending = PendingDrag {
                 ui: self.ui.as_weak(),
@@ -18537,6 +18616,7 @@ impl App {
                 paths,
                 crumbs,
                 crumb_count,
+                tab_start,
                 pane_dirs,
                 pane_rows,
                 verb_copy: self.tr("复制").to_string(),
@@ -18588,6 +18668,7 @@ impl App {
         paths: &[PathBuf],
         crumbs: &[CrumbDrop],
         last_crumb: i32,
+        blocked_zone: bool,
         launch: Option<&std::path::Path>,
         from_recycle: bool,
     ) {
@@ -18619,6 +18700,14 @@ impl App {
                 let target = zone.target.clone();
                 self.apply_zone_drop(paths, recycle, target);
             }
+        }
+
+        // 停在「此电脑 / 搜索态」标签上松手：那里没有落点，什么都不会发生。
+        // 反馈回调里卡片已经写了同一句，这里在状态栏再说一次 —— 否则用户只会
+        // 觉得「拖了半天没反应」。（外部拖入那条路在 `process_dropped_paths`
+        // 里已经写过，两边文案一致。）
+        if blocked_zone && last_crumb < 0 && crate::sys::dnd::drag_released() {
+            self.set_status_job(self.tr("没有可放置的位置"));
         }
 
         // 回收站条目拖出时 Shell 的数据对象里也可能没有 CF_HDROP，winit 于是送不来
@@ -18741,18 +18830,17 @@ impl App {
         #[cfg(not(windows))]
         let drop_at: Option<(f32, f32)> = None;
 
-        // 0. 面包屑 / 侧栏条目 / 回收站优先：这三块不是文件行，按行算出来的目标
-        //    会退化成「当前目录」，是错的。外部拖入（从资源管理器拖到面包屑）也走
-        //    这里，所以两边行为一致。
+        // 0. 面包屑 / 侧栏条目 / 标签页 / 回收站优先：这几块不是文件行，按行算出来
+        //    的目标会退化成「当前目录」，是错的。外部拖入（从资源管理器拖到面包屑 /
+        //    标签）也走这里，所以两边行为一致。优先级与拖拽反馈完全一致。
         #[cfg(windows)]
         {
-            let q = self.ui.get_drop_geom_query();
-            self.ui.set_drop_geom_query(q.wrapping_add(1));
             let mut zones = drag_crumbs(self);
             let crumb_count = zones.len();
             zones.extend(drag_sidebar_zones(self));
-            // 面包屑用实时光标判定（各段自己算，见 `crumb_hit_live`）；侧栏条目
-            // 没有这个问题，仍按矩形快照查。
+            let tab_start = zones.len();
+            zones.extend(drag_tabs(self));
+            // 四块的命中都在 Slint 侧按实时光标算，`crumb_hit_live` 负责写入光标。
             let live = drop_at.map(|(x, y)| crumb_hit_live(&self.ui, x, y)).unwrap_or(-1);
             // 只认「能落」的段：此电脑段、当前目录段既不高亮也不落点。
             let live_ok = live >= 0
@@ -18762,15 +18850,27 @@ impl App {
                     .is_some_and(|c| c.target.is_some() || c.recycle);
             let hit_index = if live_ok {
                 live
-            } else {
-                let side = drop_at
-                    .map(|(x, y)| zone_hit(&zones[crumb_count..], x, y))
-                    .unwrap_or(-1);
+            } else if drop_at.is_some() {
+                let side = sidebar_hit_live(&self.ui, &zones[crumb_count..tab_start]);
                 if side >= 0 {
                     crumb_count as i32 + side
                 } else {
-                    -1
+                    // 此电脑 / 搜索态的标签没有可落点目录：明确当成「没有可放置的
+                    // 位置」，不能退化成文件行的「当前目录」（那会把文件搬到一个
+                    // 用户没选的地方）。
+                    let tab_hit = self.ui.invoke_get_tab_drop_hit();
+                    let tab_at = tab_start + tab_hit.max(0) as usize;
+                    let tab_ok = tab_hit >= 0
+                        && tab_at < zones.len()
+                        && (zones[tab_at].target.is_some() || zones[tab_at].recycle);
+                    if tab_hit >= 0 && !tab_ok {
+                        self.set_status_job(self.tr("没有可放置的位置"));
+                        return;
+                    }
+                    if tab_ok { tab_at as i32 } else { -1 }
                 }
+            } else {
+                -1
             };
             if hit_index >= 0 {
                 let zone = &zones[hit_index as usize];
@@ -18982,7 +19082,7 @@ impl App {
 
         // 预测粘贴后的新路径，供列举就位后滚进可视区（预测不准也不会误滚）。
         // 拖放的目标栏由光标位置决定（见上面的 target_pane），揭示必须跟着它。
-        self.expect_new_entries(&paths, &target_dir, target_pane);
+        self.expect_new_entries(&paths, &target_dir, Some(target_pane));
         let kind = if is_move {
             JobKind::Move { sources: paths, dest_dir: target_dir }
         } else {
@@ -20960,9 +21060,11 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
             // 侧栏几何只借用独立容器，不碰 App 的 RefCell。
             let sidebar_rects = app_rc.borrow().sidebar_rects.clone();
             upgrade().on_sidebar_rect(move |id, x, y, w, h| {
-                sidebar_rects
-                    .borrow_mut()
-                    .insert(id.to_string(), (x, y, w, h));
+                // `sidebar_row_metrics`（侧栏行拖动排序）可能正持有共享借用：
+                // 借不到就跳过这一次，下一次 geom-epoch 变化还会重报，不 panic。
+                if let Ok(mut rects) = sidebar_rects.try_borrow_mut() {
+                    rects.insert(id.to_string(), (x, y, w, h));
+                }
             });
         }
 
@@ -22449,8 +22551,10 @@ struct PendingDrag {
     hwnd: isize,
     first_path: PathBuf,
     crumbs: Vec<CrumbDrop>,
-    /// `crumbs` 里前多少条是面包屑段（其余是侧栏条目）。
+    /// `crumbs` 的布局：[0, crumb_count) 面包屑，[crumb_count, tab_start) 侧栏，
+    /// [tab_start, len) 标签页。收尾时按 `last_crumb` 直接取这一份快照。
     crumb_count: usize,
+    tab_start: usize,
     pane_dirs: [Option<PathBuf>; 2],
     pane_rows: [Vec<(bool, PathBuf)>; 2],
     /// 动词（复制 / 移动 / 删除）：卡片上单独上色。
@@ -22537,6 +22641,9 @@ fn run_pending_drag() {
         pending.crumbs.len()
     );
     let last_crumb = std::rc::Rc::new(std::cell::Cell::new(-1));
+    // 最后一次反馈是否停在「不可落点的标签」上（此电脑 / 搜索态）：松手时据此
+    // 给一句状态文案，否则内部拖拽在这种标签上就是静默什么都不发生。
+    let blocked_zone = std::rc::Rc::new(std::cell::Cell::new(false));
     let fb_count = std::rc::Rc::new(std::cell::Cell::new(0u32));
     // 最后一次反馈算出来的落点：拖拽结束时有这一行，才知道「停在哪个文件夹上」。
     let last_hover = std::rc::Rc::new(std::cell::Cell::new(-1i32));
@@ -22549,6 +22656,7 @@ fn run_pending_drag() {
         let ui_weak = pending.ui.clone();
         let crumbs = pending.crumbs.clone();
         let crumb_count = pending.crumb_count;
+        let tab_start = pending.tab_start;
         let first_path = pending.first_path.clone();
         let drag_srcs = pending.paths.clone();
         let pane_dirs = pending.pane_dirs.clone();
@@ -22570,6 +22678,7 @@ fn run_pending_drag() {
         let scale = pending.scale;
         let hwnd = pending.hwnd;
         let last_crumb = last_crumb.clone();
+        let blocked_zone = blocked_zone.clone();
         let fb_count = fb_count.clone();
         let last_hover = last_hover.clone();
         let last_target = last_target.clone();
@@ -22596,11 +22705,14 @@ fn run_pending_drag() {
                 ui.set_file_drop_hover_index(-1);
                 ui.set_file_drop_hover_index_right(-1);
                 ui.set_crumb_drop_index(-1);
+                ui.set_tab_drop_index(-1);
                 ui.set_drop_cursor_x(-99999.0);
                 ui.set_drop_cursor_y(-99999.0);
                 ui.set_sidebar_drop_id("".into());
+                ui.set_sidebar_drop_hit_live("".into());
                 ui.set_drop_card_visible(false);
                 last_crumb.set(-1);
+                blocked_zone.set(false);
                 last_hover.set(-1);
                 *last_target.borrow_mut() = None;
                 *last_launch.borrow_mut() = None;
@@ -22614,52 +22726,68 @@ fn run_pending_drag() {
                 return;
             }
 
-            // 0. 面包屑 / 侧栏条目优先：命中就不高亮文件行。
-            //    面包屑用实时光标判定（各段自己算），侧栏仍用矩形快照。
+            // 0. 面包屑 / 侧栏条目 / 标签页优先：命中就不高亮文件行。
+            //    三块全部在 Slint 侧按实时光标判定，不用 Rust 的矩形快照
+            //    （收起/展开后快照会停在旧布局，首次拖拽整批落空）。
             let live = crumb_hit_live(&ui, lx, ly);
             let live_ok = live >= 0
                 && (live as usize) < crumb_count
                 && crumbs
                     .get(live as usize)
                     .is_some_and(|c| c.target.is_some() || c.recycle);
-            let crumb = if live_ok {
+            let mut crumb = if live_ok {
                 live
             } else {
-                let side = zone_hit(&crumbs[crumb_count..], lx, ly);
+                let side = sidebar_hit_live(&ui, &crumbs[crumb_count..tab_start]);
                 if side >= 0 {
                     crumb_count as i32 + side
                 } else {
                     -1
                 }
             };
-            if crumb != last_crumb.get() {
-                logv!(
-                    "[dragfb] 落点命中 i={} lx={:.0} ly={:.0}{}",
-                    crumb,
-                    lx,
-                    ly,
-                    crumbs
-                        .get(crumb.max(0) as usize)
-                        .filter(|c| crumb >= 0 && (c.target.is_some() || c.recycle))
-                        .map(|c| match &c.target {
-                            Some(p) => format!(" → {}", p.display()),
-                            None => " → 回收站".to_string(),
-                        })
-                        .unwrap_or_default()
-                );
+            // 标签条：顶栏 / 垂直标签页由 Slint 按当前模式回报同一个下标。
+            // 此电脑 / 搜索态的标签没有可落点目录：记成 blocked，明确写「没有可
+            // 放置的位置」，不能退化成文件行的「当前目录」那样误判成可落点。
+            let tab_hit = ui.invoke_get_tab_drop_hit();
+            let tab_at = tab_start + tab_hit.max(0) as usize;
+            let tab_blocked = tab_hit >= 0
+                && (tab_at >= crumbs.len()
+                    || !(crumbs[tab_at].target.is_some() || crumbs[tab_at].recycle));
+            blocked_zone.set(tab_blocked);
+            if crumb < 0 && tab_hit >= 0 && !tab_blocked {
+                crumb = tab_at as i32;
             }
+            // 落点变化才记一行（含文件行之间的移动）：`probe-sidebar-drag.ps1`
+            // 就是按这一行判 PASS/FAIL 的 —— 带上 zone 才能区分面包屑 / 侧栏 / 标签，
+            // 带上 target 才能区分「命中但不可落」。目标要等下面算完才有，先记标志。
+            let hit_moved = crumb != last_crumb.get();
             last_crumb.set(crumb);
 
-            // 面包屑段与侧栏条目各自有自己的高亮属性。
+            // 面包屑段 / 侧栏条目 / 标签各有自己的高亮属性。三个区间互斥：
+            // [0, crumb_count) 面包屑 / [crumb_count, tab_start) 侧栏 /
+            // [tab_start, len) 标签。先挡掉 -1 再比区间，不靠 `as usize` 回绕兜底。
             let crumb_index = if crumb >= 0 && (crumb as usize) < crumb_count {
                 crumb
             } else {
                 -1
             };
-            let sidebar_id = if crumb >= 0 && (crumb as usize) >= crumb_count {
+            let sidebar_id = if crumb >= 0
+                && (crumb as usize) >= crumb_count
+                && (crumb as usize) < tab_start
+            {
                 crumbs[crumb as usize].id.clone().unwrap_or_default()
             } else {
                 String::new()
+            };
+            let tab_index = if crumb >= 0 && (crumb as usize) >= tab_start {
+                crumb - tab_start as i32
+            } else if tab_blocked {
+                // 停在此电脑 / 搜索态的标签上：落点不存在，但虚线框还是要画——
+                // 「你正指着这一条」比什么都不画更容易理解，卡片里另写
+                // 「没有可放置的位置」。
+                tab_hit
+            } else {
+                -1
             };
 
             // `.lnk` 指向的文件夹（查缓存，不碰磁盘）。
@@ -22693,6 +22821,10 @@ fn run_pending_drag() {
             if crumb >= 0 {
                 target = crumbs[crumb as usize].target.clone();
                 to_recycle = crumbs[crumb as usize].recycle;
+            } else if tab_blocked {
+                // 悬停在此电脑 / 搜索态的标签上：保持无落点，不让下面的文件行
+                // 判定把「当前目录」当成目标（那样卡片会误导成可以移动）。
+                target = None;
             } else {
                 let res = ui.invoke_get_drop_target(lx, ly);
                 let (pane, idx) = if res.row_count() == 2 {
@@ -22844,9 +22976,43 @@ fn run_pending_drag() {
                     }
                 }
             };
+            // 落点变化才记一行（面包屑 / 侧栏 / 标签 / 文件行都算）：
+            // `docs/tools/probe-sidebar-drag.ps1` 靠这一行断言各类落点，
+            // 所以不能只看前 10 帧，也不能只盯 `crumb`（文件行之间移动时它是 -1）。
+            // 文件行之间移动时 `crumb` / `hover` 都不变，只有 target 在变
+            // （从「-」变成所在目录，或反过来），所以 target 也要比。
+            let target_moved = last_target.borrow().as_deref() != target.as_deref();
+            if hit_moved || hover_index != last_hover.get() || target_moved {
+                let zone = if crumb < 0 {
+                    "-"
+                } else if (crumb as usize) < crumb_count {
+                    "crumb"
+                } else if (crumb as usize) < tab_start {
+                    "sidebar"
+                } else {
+                    "tab"
+                };
+                let target_text = match (&target, to_recycle) {
+                    (_, true) => "回收站".to_string(),
+                    (Some(p), _) => p.display().to_string(),
+                    (None, _) => "-".to_string(),
+                };
+                logv!(
+                    "[dragfb] 落点 crumb={} zone={} hover={} hover_r={} recycle={} lx={:.0} ly={:.0} target={}",
+                    crumb,
+                    zone,
+                    hover_index,
+                    hover_index_right,
+                    to_recycle,
+                    lx,
+                    ly,
+                    target_text
+                );
+            }
             // 诊断：反馈回调真的被调到了吗、算出来的落点对不对（每条拖拽前 10 次）。
             ui.set_crumb_drop_index(crumb_index);
             ui.set_sidebar_drop_id(sidebar_id.as_str().into());
+            ui.set_tab_drop_index(tab_index);
 
             let n = fb_count.get() + 1;
             fb_count.set(n);
@@ -22919,6 +23085,7 @@ fn run_pending_drag() {
             &pending.paths,
             &pending.crumbs,
             last_crumb.get(),
+            blocked_zone.get(),
             launch.as_deref(),
             pending.drag_from_recycle,
         );
@@ -22961,9 +23128,11 @@ fn clear_drag_visuals(ui: &MainWindow) {
     ui.set_file_drop_hover_index(-1);
     ui.set_file_drop_hover_index_right(-1);
     ui.set_crumb_drop_index(-1);
+    ui.set_tab_drop_index(-1);
     ui.set_drop_cursor_x(-99999.0);
     ui.set_drop_cursor_y(-99999.0);
     ui.set_sidebar_drop_id("".into());
+    ui.set_sidebar_drop_hit_live("".into());
     ui.set_drop_card_visible(false);
     ui.window().request_redraw();
 }

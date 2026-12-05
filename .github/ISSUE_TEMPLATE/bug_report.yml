@@ -21,7 +21,7 @@ body:
         2. 打开分屏
         3. 右栏还在 D:\，但「路径」列是空的
     validations:
-      required: true
+      required: false
 
   - type: textarea
     id: expected

@@ -126,6 +126,16 @@ export component TabBar inherits Rectangle {
     /// 被拖标签的跟手位移（像素）。外层槽位格不动，只有里面的卡片滑。
     in property <length> drag-dx: 0px;
 
+    // ---- 文件拖拽落点（和标签重排是两回事，互不干扰）----
+    /// 光标命中哪个标签（-1 = 无）。由各标签行按实时光标写入，Rust 直接读。
+    in-out property <int> tab-drop-hit: -1;
+    /// Rust 下发的要高亮的标签下标（-1 = 无），画虚线框用。
+    in property <int> drop-highlight-index: -1;
+    /// 拖拽时的窗口逻辑光标（和面包屑共用同一份，判定也在 Slint 侧做）。
+    in property <length> drop-cursor-x: -99999px;
+    in property <length> drop-cursor-y: -99999px;
+    // 模式切换时残留命中的清理在 MainWindow 的 `changed vertical-tabs` 里统一做。
+
     /// 设置页是否打开（覆盖式页面，不占标签页）：齿轮按钮跟着用主题色高亮。
     in-out property <bool> settings-open: false;
     /// 垂直标签页：标签条整体不渲染（标签改到侧栏里，见 sidebar.slint）。
@@ -318,13 +328,40 @@ export component TabBar inherits Rectangle {
                     height: Theme.dark ? 28px : 34px;
                     spacing: 3px;
 
-                    for tab[i] in root.tabs : Rectangle {
+                    for tab[i] in root.tabs : tab-slot := Rectangle {
                         width: 150px;
                         horizontal-stretch: 0;
                         height: Theme.dark ? 28px : 34px;
                         background: transparent;
                         // 被拖起的标签抬到最上层，直接盖过正在让位的邻居。
                         z: root.drag-index == i ? 20 : 0;
+
+                        // 文件拖拽落点：和面包屑一样按实时光标在 Slint 侧算。
+                        // 不用 Rust 快照矩形的理由同侧栏：OLE 模态循环里布局可能
+                        // 还没结算，快照到的是上一套坐标。
+                        //
+                        // 必须再约束在 `tabs-flick` 的可视矩形内：标签条可横滚且带裁剪，
+                        // 而 `absolute-position` 不受祖先裁剪影响，滚出视口的标签仍报它
+                        // 「本该在」的坐标。不加这一层，光标压在「新建」按钮或右侧拖窗口
+                        // 的空白上时会虚拟命中一个看不见的标签 —— 松手就把文件搬进去。
+                        private property <bool> cursor-inside: !root.vertical-tabs
+                            && root.drop-cursor-x >= tabs-flick.absolute-position.x
+                            && root.drop-cursor-x <= tabs-flick.absolute-position.x + tabs-flick.width
+                            && root.drop-cursor-y >= tabs-flick.absolute-position.y
+                            && root.drop-cursor-y <= tabs-flick.absolute-position.y + tabs-flick.height
+                            && root.drop-cursor-x >= tab-slot.absolute-position.x
+                            && root.drop-cursor-x <= tab-slot.absolute-position.x + tab-slot.width
+                            && root.drop-cursor-y >= tab-slot.absolute-position.y
+                            && root.drop-cursor-y <= tab-slot.absolute-position.y + tab-slot.height;
+                        changed cursor-inside => {
+                            if (cursor-inside) { root.tab-drop-hit = i; }
+                            else if (root.tab-drop-hit == i) { root.tab-drop-hit = -1; }
+                        }
+                        // 建槽时补一次：标签条可能在拖拽途中重建，而 `changed`
+                        // 不为初始值触发（否则光标压着的那一条会漏报命中）。
+                        init => {
+                            if (cursor-inside) { root.tab-drop-hit = i; }
+                        }
 
                         // 关键：外层槽位格与 TouchArea 永远不动，只有里面的视觉卡片
                         // 在滑。否则卡片一动，TouchArea 的 mouse-x 会反向跳变，
@@ -467,6 +504,22 @@ export component TabBar inherits Rectangle {
                                         icon-color: (root.drag-index < 0 && close-ta.has-hover) ? #FFFFFF : Theme.text-secondary;
                                     }
                                 }
+                            }
+
+                            // 拖拽落点虚线框：和侧栏条目 / 面包屑 / 文件行同一套样式。
+                            if (root.drop-highlight-index == i && root.drag-index < 0) : Path {
+                                x: 1px;
+                                y: 1px;
+                                width: parent.width - 2px;
+                                height: parent.height - 2px;
+                                stroke: Theme.accent;
+                                stroke-width: 1px;
+                                stroke-dash-array: [4px, 3px];
+                                MoveTo { x: 0; y: 0; }
+                                LineTo { x: parent.width / 1px; y: 0; }
+                                LineTo { x: parent.width / 1px; y: parent.height / 1px; }
+                                LineTo { x: 0; y: parent.height / 1px; }
+                                LineTo { x: 0; y: 0; }
                             }
                             }
 

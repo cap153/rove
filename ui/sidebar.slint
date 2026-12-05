@@ -144,6 +144,16 @@ export component Sidebar inherits Rectangle {
     }
     /// 纵向跟手位移（像素）。顶栏那是横向的同名属性，语义一致、轴向不同。
     in property <length> tab-drag-dy: 0px;
+    // ---- 文件拖拽落点（垂直标签页）----
+    /// 光标命中哪个标签（-1 = 无），由各行按实时光标写入。
+    in-out property <int> tab-drop-hit: -1;
+    /// Rust 下发的要高亮标签下标（-1 = 无），画虚线框用。
+    in property <int> drop-highlight-index: -1;
+    /// 拖拽时的窗口逻辑光标（和面包屑共用同一份）。
+    in property <length> drop-cursor-x: -99999px;
+    in property <length> drop-cursor-y: -99999px;
+    // 模式切换时残留命中的清理在 MainWindow 的 `changed vertical-tabs` 里统一做
+    // （本组件被销毁时自己的 changed 不一定跑得到）。
     callback sidebar_tab_activated(id: int);
     callback sidebar_tab_closed(id: int);
     callback sidebar_tab_context_requested(id: int);
@@ -152,7 +162,8 @@ export component Sidebar inherits Rectangle {
     callback sidebar_tab_drag(index: int, phase: int, y: length);
 
     callback item_activated(id: string);
-    /// 条目行的窗口逻辑几何（拖动落点判定用）。
+    /// 条目行的窗口逻辑几何。**只服务侧栏行拖动排序**（Rust 的 `sidebar_row_metrics`
+    /// 用它算落点槽位和指示线）；文件拖拽的落点命中不走这条，见 `sidebar-drop-hit`。
     /// Slint 的 public function 访问不到 `for` 里的元素 id，只能由行自己上报。
     callback sidebar_rect(id: string, x: length, y: length, w: length, h: length);
 
@@ -160,11 +171,8 @@ export component Sidebar inherits Rectangle {
     /// 重新求值，重排/展开/滚动后各行仍上报旧坐标；这里用一个显式自增属性做
     /// 触发器，变化后每行的 `row-geom` 必然重算并重发一次。
     in-out property <int> geom-epoch: 0;
-    /// 外部（Rust）请求重报几何：收到新值就让 `geom-epoch` 自增一次。
-    in-out property <int> query-push: 0;
     private property <bool> geom-republish: true;
     changed items => { root.geom-republish = true; }
-    changed query-push => { root.geom-epoch += 1; }
     changed width => { root.geom-republish = true; }
     changed height => { root.geom-republish = true; }
     // 0ms：等当前这批布局结算完再自增，拿到的是新坐标。
@@ -199,6 +207,10 @@ export component Sidebar inherits Rectangle {
     /// 拖拽悬停到哪一行（item.id；空 = 没有）。落点高亮由 Slint 画：
     /// GDI 那套在 Skia/Direct3D 12 下会被交换链盖掉。
     in property <string> drop-highlight-id: "";
+    /// 文件拖拽实时命中：光标压在哪个条目上（空 = 没有）。
+    /// 和面包屑 / 标签一样在 Slint 侧判定：OLE 模态循环里 Rust 那份矩形快照
+    /// 可能还是收起/展开前的旧坐标（首次拖拽全部落点失效就是这么来的）。
+    in-out property <string> sidebar-drop-hit: "";
     /// 「添加到暂存盘」动作被关掉时，临时暂存盘整块不渲染（Rust 下发）。
     in property <bool> staging-visible: true;
     callback staging_item_removed(index: int);
@@ -292,6 +304,36 @@ export component Sidebar inherits Rectangle {
                             root.sidebar_rect(item.id, item-ta.absolute-position.x,
                                               item-ta.absolute-position.y,
                                               item-ta.width, item-ta.height);
+                        }
+
+                        // 文件拖拽落点：实时光标 + 实时几何，不走 Rust 快照。
+                        //
+                        // 必须再约束在 `flick` 的可视矩形内：`absolute-position` 不受
+                        // 祖先裁剪影响，滚出视口的行仍报它「本该在」的坐标。不加这一层，
+                        // 光标压在底部暂存托盘上时会虚拟命中一行早就滚走的条目。
+                        private property <bool> drop-cursor-inside:
+                            root.drop-cursor-x >= flick.absolute-position.x
+                            && root.drop-cursor-x <= flick.absolute-position.x + flick.width
+                            && root.drop-cursor-y >= flick.absolute-position.y
+                            && root.drop-cursor-y <= flick.absolute-position.y + flick.height
+                            && root.drop-cursor-x >= item-ta.absolute-position.x
+                            && root.drop-cursor-x <= item-ta.absolute-position.x + item-ta.width
+                            && root.drop-cursor-y >= item-ta.absolute-position.y
+                            && root.drop-cursor-y <= item-ta.absolute-position.y + item-ta.height;
+                        changed drop-cursor-inside => {
+                            if (drop-cursor-inside) {
+                                root.sidebar-drop-hit = item.id;
+                            } else if (root.sidebar-drop-hit == item.id) {
+                                root.sidebar-drop-hit = "";
+                            }
+                        }
+                        // 这一行可能是在拖拽途中（模型重建）才建出来的：`changed`
+                        // 不会为初始值触发，光标已经压在上面也就不会上报命中。
+                        // 建行时补一次，免得松手退化成「没有可放置的位置」。
+                        init => {
+                            if (drop-cursor-inside) {
+                                root.sidebar-drop-hit = item.id;
+                            }
                         }
 
                         private property <bool> dragging: root.drag-row == i;
@@ -462,12 +504,34 @@ export component Sidebar inherits Rectangle {
                                 }
                             }
 
-                            for tab[ti] in root.tabs : Rectangle {
+                            for tab[ti] in root.tabs : tab-slot := Rectangle {
                                 width: parent.width;
                                 height: 34px;
                                 background: transparent;
                                 // 被拖起的标签抬到最上层，直接盖过正在让位的邻居。
                                 z: root.tab-drag-index == ti ? 20 : 0;
+
+                                // 文件拖拽落点：实时光标判定，避开「收起/展开后第一帧
+                                // 矩形还是旧的」那类问题（面包屑用的也是这套）。
+                                // 同时约束在 `flick` 视口内：滚出侧栏可视区的标签不能被
+                                // 暂存托盘上的光标虚拟命中。
+                                private property <bool> cursor-inside: root.vertical-tabs
+                                    && root.drop-cursor-x >= flick.absolute-position.x
+                                    && root.drop-cursor-x <= flick.absolute-position.x + flick.width
+                                    && root.drop-cursor-y >= flick.absolute-position.y
+                                    && root.drop-cursor-y <= flick.absolute-position.y + flick.height
+                                    && root.drop-cursor-x >= tab-slot.absolute-position.x
+                                    && root.drop-cursor-x <= tab-slot.absolute-position.x + tab-slot.width
+                                    && root.drop-cursor-y >= tab-slot.absolute-position.y
+                                    && root.drop-cursor-y <= tab-slot.absolute-position.y + tab-slot.height;
+                                changed cursor-inside => {
+                                    if (cursor-inside) { root.tab-drop-hit = ti; }
+                                    else if (root.tab-drop-hit == ti) { root.tab-drop-hit = -1; }
+                                }
+                                // 同侧栏条目：建行时补一次命中（`changed` 不为初始值触发）。
+                                init => {
+                                    if (cursor-inside) { root.tab-drop-hit = ti; }
+                                }
 
                                 // 与顶栏标签条同一套：外层槽位格与 TouchArea 永远不动，
                                 // 只有里面的卡片在滑，否则 TouchArea 的 mouse-y 会反向跳变。
@@ -581,6 +645,22 @@ export component Sidebar inherits Rectangle {
                                             horizontal-stretch: 1;
                                         }
                                     }
+                                }
+
+                                // 拖拽落点虚线框：和顶栏标签 / 侧栏条目 / 文件行同款。
+                                if (root.drop-highlight-index == ti && root.tab-drag-index < 0) : Path {
+                                    x: 1px;
+                                    y: 1px;
+                                    width: parent.width - 2px;
+                                    height: parent.height - 2px;
+                                    stroke: Theme.accent;
+                                    stroke-width: 1px;
+                                    stroke-dash-array: [4px, 3px];
+                                    MoveTo { x: 0; y: 0; }
+                                    LineTo { x: parent.width / 1px; y: 0; }
+                                    LineTo { x: parent.width / 1px; y: parent.height / 1px; }
+                                    LineTo { x: 0; y: parent.height / 1px; }
+                                    LineTo { x: 0; y: 0; }
                                 }
 
                                 // 行的命中区：整行可点、可拖、滚轮可滚。
@@ -767,8 +847,26 @@ export component Sidebar inherits Rectangle {
                                 border-radius: Theme.dark ? 6px : 0px;
                                 background: (root.active-id == item.id)
                                     ? Theme.bg-selected
-                                    : (item-ta.has-hover ? Theme.bg-hover : transparent);
+                                    : ((root.drop-highlight-id != "" && item.id == root.drop-highlight-id)
+                                        ? Theme.bg-selected
+                                        : (item-ta.has-hover ? Theme.bg-hover : transparent));
                                 animate background { duration: 100ms; easing: ease-out; }
+
+                                // 收起态的可落点条目同样画虚线框（和展开态 / 文件行同款）。
+                                if (root.drop-highlight-id != "" && item.id == root.drop-highlight-id) : Path {
+                                    x: 1px;
+                                    y: 1px;
+                                    width: parent.width - 2px;
+                                    height: parent.height - 2px;
+                                    stroke: Theme.accent;
+                                    stroke-width: 1px;
+                                    stroke-dash-array: [4px, 3px];
+                                    MoveTo { x: 0; y: 0; }
+                                    LineTo { x: parent.width / 1px; y: 0; }
+                                    LineTo { x: parent.width / 1px; y: parent.height / 1px; }
+                                    LineTo { x: 0; y: parent.height / 1px; }
+                                    LineTo { x: 0; y: 0; }
+                                }
 
                                 if (root.active-id == item.id) : Rectangle {
                                     x: 0px;
