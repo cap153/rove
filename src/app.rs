@@ -10991,7 +10991,16 @@ mod name_w {
         /// GDI 量出来的值 × factor = 逻辑像素（同 `est_char_w` 的坐标系）。
         factor: f32,
         cache: HashMap<String, f32>,
+        /// 上一代缓存：`cache` 涨到上限时整代挪到这里，查不到再清。
+        ///
+        /// 不能像以前那样「超过上限就 `clear()`」：`C:\Windows\System32` 有
+        /// 四千多条，宽度缓存刚填到 4096 就被清空，于是**每次**算列宽都把所有
+        /// 名字重新量一遍 GDI（实测一次 6.7 秒的 CPU 里六成花在这上面）。
+        prev: HashMap<String, f32>,
     }
+
+    /// 一代缓存的容量上限（两代合起来最多两倍）。
+    const CAP: usize = 16384;
 
     /// 用给定 DC 量一段文字的步进宽度（设备像素，尚未除以 `SCALE`）。
     ///
@@ -11066,6 +11075,7 @@ mod name_w {
             font: font.0 as isize,
             factor,
             cache: HashMap::new(),
+            prev: HashMap::new(),
         })
     }
 
@@ -11087,6 +11097,11 @@ mod name_w {
             if let Some(w) = m.cache.get(name) {
                 return Some(*w);
             }
+            // 上一代里还有：挪回现役这代，省一次 GDI 测量（老目录来回翻很常见）。
+            if let Some(w) = m.prev.remove(name) {
+                m.cache.insert(name.to_string(), w);
+                return Some(w);
+            }
             let dc = HDC(m.dc as *mut core::ffi::c_void);
             let raw = unsafe { raw_extent(dc, name) } / SCALE;
             if raw <= 0.0 {
@@ -11097,9 +11112,10 @@ mod name_w {
                 return None;
             }
             let w = raw * m.factor;
-            // 缓存上限：来回翻目录也不会无限涨。
-            if m.cache.len() > 4096 {
-                m.cache.clear();
+            // 到上限就换代：旧一代整体让位（不在这里清空现役这代，否则刚量完的
+            // 名字下一轮又得重量一遍 —— 大目录里就是每帧几千次 GDI）。
+            if m.cache.len() >= CAP {
+                m.prev = std::mem::take(&mut m.cache);
             }
             m.cache.insert(name.to_string(), w);
             Some(w)
