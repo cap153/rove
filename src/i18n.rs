@@ -447,6 +447,12 @@ pub const ZH: &[&str] = &[
     "已复制 {} 项", // 429
     "垂直标签页", // 430
     "副本", // 431
+    "暂存盘为空",
+    "暂存盘里有整块磁盘：请先进入磁盘再添加具体内容",
+    "回收站里的条目不能这样搬动",
+    "禁止操作自己",
+    "整块磁盘、回收站条目和 Rove 自己不能加入暂存盘",
+    "这些条目已经在暂存盘里",
 ];
 
 pub const EN: &[&str] = &[
@@ -884,6 +890,12 @@ pub const EN: &[&str] = &[
     "Vertical tabs", // 430
     // 拖拽卡片上跟在动词后面的半句：「复制」+「副本」/「Copy」+「 here」。
     " here", // 431
+    "The staging tray is empty",
+    "The staging tray holds a whole drive: open the drive and add its contents instead",
+    "Recycle Bin items can't be moved this way",
+    "Rove can't operate on itself",
+    "A whole drive, Recycle Bin items and Rove itself can't be added to the staging tray",
+    "Those items are already in the staging tray",
 ];
 
 /// 把设置里的语言选项解析成实际使用的字典。

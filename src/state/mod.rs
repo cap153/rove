@@ -1185,36 +1185,101 @@ impl AppState {
         self.recent.truncate(12);
     }
 
+    /// 应用一次后台核对结果：把「明确已经不存在」的条目摘掉，顺手补上真假文件夹。
+    ///
+    /// 只认「查不到」（`alive == false`）：权限不足、网络暂时连不上都当还在，
+    /// 否则一个掉线的共享会让整盘暂存列表被清空。返回 (移除数, 改动数)。
+    pub fn apply_staging_probe(
+        &mut self,
+        rows: &[(PathBuf, bool, Option<bool>)],
+    ) -> (usize, usize) {
+        let mut removed = 0;
+        let mut fixed = 0;
+        for (path, alive, is_dir) in rows {
+            if !alive {
+                if let Some(i) = self.staging.iter().position(|s| &s.path == path) {
+                    self.staging.remove(i);
+                    removed += 1;
+                }
+                continue;
+            }
+            if let Some(dir) = is_dir {
+                if let Some(entry) = self.staging.iter_mut().find(|s| &s.path == path) {
+                    if entry.is_dir != *dir {
+                        entry.is_dir = *dir;
+                        fixed += 1;
+                    }
+                }
+            }
+        }
+        (removed, fixed)
+    }
+
     /// 添加到暂存盘（去重）。
+    ///
+    /// 这里**不 stat**：界面线程上碰一次 `metadata()`，碰上掉线的网络位置就能把窗口
+    /// 卡住几十秒。真假文件夹与「文件还在不在」交给后台核对
+    /// （`App::prune_staging_stale`），先按文件显示。
+    ///
+    /// 去重用 `same_path_loose`：Windows 路径不分大小写，`C:\Temp\a.txt` 和
+    /// `c:\temp\A.TXT` 是同一个文件，按字符串比会存成两条。
     pub fn stage_paths(&mut self, paths: &[PathBuf]) -> usize {
         let mut added = 0;
         for path in paths {
-            if self.staging.iter().any(|s| &s.path == path) {
+            if self
+                .staging
+                .iter()
+                .any(|s| crate::fs::dir::same_path_loose(&s.path, path))
+            {
                 continue;
             }
-            let is_dir = std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false);
             self.staging.push(StagingEntry {
                 path: path.clone(),
-                is_dir,
+                is_dir: false,
             });
             added += 1;
         }
         added
-    }
-
-    /// 暂存盘中仍在磁盘上存在的条目（不存在则视为已失效）。
-    pub fn staging_present(&self) -> Vec<StagingEntry> {
-        self.staging
-            .iter()
-            .filter(|s| s.path.exists())
-            .cloned()
-            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 暂存盘去重不分大小写：Windows 上多是同一个文件，按字符串比会存成两条。
+    #[test]
+    fn staging_dedupe_ignores_case() {
+        let mut st = AppState::new(Some(PathBuf::from(r"C:\work")), SortState::default());
+        assert_eq!(st.stage_paths(&[PathBuf::from(r"C:\Temp\a.txt")]), 1);
+        assert_eq!(
+            st.stage_paths(&[PathBuf::from(r"c:\temp\A.TXT")]),
+            0,
+            "同一个文件不该重复入列"
+        );
+        assert_eq!(st.staging.len(), 1);
+    }
+
+    /// 后台核对只摘「明确不存在」的条目，并且补上真假文件夹；
+    /// 说不清（网络抖动、权限不足）时必须原样保留。
+    #[test]
+    fn staging_probe_drops_only_missing_and_fixes_kind() {
+        let mut st = AppState::new(Some(PathBuf::from(r"C:\work")), SortState::default());
+        st.stage_paths(&[
+            PathBuf::from(r"C:\a"),
+            PathBuf::from(r"C:\b"),
+            PathBuf::from(r"C:\c"),
+        ]);
+        let rows = vec![
+            (PathBuf::from(r"C:\a"), true, Some(true)),   // 还在，其实是文件夹
+            (PathBuf::from(r"C:\b"), false, None),        // 明确没了
+            (PathBuf::from(r"C:\c"), true, None),         // 说不清：保留原样
+        ];
+        assert_eq!(st.apply_staging_probe(&rows), (1, 1));
+        assert_eq!(st.staging.len(), 2);
+        assert!(st.staging[0].is_dir, "文件夹标记要补上");
+        assert!(!st.staging[1].is_dir, "说不清的条目不许动");
+    }
 
     fn pane() -> PaneState {
         PaneState::new(Some(PathBuf::from("C:\\work")), SortState::default())

@@ -232,6 +232,10 @@ export global Theme {
     in-out property <color> divider: #E5E6E9;
 
     in-out property <color> accent: #0E8A4A;
+    /// 拖拽 / 框选时「指针靠近边缘就自动滚动」的两个数值：触发带厚度、每格步长。
+    /// 各处共用同一套，避免框选和拖拽手感不一致。
+    in-out property <length> edge-band: 26px;
+    in-out property <length> edge-step: 16px;
     in-out property <color> accent-hover: #0B7A41;
     in-out property <color> accent-text: #FFFFFF;
     in-out property <color> danger: #C42B1C;

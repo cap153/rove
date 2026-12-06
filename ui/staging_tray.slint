@@ -5,6 +5,37 @@ import { Theme, StagingItem, IconClose, IconBrushCleaning } from "common.slint";
 // 支持折叠（仅剩标题栏）、单项移除、全部清空。
 export component StagingTray inherits Rectangle {
     in-out property <[StagingItem]> items: [];
+    /// 拖拽文件时：指针（窗口坐标）落在暂存盘列表里就按边缘滚一格。
+    /// 返回 true = 真的滚了。
+    public function drag-scroll-tick(wx: length, wy: length) -> int {
+        if (!self.visible || !root.expanded || root.items.length == 0) {
+            return 0;
+        }
+        let vp = staging-flick.absolute-position;
+        if (wx < vp.x || wx > vp.x + staging-flick.width || wy < vp.y || wy > vp.y + staging-flick.height) {
+            return 0;
+        }
+        if (staging-flick.height < Theme.edge-band * 3) {
+            return 0;
+        }
+        let band = Theme.edge-band;
+        let step = Theme.edge-step;
+        let min-y = min(0px, staging-flick.height - staging-flick.content-height);
+        let from-top = wy - vp.y;
+        let from-bottom = vp.y + staging-flick.height - wy;
+        // 越靠里越慢：贴着边缘满速，到触发带内侧降为零。
+        let into = min(from-top, from-bottom);
+        let slow = step * (band - into) / band;
+        let want = from-top < band ? staging-flick.content-y + slow
+            : (from-bottom < band ? staging-flick.content-y - slow : staging-flick.content-y);
+        let next = max(min-y, min(0px, want));
+        if (next == staging-flick.content-y) {
+            return 0;
+        }
+        staging-flick.content-y = next;
+        return from-top < band ? 7 : 8;
+    }
+
     in-out property <bool> expanded: true;
 
     callback item_removed(index: int);
@@ -126,7 +157,10 @@ export component StagingTray inherits Rectangle {
             height: root.expanded ? root.list-h : 0px;
             clip: true;
 
-            if (root.expanded && root.items.length > 0) : Flickable {
+            // 用 visible 而不是 if：下面的自动滚动要读它的位置和内容高度，
+            // 而 if 子树里的 id 在外面看不见。
+            staging-flick := Flickable {
+                visible: root.expanded && root.items.length > 0;
                 x: 0px;
                 y: 0px;
                 width: parent.width;

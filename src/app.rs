@@ -31,7 +31,7 @@ use crate::fs::{
 use crate::ops::{
     self, clipboard, jobs::{JobKind, JobManager, JobSummary, status_text},
 };
-use crate::state::AppState;
+use crate::state::{AppState, StagingEntry};
 use crate::views::ViewPref;
 
 slint::include_modules!();
@@ -1068,6 +1068,23 @@ const COL_NAME_LEFT: f32 = 34.0;
 /// 虚拟化时左右各多渲染的像素，避免快速横向拖动时看到空白列。
 const COL_OVERSCAN_PX: f32 = 320.0;
 
+/// 暂存盘里这些条目能不能整批搬动：不能的话给出要显示的理由。
+///
+/// 拖放那边一直有「整块磁盘 / 操作自己」的守卫，暂存盘这边以前一条都没有：
+/// 一个 `D:\` 加进暂存盘再点「复制到此处」就是整盘复制。
+fn staging_block_reason(entries: &[StagingEntry]) -> Option<&'static str> {
+    if entries.iter().any(|e| is_drive_root(&e.path)) {
+        return Some("暂存盘里有整块磁盘：请先进入磁盘再添加具体内容");
+    }
+    if entries.iter().any(|e| is_recycle_entry_path(&e.path)) {
+        return Some("回收站里的条目不能这样搬动");
+    }
+    if entries.iter().any(|e| is_self_path(&e.path)) {
+        return Some("禁止操作自己");
+    }
+    None
+}
+
 fn is_drive_root(path: &std::path::Path) -> bool {
     path.parent().is_none() && path.as_os_str().to_string_lossy().len() <= 3
 }
@@ -1660,6 +1677,8 @@ pub struct App {
     shell_key_suppressed_logged: bool,
     /// 回收站下暂存盘点「移动」：等删除任务成功后才清空暂存盘。
     clear_staging_on_delete_success: bool,
+    /// 暂存盘后台核对的序号：过期结果按它丢弃。
+    staging_probe_gen: u64,
     /// 待滚到可视区的条目索引（由 scroll_to_path 解析而来，在 refresh_visible_rows 里消费）。
     scroll_to_index: Option<usize>,
     /// 上次重建可见行时的列表几何 (list_height, cells_per_row, row_h, 图标视图)。
@@ -2069,6 +2088,7 @@ impl App {
             keys_block_logged: false,
             shell_key_suppressed_logged: false,
             clear_staging_on_delete_success: false,
+            staging_probe_gen: 0,
             scroll_to_index: None,
             thumb_tx,
             list_tx,
@@ -5912,6 +5932,44 @@ mod tests {
         assert!(drag_ready_from_glide(15.0 * 15.0, Duration::from_millis(300)));
         // 按住够久但基本没动：还是不拖。
         assert!(!drag_ready_from_glide(5.0 * 5.0, Duration::from_millis(300)));
+    }
+
+    /// 暂存盘守卫：整块磁盘、回收站条目、Rove 自己都不能整批搬动。
+    ///
+    /// 以前这里一条都没有 —— 一个 `D:\` 加进暂存盘点「复制到此处」就是整盘复制。
+    #[test]
+    fn staging_guard_blocks_drive_recycle_and_self() {
+        let entry = |p: &str| StagingEntry {
+            path: std::path::PathBuf::from(p),
+            is_dir: false,
+        };
+        assert!(staging_block_reason(&[entry(r"D:\")]).is_some(), "整盘要拦");
+        assert!(
+            staging_block_reason(&[entry(r"D:\Videos")]).is_none(),
+            "盘上的普通目录不拦"
+        );
+        let exe = std::env::current_exe().expect("exe 路径");
+        assert!(
+            staging_block_reason(&[StagingEntry {
+                path: exe,
+                is_dir: false
+            }])
+            .is_some(),
+            "Rove 自己要拦"
+        );
+        // 回收站里的条目是 `$R` 存储路径（虚拟目录本身没有可搬的文件）。
+        let recycle = StagingEntry {
+            path: std::path::PathBuf::from(
+                r"C:\$Recycle.Bin\S-1-5-21-1\$RABCDEF.txt",
+            ),
+            is_dir: false,
+        };
+        assert!(staging_block_reason(&[recycle]).is_some(), "回收站条目要拦");
+        assert!(
+            staging_block_reason(&[entry(r"C:\$Recycle.Bin\S-1-5-21-1\$IABCDEF.txt")])
+                .is_none(),
+            "$I 元数据不是条目本身"
+        );
     }
 
     /// 整块磁盘（`D:\`）算盘符根，盘上的普通目录不算 —— 拖放拦截只看前者。
@@ -16035,17 +16093,34 @@ impl App {
     }
 
     /// 暂存盘内容复制/移动到当前目录。
+    ///
+    /// 列表里的条目都当还在（真假由后台核对，见 `prune_staging_stale`）：界面线程不
+    /// 碰文件系统。任务成功搬走的条目，下一轮核对自然就没了；取消或失败时文件还在，
+    /// 条目留着可以重试。
     fn staging_transfer(&mut self, is_move: bool) {
-        let entries = self.state.staging_present();
-        if entries.is_empty() {
-            self.set_status_job(self.tr("暂存盘为空（或文件已不存在）"));
-            self.sync_staging();
+        if self.jobs.is_running() {
+            self.set_status_job(self.tr("有任务正在进行，请稍候"));
+            return;
+        }
+        if self.state.staging.is_empty() {
+            self.set_status_job(self.tr("暂存盘为空"));
+            return;
+        }
+        let entries = self.state.staging.clone();
+        if let Some(reason) = staging_block_reason(&entries) {
+            self.set_status_job(self.tr(reason));
             return;
         }
         let Some(dest) = self.state.active().active().path.clone() else {
             self.set_status_job(self.tr("请先进入目标文件夹"));
             return;
         };
+        // 目标落在某个源里（把暂存文件夹搬进它自己的子目录）：系统接口会失败，
+        // 中途还可能留下半个目录，直接拦下。
+        if entries.iter().any(|e| dest.starts_with(&e.path)) {
+            self.set_status_job(self.tr("无法将文件夹移动到自身或其子文件夹中"));
+            return;
+        }
 
         // 回收站是虚拟目录，不能当普通目标目录交给 Shell（会得到错误码 123）。
         // 复制没有语义，直接给友好提示；「移动」按资源管理器语义改为删除到回收站。
@@ -16078,9 +16153,72 @@ impl App {
                 dest_dir: dest,
             }
         };
-        self.submit_job(kind);
-        if is_move {
-            self.state.staging.clear();
+        logln!(
+            "[stage] {} {} 项 → {:?}",
+            if is_move { "移动" } else { "复制" },
+            entries.len(),
+            self.state.active().active().path
+        );
+        if !self.submit_job(kind) {
+            self.set_status_job(self.tr("有任务正在进行，请稍候"));
+            return;
+        }
+        // 「移动」不再在这里清列表：任务被拒、被取消或失败时文件都还在，条目必须留着。
+        // 真搬走了的那几个，由后台核对从列表里摘掉（同样顺手清掉被别处删掉的失效条目）。
+        self.prune_staging_stale();
+    }
+
+    /// 后台核对暂存盘：文件还在不在、是不是文件夹。
+    ///
+    /// 界面线程上不能 stat（掉线的网络位置一次 `metadata()` 能卡几十秒）。核对结果回到
+    /// 界面线程再改列表：已经明确不存在的条目直接去掉（移动、删除成功后就靠这一步收尾），
+    /// 真假文件夹也在这里补上（加入暂存盘时不再 stat）。
+    fn prune_staging_stale(&mut self) {
+        if self.state.staging.is_empty() {
+            return;
+        }
+        self.staging_probe_gen += 1;
+        let gen = self.staging_probe_gen;
+        let targets: Vec<PathBuf> = self.state.staging.iter().map(|s| s.path.clone()).collect();
+        std::thread::Builder::new()
+            .name("rove-staging-check".into())
+            .spawn(move || {
+                let mut rows: Vec<(PathBuf, bool, Option<bool>)> =
+                    Vec::with_capacity(targets.len());
+                for p in targets {
+                    // 只有「明确不存在」才算失效：权限不足、网络暂时连不上都按还在处理。
+                    // 说不清的时候 is_dir 给 None，界面那边保持原样。
+                    let (alive, is_dir) = match std::fs::metadata(&p) {
+                        Ok(m) => (true, Some(m.is_dir())),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, None),
+                        Err(_) => (true, None),
+                    };
+                    rows.push((p, alive, is_dir));
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(rc) = SESSION.with(|slot| slot.borrow().clone()) else {
+                        return;
+                    };
+                    if let Ok(mut app) = rc.try_borrow_mut() {
+                        app.apply_staging_probe(gen, rows);
+                    };
+                });
+            })
+            .ok();
+    }
+
+    /// 应用一次后台核对结果。`gen` 对不上说明期间又发起了新的一轮，这份已经过期。
+    fn apply_staging_probe(&mut self, gen: u64, rows: Vec<(PathBuf, bool, Option<bool>)>) {
+        if gen != self.staging_probe_gen {
+            return;
+        }
+        let total = rows.len();
+        let (removed, fixed) = self.state.apply_staging_probe(&rows);
+        logv!(
+            "[stage] 核对 {total} 项：移除 {removed}，补文件夹 {fixed}，剩 {}",
+            self.state.staging.len()
+        );
+        if removed > 0 || fixed > 0 {
             self.sync_staging();
         }
     }
@@ -16861,9 +16999,32 @@ impl App {
                 }
                 "builtin.stage" => {
                     if let MenuScope::Selection(paths) = &target {
-                        let added = self.state.stage_paths(paths);
+                        // 整块磁盘 / 回收站条目 / Rove 自己：加进去也用不了
+                        // （复制是整盘复制，操作的还是自己），加的时候就挡住。
+                        let keep: Vec<PathBuf> = paths
+                            .iter()
+                            .filter(|p| {
+                                !is_drive_root(p)
+                                    && !is_recycle_entry_path(p)
+                                    && !is_self_path(p)
+                            })
+                            .cloned()
+                            .collect();
+                        let added = self.state.stage_paths(&keep);
+                        if added == 0 && keep.is_empty() {
+                            self.set_status_job(self.tr(
+                                "整块磁盘、回收站条目和 Rove 自己不能加入暂存盘",
+                            ));
+                        } else if added == 0 {
+                            self.set_status_job(self.tr("这些条目已经在暂存盘里"));
+                        } else {
+                            self.set_status_job(
+                                self.trf("已加入暂存盘 {} 项", &[added.to_string()]),
+                            );
+                        }
                         self.sync_staging();
-                        self.set_status_job(self.trf("已加入暂存盘 {} 项", &[added.to_string()]));
+                        // 真假文件夹交给后台补，界面线程不 stat。
+                        self.prune_staging_stale();
                     }
                     return;
                 }
@@ -17745,6 +17906,8 @@ impl App {
             }
         }
         self.sync_staging();
+        // 任务搬走 / 删掉的条目这一轮就没了；失败时文件还在，条目留着。
+        self.prune_staging_stale();
     }
 }
 
@@ -19266,6 +19429,11 @@ impl App {
     }
 
     fn process_external_drop(&mut self) {
+        // 放下了：心跳立刻停，免得后续处理期间光标一动列表又自己滚。
+        #[cfg(windows)]
+        if let Some(hwnd) = get_window_hwnd(&self.ui) {
+            drag_hittest::stop_edge_timer(hwnd);
+        }
         let paths = std::mem::take(&mut self.drop_buffer);
         self.process_dropped_paths(paths);
     }
@@ -20663,6 +20831,25 @@ fn setup_keyboard(app: &Rc<RefCell<App>>) {
                 if *button == MouseButton::Left {
                     app.ui
                         .set_mouse_left_pressed(matches!(state, ElementState::Pressed));
+                }
+            }
+            return EventResult::Propagate;
+        }
+
+        // 外部拖入：文件悬停在窗口上时就起拖拽心跳，这样指针停在边缘会一直滚。
+        if let WindowEvent::HoveredFile(_) = event {
+            if let Some(hov_app) = key_app.upgrade() {
+                if let Some(hwnd) = get_window_hwnd(&hov_app.borrow().ui) {
+                    drag_hittest::start_edge_timer(hwnd);
+                }
+            }
+            return EventResult::Propagate;
+        }
+        // 拖进窗口又离开（没放下）：心跳必须停，否则光标一动列表就自己滚。
+        if let WindowEvent::HoveredFileCancelled = event {
+            if let Some(can_app) = key_app.upgrade() {
+                if let Some(hwnd) = get_window_hwnd(&can_app.borrow().ui) {
+                    drag_hittest::stop_edge_timer(hwnd);
                 }
             }
             return EventResult::Propagate;
@@ -23177,12 +23364,60 @@ fn lnk_folder_cached(path: &std::path::Path, cache: &LnkCache) -> Option<PathBuf
         .and_then(|m| m.get(&key).and_then(|info| info.folder.clone()))
 }
 
+/// 拖拽期间的心跳：把光标位置交给界面，由界面决定滚哪个区域、滚多少。
+///
+/// 界面那边滚完会回来通知 Rust 更新可见行，所以这里**必须先松手**：
+/// 借 `App` 只为了拿窗口句柄，调用界面函数时不能还攥着 `borrow`。
+#[cfg(windows)]
+fn edge_scroll_tick() {
+    let Some(app) = SESSION.with(|slot| slot.borrow().clone()) else {
+        return;
+    };
+    let (weak, scale) = {
+        let a = app.borrow();
+        (a.ui.as_weak(), a.ui.window().scale_factor())
+    };
+    let Some(ui) = weak.upgrade() else {
+        return;
+    };
+    drop(app);
+    let Some((x, y)) = cursor_window_logical(&ui, scale) else {
+        return;
+    };
+    let code = ui.invoke_edge_scroll_tick(x.into(), y.into());
+    if code != 0 {
+        ui.window().request_redraw();
+        // 1/2 = 文件区上/下，3/4 = 多列左右，5/6 = 侧栏上/下，7/8 = 暂存盘上/下。
+        // 日志方便确认「拖动时到底有没有在滚、滚的是哪个区域」。
+        logv!(
+            "[drag] 自动滚动 {} {} lx={:.0} ly={:.0}",
+            match code {
+                1 | 2 | 3 | 4 => "files",
+                5 | 6 => "sidebar",
+                7 | 8 => "tray",
+                9 => "search",
+                _ => "status",
+            },
+            match code {
+                1 | 5 | 7 | 9 => "up",
+                2 | 6 | 8 | 10 => "down",
+                3 => "left",
+                _ => "right",
+            },
+            x,
+            y
+        );
+    }
+}
+
 /// 消费 [`PendingDrag`]：跑完整个拖拽循环，然后收尾。
 #[cfg(windows)]
 fn run_pending_drag() {
     let Some(pending) = drag_hittest::take_pending() else {
         return;
     };
+    // 拖拽期间的心跳：系统模态循环里界面定时器不转，只能靠窗口定时器。
+    drag_hittest::start_edge_timer(pending.hwnd);
     logv!(
         "[drag] 窗口过程里开始拖拽 n={} hwnd={} 落点快照={}",
         pending.paths.len(),
@@ -23620,6 +23855,7 @@ fn run_pending_drag() {
         })
     };
 
+    drag_hittest::stop_edge_timer(pending.hwnd);
     logv!(
         "[drag] 拖拽循环结束，反馈回调 {} 次；最后一次 crumb={} hover={} target={:?} 程序={:?}",
         fb_count.get(),
@@ -23838,6 +24074,40 @@ mod drag_hittest {
     /// 拖出请求的窗口消息（`WM_APP` 段，不会被别的程序占用）。
     pub const WM_APP_DRAG_START: u32 = 0x8000 + 0x7D0;
 
+    /// 拖拽自动滚动的窗口定时器 id（`SetTimer` 用，窗口内唯一即可）。
+    pub const EDGE_TIMER: usize = 0x7E1;
+
+    /// 启动拖拽自动滚动的心跳（16ms 一格）。
+    ///
+    /// 为什么不用界面自己的定时器：拖动文件时系统跑的是它自己的模态循环，
+    /// 界面事件循环被挡住，界面定时器一帧都不转；窗口消息却照常派发。
+    pub fn start_edge_timer(hwnd: isize) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SetTimer;
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            let ok = SetTimer(hwnd as _, EDGE_TIMER, 16, None);
+            if crate::app::log_enabled(2) {
+                crate::app::log_write_lvl(
+                    "L2",
+                    &format!("[drag] 拖动心跳启动 hwnd={} timer={}", hwnd, ok),
+                );
+            }
+        }
+    }
+
+    /// 停掉心跳（拖拽结束后必须调用，否则光标一动列表就会自己滚）。
+    pub fn stop_edge_timer(hwnd: isize) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::KillTimer;
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            KillTimer(hwnd as _, EDGE_TIMER);
+        }
+    }
+
     thread_local! {
         /// 待处理的拖出请求：UI 线程填、窗口过程里取走。
         static PENDING_DRAG: std::cell::RefCell<Option<super::PendingDrag>> =
@@ -23903,7 +24173,7 @@ mod drag_hittest {
             CallWindowProcW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT,
             HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, SC_MOVE, WNDPROC, WM_GETMINMAXINFO,
             WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-            WM_NCRBUTTONDOWN, WM_SETTINGCHANGE, WM_SYSCOMMAND,
+            WM_NCRBUTTONDOWN, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_TIMER,
         };
 
         // 非客户区点击 / 系统发起的移动：编辑态与重命名必须先退出。
@@ -23937,6 +24207,12 @@ mod drag_hittest {
         // 重绘会被 winit 缓冲掉，悬停高亮与落点卡片一帧都出不来。
         if msg == WM_APP_DRAG_START {
             super::run_pending_drag();
+            return 0;
+        }
+
+        // 拖拽自动滚动的心跳：拖文件期间靠它把光标位置喂给界面。
+        if msg == WM_TIMER && wparam == EDGE_TIMER {
+            super::edge_scroll_tick();
             return 0;
         }
 

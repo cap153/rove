@@ -831,6 +831,49 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
     }
 
     /// 聚焦并全选搜索框（Ctrl+F，Rust 调用）。
+    /// 拖拽时的自动滚动：指针在窗口坐标 (wx, wy)，返回是否真的滚了。
+    ///
+    /// 由 Rust 的 16ms 定时器驱动（文件拖出时界面事件循环被系统挡住，Slint 自己的
+    /// Timer 不跑）。规则：
+    ///  · 指针压在搜索框上 → 当前栏向上滚；
+    ///  · 指针压在状态栏上 → 当前栏向下滚；
+    ///  · 其余按「指针落在哪个可滚动区域」各管各的：文件区两栏 → 侧栏 → 暂存盘。
+    ///    指针只可能落在一个区域里，天然就是「同一时刻只有一个区域在滚」。
+    /// 地址栏（面包屑那一行）不参与：那里的面包屑是落点，滚起来会抢操作。
+    public function edge-scroll-tick(wx: length, wy: length) -> int {
+        if (root.settings-open) {
+            return 0;
+        }
+        let pane = root.active-pane;
+        if (search-box.visible) {
+            let p = search-box.absolute-position;
+            if (wx >= p.x && wx <= p.x + search-box.width
+                && wy >= p.y && wy <= p.y + search-box.height) {
+                // 9 = 搜索框 → 文件区向上滚一格
+                return (pane == 0 ? file-list.drag-scroll-nudge(-1) : file-list-right.drag-scroll-nudge(-1)) ? 9 : 0;
+            }
+        }
+        if (status-bar.visible) {
+            let p = status-bar.absolute-position;
+            if (wx >= p.x && wx <= p.x + status-bar.width
+                && wy >= p.y && wy <= p.y + status-bar.height) {
+                // 10 = 状态栏 → 文件区向下滚一格
+                return (pane == 0 ? file-list.drag-scroll-nudge(1) : file-list-right.drag-scroll-nudge(1)) ? 10 : 0;
+            }
+        }
+        let pane_code = file-list.drag-scroll-tick(wx, wy);
+        if (pane_code != 0) {
+            return pane_code;
+        }
+        if (root.is-split) {
+            let right_code = file-list-right.drag-scroll-tick(wx, wy);
+            if (right_code != 0) {
+                return right_code;
+            }
+        }
+        return sidebar.drag-scroll-tick(wx, wy);
+    }
+
     public function focus-search-box() {
         filter-input.focus-input();
         filter-input.select-all-text();
@@ -1410,7 +1453,7 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                 // stretch 0 + 固定 200px，窗口一窄就只有地址栏往 0 压（最小窗口时
                 // 地址栏完全看不见）。现在给同样的 stretch 1：两边等比让位，最低
                 // 压到 100px，剩下的宽度留给地址栏。
-                Rectangle {
+                search-box := Rectangle {
                     visible: !root.settings-open;
                     // 设置页打开时压到 0 宽、不参与拉伸：id 还在（filter-input 别处要引用），
                     // 但不给布局留位置 —— 否则这一整条空白会被它"占住"却点不动。
@@ -1582,8 +1625,12 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                 spacing: 0px;
 
                 // 1. 侧栏（宽度严格等于 sidebar-w，无任何额外包裹，紧贴内容区）
-                if (!root.settings-open) : Sidebar {
-                    width: root.sidebar-w;
+                // 用 visible 而不是 if：下面的自动滚动调度要调它的函数，
+                // 而 if 子树里的 id 在外面看不见（设置页是覆盖式页面，占不占位无所谓）。
+                sidebar := Sidebar {
+                    visible: !root.settings-open;
+                    // 设置页是右侧的覆盖式页面：侧栏同时收成 0 宽，否则会留一条空白。
+                    width: root.settings-open ? 0px : root.sidebar-w;
                     height: 100%;
                     collapsed: root.sidebar-collapsed;
                     vertical-tabs: root.vertical-tabs;
@@ -2221,7 +2268,7 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
         }
 
         // ---- 状态栏（设置页不显示：计数对设置无意义）----
-        Rectangle {
+        status-bar := Rectangle {
             visible: !root.settings-open;
             height: root.settings-open ? 0px : root.statusbar-h;
             background: Theme.bg-statusbar;

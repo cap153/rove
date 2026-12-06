@@ -106,6 +106,40 @@ export component Sidebar inherits Rectangle {
         root.hover-name = "";
     }
 
+    /// 拖拽文件时：指针（窗口坐标）落在本栏里就按边缘把列表滚一格。
+    /// 返回 true = 真的滚了。侧栏只有垂直方向。
+    public function drag-scroll-tick(wx: length, wy: length) -> int {
+        // 暂存盘贴在侧栏底部，是独立的列表：先问它。
+        let tray_code = tray.drag-scroll-tick(wx, wy);
+        if (tray_code != 0) {
+            return tray_code;
+        }
+        let vp = flick.absolute-position;
+        if (wx < vp.x || wx > vp.x + flick.width || wy < vp.y || wy > vp.y + flick.height) {
+            return 0;
+        }
+        if (flick.height < Theme.edge-band * 3) {
+            return 0;
+        }
+        let band = Theme.edge-band;
+        let step = Theme.edge-step;
+        // content-y 向下滚为负：上边缘加、下边缘减。
+        let min-y = min(0px, flick.height - flick.content-height);
+        let from-top = wy - vp.y;
+        let from-bottom = vp.y + flick.height - wy;
+        // 越靠里越慢：贴着边缘满速，到触发带内侧降为零。
+        let into = min(from-top, from-bottom);
+        let slow = step * (band - into) / band;
+        let want = from-top < band ? flick.content-y + slow
+            : (from-bottom < band ? flick.content-y - slow : flick.content-y);
+        let next = max(min-y, min(0px, want));
+        if (next == flick.content-y) {
+            return 0;
+        }
+        flick.content-y = next;
+        return from-top < band ? 5 : 6;
+    }
+
     // ---- 垂直标签页（标签条从顶栏搬进侧栏）----
     in property <bool> vertical-tabs: false;
     in property <[TabInfo]> tabs: [];
@@ -250,6 +284,8 @@ export component Sidebar inherits Rectangle {
     property <length> tray-h: (root.staging-visible && !root.collapsed) ? tray.height : 0px;
 
     background: Theme.bg-sidebar;
+    // 收起 / 设置页期间宽度会压到 0，绝对定位的子元素不许溢到右侧页面上。
+    clip: true;
     min-width: root.collapsed ? 44px : 70px;
     max-width: 10000px;
     horizontal-stretch: 0;

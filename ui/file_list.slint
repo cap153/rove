@@ -94,7 +94,7 @@ export component FileList inherits Rectangle {
         interval: 16ms;
         running: root.is-selecting && root.sel-edge != 0;
         triggered => {
-            let want = flick.content-y - root.sel-edge * 16px;
+            let want = flick.content-y - root.sel-edge * Theme.edge-step;
             let next = min(root.max-content-y, max(root.min-content-y, want));
             if (next != flick.content-y) {
                 flick.content-y = next;
@@ -104,6 +104,72 @@ export component FileList inherits Rectangle {
                 root.scroll-changed(-next);
             }
         }
+    }
+
+    /// 拖拽文件时：指针（窗口坐标）落在本栏可视区里,就按边缘把列表滚一格。
+    /// 返回 true = 真的滚了（调用方据此请求重绘）。
+    ///
+    /// 触发带与步长取自 Theme（与框选的自动滚动同一套数值）。垂直优先：多列视图
+    /// 上下滚的是当前列里的条目，左右滚的才是列；其余视图横向滚动没有意义，
+    /// 只做垂直。
+    public function drag-scroll-tick(wx: length, wy: length) -> int {
+        let vp = flick.absolute-position;
+        if (wx < vp.x || wx > vp.x + flick.width || wy < vp.y || wy > vp.y + flick.height) {
+            return 0;
+        }
+        // 区域太矮：整片都算边缘会抖个不停（同框选的处理）。
+        if (flick.height < Theme.edge-band * 3) {
+            return 0;
+        }
+        let band = Theme.edge-band;
+        let step = Theme.edge-step;
+        let from-top = wy - vp.y;
+        let from-bottom = vp.y + flick.height - wy;
+        // 越靠里越慢：贴着边缘满速，到触发带内侧降为零（资源管理器 / Arke 同款手感）。
+        if (from-top < band) {
+            let slow = step * (band - from-top) / band;
+            let next = min(root.max-content-y, max(root.min-content-y, flick.content-y + slow));
+            if (next != flick.content-y) {
+                flick.content-y = next;
+                return 1;
+            }
+        } else if (from-bottom < band) {
+            let slow = step * (band - from-bottom) / band;
+            let next = min(root.max-content-y, max(root.min-content-y, flick.content-y - slow));
+            if (next != flick.content-y) {
+                flick.content-y = next;
+                return 2;
+            }
+        }
+        if (root.is-columns-view) {
+            let from-left = wx - vp.x;
+            let from-right = vp.x + flick.width - wx;
+            // 横向同样按深入程度减速：上/下边缘都没命中时才走这里。
+            let into = min(from-left, from-right);
+            let slow = step * (band - into) / band;
+            let dir = from-left < band ? slow : (from-right < band ? -slow : 0px);
+            if (dir != 0px) {
+                let next = min(root.max-content-x, max(root.min-content-x, flick.content-x + dir));
+                if (next != flick.content-x) {
+                    flick.content-x = next;
+                    return dir > 0px ? 3 : 4;
+                }
+            }
+        }
+        return 0;
+    }
+
+    /// 指针不在本栏里也要滚一格（拖到状态栏 / 搜索框上时用）：
+    /// dir = 1 向下滚、-1 向上滚。返回是否真的动了。
+    public function drag-scroll-nudge(dir: int) -> bool {
+        if (dir == 0) { return false; }
+        let want = flick.content-y - dir * Theme.edge-step;
+        let next = min(root.max-content-y, max(root.min-content-y, want));
+        if (next == flick.content-y) {
+            return false;
+        }
+        flick.content-y = next;
+        return true;
     }
 
     // 供 Rust 调用的回调
@@ -1484,8 +1550,9 @@ export component FileList inherits Rectangle {
                         // 表头在 flick 之外，flick.height 本身就是不含表头的视口高，
                         // 不能再减一次 header-h，否则底部触发区会平白上移 30px。
                         let vp_h = flick.height;
-                        // 距上下边缘 26px 内进入自动滚，越靠近边缘越快由定时器步进决定。
-                        root.sel-edge = vp_y < 26px ? -1 : (vp_y > vp_h - 26px ? 1 : 0);
+                        // 距上下边缘一个触发带内进入自动滚（带厚与拖拽共用同一常量）。
+                        root.sel-edge = vp_y < Theme.edge-band ? -1
+                            : (vp_y > vp_h - Theme.edge-band ? 1 : 0);
                         // 核心：在背景 TouchArea 中直接触发移动回调
                         root.rubber-band-move(root.sel-x1, root.sel-y1, root.sel-x2, root.sel-y2);
                         return EventResult.accept;
