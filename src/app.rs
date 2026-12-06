@@ -15116,14 +15116,14 @@ impl App {
         };
         let nodes = vec![
             item(
-                format!("tab:close-all:{id}"),
-                self.tr("关闭全部").to_string(),
-                true,
-            ),
-            item(
                 format!("tab:close-others:{id}"),
                 self.tr("关闭其他").to_string(),
                 total > 1,
+            ),
+            item(
+                format!("tab:close-all:{id}"),
+                self.tr("关闭全部").to_string(),
+                true,
             ),
             item(
                 format!("tab:close-left:{id}"),
