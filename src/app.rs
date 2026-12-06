@@ -5283,7 +5283,6 @@ mod tests {
             is_hidden: false,
             selected: false,
             cut: false,
-            truncated: false,
             size: 10,
             modified: Some(std::time::SystemTime::UNIX_EPOCH),
             thumb,
@@ -8364,8 +8363,8 @@ impl App {
 
     /// 当前列表几何（用于检测布局落定 / 窗口尺寸变化）。
     /// 末两项是左右分屏的名称列宽：列宽变化（拖分隔符 / 自适应）不会改变
-    /// 列表高度等几何，若不纳入签名，行模型里的 `name-truncated`（浮层弹出的
-    /// 依据）会一直用拖动前的旧预算判定，浮层表现为"按之前的列宽截断"。
+    /// 列表高度等几何，但行模型里搜索态的高亮分段是按名称列宽切好的，
+    /// 不纳入签名就会一直用拖动前的旧预算（表现为高亮分段被裁、名字点击区错位）。
     fn current_list_geom(&self) -> (f32, usize, f32, bool, f32, f32, usize, f32) {
         (
             self.ui.get_list_height(),
@@ -10018,9 +10017,8 @@ impl App {
                                 })
                                 .unwrap_or_default()
                         };
-                        // 名称是否被当前视图的名称区宽度截断。
-                        // 用与渲染同源的字符宽度估算（grid_display_lines 的预算规则），
-                        // 比 Slint 的 preferred-width 猜阈值可靠：只要**存在截断**就弹浮层。
+                        // 切行预算：小图标/多列只切一行，详细/列表一行，
+                        // 中/大/超大图标最多三行。
                         let (budget, max_lines) = if small_icons {
                             (row_name_w, 1)
                         } else if view_mode == "details" || view_mode == "list" {
@@ -10035,15 +10033,6 @@ impl App {
                             tip_parts.clone()
                         };
                         let layout = grid_display_lines(&full, budget, max_lines);
-                        // 未截断时切行结果拼起来 == 原名；超宽时末行补 `…` 并丢掉尾部。
-                        // 用长度比较而不是「是否含 …」，避免文件名本身带省略号时误判。
-                        let original_len: usize = shown.chars().count();
-                        let kept_len: usize = layout
-                            .iter()
-                            .flat_map(|line| line.iter())
-                            .map(|(t, _)| t.chars().count())
-                            .sum();
-                        let name_truncated = kept_len < original_len;
                         let name_parts = if !small_icons || tip_parts.is_empty() {
                             tip_parts.clone()
                         } else {
@@ -10126,7 +10115,6 @@ impl App {
                             cut,
                             name_parts,
                             tip_parts,
-                            name_truncated,
                             name_line_ws,
                         })
                     })
@@ -10194,9 +10182,8 @@ impl App {
         // 取图边长按「这一栏」的视图算：分屏两栏视图不同时，非活动栏
         // 用活动栏的尺寸取图会拿到糊掉（或过度放大）的缩略图。
         let thumb_px = self.thumb_size_for_pane(pane_index);
-        // 关键诊断（ROVE_LOG=1）：验收「存在截断就弹浮层」时记录一次汇总。
-        // 按签名节流，避免滚动/40ms 轮询每次都刷日志。
-        let truncated_count = collected.iter().filter(|p| p.name_truncated).count();
+        // 关键诊断（ROVE_LOG=1）：换视图 / 换栏宽时报一次当前名称区预算与行数，
+        // 验收浮层时对照截图用。按签名节流，避免滚动/40ms 轮询每次刷日志。
         let single = self.state.tabs[tab_index].panes[pane_index].selection.len() <= 1;
         let mode = self.pane_view_mode(pane_index);
         let budget = if pane_index == 0 {
@@ -10210,12 +10197,11 @@ impl App {
             *slot = Some(sig);
             // 详细级：每次导航/栏宽变化都会重算一次，属布局诊断噪音。
             logv!(
-                "[tip] mode={} budget={:.1} pane={} rows={} truncated={} single={}",
+                "[tip] mode={} budget={:.1} pane={} rows={} single={}",
                 mode,
                 budget,
                 pane_index,
                 collected.len(),
-                truncated_count,
                 single,
             );
         }
@@ -10310,7 +10296,6 @@ impl App {
                     is_hidden: p.is_hidden,
                     selected: p.selected,
                     cut: p.cut,
-                    truncated: p.name_truncated,
                     size: p.size,
                     modified: p.modified,
                     thumb: thumb_epoch,
@@ -10372,7 +10357,6 @@ impl App {
                             .map(|(text, hl)| NamePart { text: text.into(), hl })
                             .collect::<Vec<_>>(),
                     )),
-                    name_truncated: p.name_truncated,
                     name_line_ws: ModelRc::new(VecModel::from(p.name_line_ws)),
                     row_name_lines: *row_line_max
                         .get(&(p.index.max(0) / cells_per_row.max(1) as i32))
@@ -10853,7 +10837,7 @@ fn is_grid_icons_view(view_mode: &str) -> bool {
 /// - `index` / `name` / `path_text`：条目本身（重命名、排序、回收站原始路径）
 /// - `type_text` / `size_text` / `modified_text`：文案（语言切换、目录体积统计陆续到达）
 /// - `is_dir` / `is_hidden`：图标、角标、隐藏态（同名条目被删掉后换成别的类型）
-/// - `selected` / `cut` / `truncated`：用户操作与省略号状态
+/// - `selected` / `cut`：用户操作态
 /// - `size` / `modified`：条目自身的体积与 mtime
 /// - `thumb`：缩略图版本号（0 = 还没图）
 ///
@@ -10870,7 +10854,6 @@ struct RowStamp {
     is_hidden: bool,
     selected: bool,
     cut: bool,
-    truncated: bool,
     size: u64,
     modified: Option<SystemTime>,
     thumb: u64,
@@ -11007,7 +10990,6 @@ struct PreRow {
     cut: bool,
     name_parts: Vec<(String, bool)>,
     tip_parts: Vec<(String, bool)>,
-    name_truncated: bool,
     /// 图标视图逐行文字宽度（与 `grid_lines` 一一对应）；其余视图只有一个元素。
     /// 用来把「再次点击名称进入重命名」限定在文字上：名称区是整格宽，
     /// 点在文字旁边的空白不该算「点击名称」。
@@ -20496,9 +20478,8 @@ fn setup_keyboard(app: &Rc<RefCell<App>>) {
                 }
                 drop(app);
                 // 尺寸变化后强制下一轮 40ms 轮询重建可见行：行模型里的
-                // name-truncated（浮层弹出依据）是按旧几何算的，行内文字的
-                // 省略号由 Slint 实时画、两者会割裂（表现为「浮层按旧窗口宽
-                // 判断截断」）。置哨兵值让轮询的几何比较必定命中一次。
+                // 高亮分段与逐行文字宽是按旧几何算的（名字点击区的判据也在里面），
+                // 置哨兵值让轮询的几何比较必定命中一次。
                 evt_app.borrow_mut().list_geom = (-1.0, 0, -1.0, false, -1.0, -1.0, 0, -1.0);
                 // 关于页的文字换行 / 表格列宽是按窗口宽度算好的，尺寸一变就要重排。
                 {

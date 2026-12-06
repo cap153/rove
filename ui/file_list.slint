@@ -1534,8 +1534,13 @@ export component FileList inherits Rectangle {
                 private property <bool> name-overlay-shown: root.rename-path != row.path
                     && !root.is-selecting
                     && (ta.has-hover || (row.selected && root.single-selection))
-                    && (row.name-truncated
-                        || name-measure-details.preferred-width > root.col-name-w);
+                    // 放不放得下只看实测：普通渲染直接问行内那个 Text 自己
+                    // （`preferred-width` vs `width`，也就是它决定要不要打省略号
+                    // 用的那两个值）；搜索态换成 HighlightName，没有同名宽可比，
+                    // 只能拿完整名字去比同一个宽度。
+                    && (row.name-parts.length > 0
+                        ? name-measure-details.preferred-width > detail-name.width
+                        : detail-name.preferred-width > detail-name.width);
 
                 y: row.index * root.row-h;
                 x: 0px;
@@ -1859,7 +1864,10 @@ export component FileList inherits Rectangle {
                 }
 
                 // 名称(普通):无高亮查询时的默认渲染,保持 elide。
-                if (root.rename-path != row.path && row.name-parts.length == 0) : Text {
+                // 带 id 放在行作用域：浮层判定要读它自己的自然宽/实际宽
+                // （条件块里声明的 id 在外面看不到）。几何与原处逐像素一致。
+                detail-name := Text {
+                    visible: root.rename-path != row.path && row.name-parts.length == 0;
                     x: root.col-name-x;
                     width: root.col-name-w;
                     y: root.path-line-h > 0px ? root.path-block-top : 0px;
@@ -1887,15 +1895,12 @@ export component FileList inherits Rectangle {
 
                 // 名称截断浮层：单选时（选中或鼠标悬停）展示完整文件名。
                 // 多选一律不弹，避免框选后满屏浮层互相遮挡。
-                // 截断判定分两路，务必与**行内实际渲染**同源：
-                //  · 说明：判定必须与行内实际渲染**实测同源**，不能依赖
-                //    Rust 的 row.name-truncated —— 那是 grid_display_lines
-                //    用「ASCII 7px / 非 ASCII 13px」字符宽估算的结果，遇到
-                //    ✿ ⭐ ❤️ 这类回退字体符号会低估实际宽度：行内已被
-                //    elide 截断扩展名，估算却认为放得下，浮层就不弹。
-                //    实测过 parts=3 / trunc_flag=0 / measure=375 / col=350
-                //    正是这种情形。因此统一用 name-measure-details 实测宽度，
-                //    row.name-truncated 只当兜底（两者任一成立就弹）。
+                //
+                // 判定只用实测宽度，不用按字宽表累加的估算：那种估算遇到
+                // ✿ ⭐ ❤️ 这类要换字体回退的符号会算短（行内已经打上省略号，
+                // 它却认为放得下），反过来长名字又会比真实排版多算一两像素。
+                // 名称列宽还能被手动拖窄，名字正好撑满时那一两像素就足以让
+                // 浮层该弹不弹、不该弹乱弹。
                 if (name-overlay-shown) : Rectangle {
                     // 视口右边缘（相对行左），有垂直滚动条时让开它（见 overlay-right-x）。
                     // 行自己可能比视口窄（列表视图右侧留白），此时仍要让开 4px。
@@ -2295,26 +2300,38 @@ export component FileList inherits Rectangle {
                         }
                     }
 
-                    // 名称:搜索命中时高亮,否则普通 elide。
-                    // 重命名时的输入框改由下面的「单行浮层」承载（不在布局里，
-                    // 否则 HorizontalLayout 会把宽度锁死在格子内，无法往右伸展）。
-                    if (root.rename-path != row.path && row.name-parts.length > 0) : HighlightName {
-                        width: parent.width - 50px;
-                        height: 44px;
-                        parts: row.name-parts;
-                        font-size: 12px;
-                        is-dir: row.is-dir;
-                    }
-                    if (root.rename-path != row.path && row.name-parts.length == 0) : Text {
-                        width: parent.width - 50px;
-                        height: 44px;
-                        text: row.name;
-                        color: Theme.text-primary;
-                        font-size: 12px;
-                        font-weight: row.is-dir ? 500 : 400;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
+                    // 名称不在这里：见下面格子作用域里的 `small-name`
+                    //（要读它自己的宽度做浮层判定，条件块里的 id 外面看不到）。
+                }
+
+                // 小图标的行内名称：与多列同理，提到**格子作用域**带 id，
+                // 这样浮层判定能直接读它自己的自然宽/实际宽（同一把尺子）。
+                // 几何与原先在横排布局里逐像素一致：布局 x=4、图标 44、间距 6
+                // → 文字左边界 54；布局宽 = 格子宽 − 8，文字宽 = 布局宽 − 50
+                // = 格子宽 − 58。
+                small-name := Text {
+                    visible: root.view-mode == "icons-small"
+                        && root.rename-path != row.path && row.name-parts.length == 0;
+                    x: 54px;
+                    y: (parent.height - 44px) / 2;
+                    width: max(0px, parent.width - 58px);
+                    height: 44px;
+                    text: row.name;
+                    color: Theme.text-primary;
+                    font-size: 12px;
+                    font-weight: row.is-dir ? 500 : 400;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if (root.view-mode == "icons-small"
+                    && root.rename-path != row.path && row.name-parts.length > 0) : HighlightName {
+                    x: 54px;
+                    y: (parent.height - 44px) / 2;
+                    width: max(0px, parent.width - 58px);
+                    height: 44px;
+                    parts: row.name-parts;
+                    font-size: 12px;
+                    is-dir: row.is-dir;
                 }
 
                 // 小图标视图的完整名测量（判断截断 + 给浮层定宽）。
@@ -2348,7 +2365,9 @@ export component FileList inherits Rectangle {
                     ? (row.name-parts.length > 0
                         ? name-measure-columns.preferred-width > col-name.width
                         : col-name.preferred-width > col-name.width)
-                    : name-measure-small.preferred-width > max(0px, self.width - 50px);
+                    : (row.name-parts.length > 0
+                        ? name-measure-small.preferred-width > small-name.width
+                        : small-name.preferred-width > small-name.width);
 
                 // 小图标：重命名单行浮层 + 截断展示浮层，共用的几何：
                 //   · 起点 = 名称区左边界（图标 44px + spacing 6px）；
@@ -2363,10 +2382,9 @@ export component FileList inherits Rectangle {
                     && (root.rename-path == row.path
                         || (!root.is-selecting
                             && (ta-icons.has-hover || (row.selected && root.single-selection))
-                            // 只看实测宽度，不用 Rust 的字符宽估算
-                            // （`row.name-truncated`）做兜底：那个估算按字宽表
-                            // 累加，长名字会比真实排版宽出 1~2px，而多列的
-                            // 列宽恰好按该列最长的名字定，最长那条就卡在边界上。
+                            // 只看实测宽度：按字宽表累加出来的估算对长名字会
+                            // 比真实排版多算一两像素，而多列的列宽恰好按该列
+                            // 最长的名字定，最长那条就卡在边界上。
                             && self.name-overflow))) : Rectangle {
                     // 本格子左上角相对「整行」的可用区间：
                     //   row-left 可为负（列表最左边在本格子左侧时），

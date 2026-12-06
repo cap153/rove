@@ -50,9 +50,6 @@ export struct FileRow {
     // 浮层专用的**完整**高亮片段（未做任何宽度截断）。
     // 浮层宽度是按完整名伸展的，用截断后的 name-parts 会连省略号一起带进来。
     tip-parts: [NamePart],
-    // 该行名称在当前视图下确实被截断（由 Rust 按视图预算判定）。
-    // 浮层出现条件统一用它，避免 Slint 测量阈值与实际名称区宽度不一致。
-    name-truncated: bool,
     // 图标视图逐行文字宽度（与 grid-lines 一一对应）。多行名字里后面几行往往
     // 短很多，只看「最宽一行」会把那些行右侧的空白也当成文字。
     name-line-ws: [length],
