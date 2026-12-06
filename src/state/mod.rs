@@ -66,6 +66,12 @@ pub struct PaneState {
     pub entries: Vec<FileEntry>,
     /// 过滤后可见条目在 entries 中的下标。
     pub display: Vec<usize>,
+    /// 显示表版本号：`display` 内容每次变化（排序、筛选、搜索、条目更新、
+    /// 深度搜索结果并入）都 +1。
+    ///
+    /// 多列视图的列布局缓存用它做失效键 —— 条目数和每列行数都没变、但名字
+    /// 或顺序变了的场景（改名、换排序）只能靠它发现。
+    pub display_rev: u64,
     pub sort: SortState,
     /// 本窗格使用的视图模式（details / list / icons-*）。
     ///
@@ -198,6 +204,7 @@ impl PaneState {
             pending_scroll_restore: false,
             entries: Vec::new(),
             display: Vec::new(),
+            display_rev: 0,
             sort, // 核心修改：使用传入的排序状态
             view_mode: "details".to_string(),
             filter: String::new(),
@@ -293,6 +300,7 @@ impl PaneState {
         self.deep_scanned = 0;
         self.deep_sort_pending = false;
         self.deep_generation += 1;
+        self.display_rev += 1;
     }
 
     /// 导航到新路径（压入历史，丢弃前进记录）。
@@ -694,6 +702,7 @@ impl PaneState {
     /// 下标空间 = 本地条目 [0, entries.len()) ⊕ 深度结果（深度条目已由
     /// 后台按同一查询过滤，直接并入统一打分排序）。
     pub fn rebuild_display(&mut self) {
+        self.display_rev += 1;
         // 剥离盘符限定词（如 c:），避免冒号误杀文件名里的无关字符
         let (_, clean_query) = crate::search::parse_drive_prefix(&self.filter);
         let query = clean_query.trim().to_lowercase();
@@ -851,6 +860,7 @@ impl PaneState {
             }
         }
         self.display = keep;
+        self.display_rev += 1;
     }
 
     /// 条目是否通过类型筛选（空筛选集 = 全通过）。
@@ -1208,6 +1218,31 @@ mod tests {
 
     fn pane() -> PaneState {
         PaneState::new(Some(PathBuf::from("C:\\work")), SortState::default())
+    }
+
+    /// 显示表版本号必须覆盖所有会改 `display` 的入口：多列列布局缓存拿它做失效键，
+    /// 漏一个就会在「条目数没变、名字/顺序变了」时沿用旧列宽。
+    #[test]
+    fn display_rev_advances_on_display_changes() {
+        let mut p = pane();
+        let r0 = p.display_rev;
+        p.rebuild_display();
+        assert!(p.display_rev > r0, "rebuild_display 必须推进版本号");
+
+        // 筛选后由 App 调 `rebuild_display`（版本号在那里推进）。
+        let r1 = p.display_rev;
+        p.set_filter_from_search("a");
+        p.rebuild_display();
+        assert!(p.display_rev > r1, "筛选后重建必须推进版本号");
+
+        let r2 = p.display_rev;
+        p.set_type_filter(Vec::new());
+        p.rebuild_display();
+        assert!(p.display_rev > r2, "类型筛选后重建必须推进版本号");
+
+        let r3 = p.display_rev;
+        p.clear_deep();
+        assert!(p.display_rev > r3, "清空深度结果必须推进版本号");
     }
 
     /// 多列视图里进搜索要把横向位置归 0，清空搜索回到搜索前的位置。

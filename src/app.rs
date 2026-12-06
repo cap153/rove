@@ -1292,6 +1292,17 @@ pub struct App {
     visible_cache: Option<(usize, usize)>,
     /// 右栏同上。
     visible_cache_right: Option<(usize, usize)>,
+    /// 多列视图的列布局缓存（每栏一份）。
+    ///
+    /// `columns_layout` 要把整个目录扫一遍（算每列最宽的名字），两万多条的目录
+    /// 一次就是上百毫秒；而命中测试（鼠标移动）、滚动、每帧刷新都会问它，缓存的
+    /// 结果能把这些重复计算全免掉。
+    ///
+    /// 键必须覆盖结果依赖的**全部**输入：条目数、每列行数、面板宽、显示表版本。
+    /// 少一项就会在「名字变了但条目数没变」时复用旧列宽（拖放落点、滚动范围跟着错）。
+    /// 缓存挂在 `App` 上，而关到托盘时整个 `App` 会被销毁（`destroy_session`），
+    /// 所以不需要额外清理 —— 托盘常驻期间不会有任何残留。
+    col_layout_cache: std::cell::RefCell<[Option<ColLayoutCache>; 2]>,
     /// 上次真正写入行模型时的签名 (generation, first, count, total)。
     /// 仅用于「重命名期间」抑制无意义重建：缩略图/体积陆续到达会不停触发刷新，
     /// 若每次都换 VecModel，行内 TextInput 会被销毁重建 → 输入丢失、焦点被抢。
@@ -1873,6 +1884,7 @@ impl App {
             sidebar_fingerprint: 0,
             visible_cache: None,
             visible_cache_right: None,
+            col_layout_cache: std::cell::RefCell::new([None, None]),
             rows_sig: None,
             rows_sig_right: None,
             expand_sig: None,
@@ -8545,6 +8557,19 @@ impl App {
         }
         let rows = self.columns_rows_per_col(pane_index).max(1);
         let (pane_w, _) = self.columns_viewport(pane_index);
+        let rev = pane.display_rev;
+        let tab = self.state.active().id;
+        let slot = pane_index.min(1);
+        if let Some(c) = &self.col_layout_cache.borrow()[slot] {
+            if c.tab == tab
+                && c.total == total
+                && c.rows == rows
+                && c.rev == rev
+                && c.pane_w == pane_w
+            {
+                return Some((c.xs.clone(), c.ws.clone(), c.rows));
+            }
+        }
         // 上限 2/3：再宽也留出横向滚动 + 框选的空间。下限仍给 160。
         let cap = (pane_w * 2.0 / 3.0).max(COL_MIN_W);
         let cols = total.div_ceil(rows);
@@ -8596,6 +8621,17 @@ impl App {
             w = (COL_ICON_W + max_w + COL_TEXT_PAD).clamp(COL_MIN_W, cap);
             xs.push(x);
             ws.push(w);
+        }
+        if let Some(cell) = self.col_layout_cache.borrow_mut().get_mut(slot) {
+            *cell = Some(ColLayoutCache {
+                tab,
+                total,
+                rows,
+                pane_w,
+                rev,
+                xs: xs.clone(),
+                ws: ws.clone(),
+            });
         }
         Some((xs, ws, rows))
     }
@@ -10973,6 +11009,23 @@ struct PreRow {
     /// 用来把「再次点击名称进入重命名」限定在文字上：名称区是整格宽，
     /// 点在文字旁边的空白不该算「点击名称」。
     name_line_ws: Vec<f32>,
+}
+
+/// 一次多列列布局的结果 + 它的失效键。
+struct ColLayoutCache {
+    /// 这个结果属于哪个标签页。
+    ///
+    /// 缓存槽按**栏号**分（左/右），但栏号在标签页之间是共用的：切到另一个标签
+    /// 时它的栏号也是 0。若只看条目数 / 行数 / 面板宽 / 显示版本，两个标签很容易
+    /// 撞上同一组值（版本号只是各自的一个计数器），于是会把上一个标签的列宽当成
+    /// 这个标签的 —— 列边界、拖放落点、横向滚动范围全跟着错，而且还不会自愈。
+    tab: u32,
+    total: usize,
+    rows: usize,
+    pane_w: f32,
+    rev: u64,
+    xs: Vec<f32>,
+    ws: Vec<f32>,
 }
 
 /// 完整路径去掉文件名后剩下的目录部分（图标视图路径浮层、详细视图行内路径行、
