@@ -20662,6 +20662,45 @@ fn setup_keyboard(app: &Rc<RefCell<App>>) {
             app.keys_block_until = None;
             app.keys_block_logged = false;
         }
+        let ctrl = key_down(VK_CONTROL);
+        let shift = key_down(VK_SHIFT);
+        let alt = key_down(VK_MENU);
+
+        // ===== 声明式快捷键：录制态优先拦截物理键 =====
+        if app.recording_shortcut.is_some() {
+            // Esc 取消录制：无论取消还是提交，都必须立即清除 UI 高亮态
+            if matches!(logical_key, Key::Named(slint::winit_030::winit::keyboard::NamedKey::Escape)) {
+                app.recording_shortcut = None;
+                app.ui.set_settings_recording_item(slint::SharedString::default());
+                return EventResult::PreventDefault;
+            }
+            if let Some(chord) = crate::ops::keymap::format_chord(logical_key, ctrl, shift, alt) {
+                let (id, slot) = app.recording_shortcut.take().unwrap();
+                app.ui.set_settings_recording_item(slint::SharedString::default());
+
+                // 差量维护槽位：优先落入已有槽位，越界则追加
+                let defaults = app
+                    .keymap
+                    .action_to_chords
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_default();
+                crate::logv!("[key] 录制结果 {id}#{slot} = {chord}");
+                let slots = app.config.shortcuts.entry(id.clone()).or_insert(defaults);
+                if slot < slots.len() {
+                    slots[slot] = chord;
+                } else {
+                    slots.push(chord);
+                }
+                app.config.save();
+                app.keymap = crate::ops::keymap::Keymap::new(&app.config.shortcuts);
+                app.sync_settings();
+                return EventResult::PreventDefault;
+            }
+            // 纯修饰键等无效输入：保持录制态，忽略
+            return EventResult::PreventDefault;
+        }
+
         // 焦点在过滤框 / 重命名输入框 / 地址栏编辑框 / 设置页文本框时，按键归输入框所有。
         // 关键：设置页文本框若不在此放行，全局 keymap 会先把 Enter 等按键 PreventDefault 掉，
         // 导致 TextInput 的 accepted 永远不触发（表现为“回车无效、点按钮却可以”）。
@@ -20711,44 +20750,6 @@ fn setup_keyboard(app: &Rc<RefCell<App>>) {
             )
         {
             app.close_type_filter_menu();
-            return EventResult::PreventDefault;
-        }
-
-        let ctrl = key_down(VK_CONTROL);
-        let shift = key_down(VK_SHIFT);
-        let alt = key_down(VK_MENU);
-
-        // ===== 声明式快捷键：录制态优先拦截物理键 =====
-        if app.recording_shortcut.is_some() {
-            // Esc 取消录制：无论取消还是提交，都必须立即清除 UI 高亮态
-            if matches!(logical_key, Key::Named(slint::winit_030::winit::keyboard::NamedKey::Escape)) {
-                app.recording_shortcut = None;
-                app.ui.set_settings_recording_item(slint::SharedString::default());
-                return EventResult::PreventDefault;
-            }
-            if let Some(chord) = crate::ops::keymap::format_chord(logical_key, ctrl, shift, alt) {
-                let (id, slot) = app.recording_shortcut.take().unwrap();
-                app.ui.set_settings_recording_item(slint::SharedString::default());
-
-                // 差量维护槽位：优先落入已有槽位，越界则追加
-                let defaults = app
-                    .keymap
-                    .action_to_chords
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_default();
-                let slots = app.config.shortcuts.entry(id.clone()).or_insert(defaults);
-                if slot < slots.len() {
-                    slots[slot] = chord;
-                } else {
-                    slots.push(chord);
-                }
-                app.config.save();
-                app.keymap = crate::ops::keymap::Keymap::new(&app.config.shortcuts);
-                app.sync_settings();
-                return EventResult::PreventDefault;
-            }
-            // 纯修饰键等无效输入：保持录制态，忽略
             return EventResult::PreventDefault;
         }
 
@@ -22239,6 +22240,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
             let Some(app) = app.upgrade() else { return };
             let Ok(mut app) = app.try_borrow_mut() else { return; };
             let key = format!("{}:{}", id, slot);
+            crate::logv!("[key] 开始录制 {key}");
             app.recording_shortcut = Some((id.to_string(), slot as usize));
             app.ui.set_settings_recording_item(key.into());
         });
