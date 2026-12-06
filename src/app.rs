@@ -7421,8 +7421,9 @@ impl App {
         fingerprint = fingerprint
             .wrapping_mul(31)
             .wrapping_add(!i18n::is_chinese(&self.config.language) as u64);
-        // 纳入 5 个分区的展开状态（任一状态切换均触发侧栏重绘）
+        // 纳入各分区的展开状态（任一状态切换均触发侧栏重绘）
         for exp in [
+            self.config.tabs_expanded,
             self.config.quick_expanded,
             self.config.recent_expanded,
             self.config.computer_expanded,
@@ -7469,6 +7470,7 @@ impl App {
         // 收起态 / 垂直标签页 / 标签区标题：都是「不进指纹但必须跟着刷新」的
         // 界面状态，重建侧栏时顺手推一遍（切语言后「标签页」也要换）。
         self.ui.set_sidebar_collapsed(self.config.sidebar_collapsed);
+        self.ui.set_sidebar_tabs_expanded(self.config.tabs_expanded);
         self.ui.set_vertical_tabs(self.config.vertical_tabs);
         self.ui.set_tabs_label(self.tr("标签页"));
 
@@ -14254,10 +14256,21 @@ impl App {
                         if self.config.sidebar_collapsed {
                             // 收起态：34px 面板图标把手 + n 个 34px 标签格 + 28px 的 +，
                             // 每个之间 2px 间距 → 34 + 34n + 28 + 2(n+1)。
-                            n * 36.0 + 64.0
+                            // 分区收起时标签格不画，但底部的 + 仍在原处。
+                            if self.config.tabs_expanded {
+                                n * 36.0 + 64.0
+                            } else {
+                                // 分区收起：34px 面板图标行 + 2px + 底部 28px 的 +。
+                                64.0
+                            }
                         } else {
                             // 展开态：30px 标题条 + n 个 34px 标签行，行间 2px → 30 + 36n。
-                            30.0 + n * 36.0
+                            30.0
+                                + if self.config.tabs_expanded {
+                                    n * 36.0
+                                } else {
+                                    0.0
+                                }
                         }
                     }
                     "header" => 30.0,
@@ -14849,6 +14862,7 @@ impl App {
         // 分区标题点击：切换展开/收起并持久化保存
         if let Some(key) = id.strip_prefix("header:") {
             let toggled = match key {
+                "tabs" => { self.config.tabs_expanded = !self.config.tabs_expanded; true }
                 "quick" => { self.config.quick_expanded = !self.config.quick_expanded; true }
                 "recent" => { self.config.recent_expanded = !self.config.recent_expanded; true }
                 "computer" => { self.config.computer_expanded = !self.config.computer_expanded; true }
@@ -21047,6 +21061,14 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         upgrade().on_sidebar_new_tab_requested(move || {
             let Some(app) = app.upgrade() else { return };
             defer_app_mut("sidebar_new_tab", &app, |app| {
+                // 「标签页」分区收起时点新增：先把分区展开，否则新标签的角标
+                // 在收起态的侧栏里根本看不见（用户视角就是「点了没反应」）。
+                if !app.config.tabs_expanded {
+                    app.config.tabs_expanded = true;
+                    app.config.save();
+                    app.sidebar_fingerprint = 0;
+                    app.sync_sidebar();
+                }
                 app.new_tab_from_current();
             });
         });

@@ -349,6 +349,12 @@ export component MainWindow inherits Window {
     in-out property <int> sidebar-tabs-push: 0;
     /// 侧栏收起（只显示图标）与「垂直标签页」开关，都由 Rust 持久化。
     in-out property <bool> sidebar-collapsed: false;
+    /// 「标签页」分区是否展开（Rust 持久化）：收起后只留标题行 / 图标行。
+    in-out property <bool> sidebar-tabs-expanded: true;
+
+    /// 收起态悬停的名称与行中心（侧栏内算好、由 `if` 子树里双向绑出来给卡片用）。
+    in-out property <string> sidebar-hover-name: "";
+    in-out property <length> sidebar-hover-y: 0px;
     in-out property <bool> vertical-tabs: false;
     /// 垂直标签页标题「标签页」（Rust 下发 i18n 文案）。
     in-out property <string> tabs-label: "";
@@ -420,6 +426,11 @@ export component MainWindow inherits Window {
         root.tab-drop-hit-top = -1;
         root.tab-drop-hit-side = -1;
         root.sidebar-drop-hit-live = "";
+        // 设置页盖住侧栏时侧栏被销毁，悬停名称会留在根属性上：进来就清掉，
+        // 否则关掉设置页会先闪一张旧卡片，直到鼠标再动一下。
+        if (root.settings-open) {
+            root.sidebar-hover-name = "";
+        }
     }
     /// 文件列表可视高度（Rust 只读，用于虚拟窗口计算；由 FileList 绑定）。
     in-out property <length> list-height;
@@ -1588,6 +1599,9 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     drop-cursor-x: root.drop-cursor-x;
                     drop-cursor-y: root.drop-cursor-y;
                     tabs-push: root.sidebar-tabs-push;
+                    tabs-expanded: root.sidebar-tabs-expanded;
+                    hover-name <=> root.sidebar-hover-name;
+                    hover-name-y <=> root.sidebar-hover-y;
                     drag-row: root.row-drag;
                     drag-dy: root.row-drag-dy;
                     row-slides: root.row-slides;
@@ -2108,6 +2122,41 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     }
                 }
             }
+            }
+
+            // ---- 收起态悬停名称卡片 ----
+            // 样式与侧栏拖动时被拎起来的那张卡片同一套（弹出底色 + 圆角 + 投影）。
+            // 画在这一层是因为卡片要伸进文件区：画在侧栏里会被文件区盖住。
+            if (!root.settings-open && root.sidebar-collapsed
+                && root.row-drag < 0 && root.tab-drag-index < 0
+                && root.sidebar-hover-name != "") : Rectangle {
+                x: root.sidebar-w + 1px;
+                y: max(4px, min(parent.height - self.height - 4px,
+                    root.sidebar-hover-y - self.height / 2));
+                // 宽度跟着名字长度走（与路径浮层同一套）：只有右边留 8px 的余量，
+                // 再长的名字在卡片内打省略号，不设下限。
+                width: max(0px, min(parent.width - root.sidebar-w - 10px,
+                    hover-name-text.preferred-width + 20px));
+                height: 26px;
+                border-radius: 6px;
+                background: Theme.dark ? Theme.bg-popup : Theme.bg-active-tab;
+                border-width: 1px;
+                border-color: Theme.dark ? #FFFFFF1F : #00000014;
+                drop-shadow-blur: 10px;
+                drop-shadow-color: Theme.dark ? #00000066 : #00000024;
+                drop-shadow-offset-y: 2px;
+
+                hover-name-text := Text {
+                    x: 10px;
+                    width: parent.width - 20px;
+                    height: 100%;
+                    text: root.sidebar-hover-name;
+                    color: Theme.text-primary;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    wrap: no-wrap;
+                    overflow: elide;
+                }
             }
 
             // 3. 拖拽热区浮层：跨骑在分界线上（左 4px / 右 4px），完全不占排版像素，静止完全透明。

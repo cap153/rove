@@ -82,6 +82,29 @@ export component Sidebar inherits Rectangle {
     in-out property <bool> staging-expanded: true;
     /// 收起态：整栏只剩图标（宽度由外层压到 46px），文字、容量条、暂存托盘都不画。
     in property <bool> collapsed: false;
+    /// 收起态悬停时机名：正在悬停的那一行的名称（空 = 没有）。名称卡片由主窗画 ——
+    /// 卡片要伸到侧栏右边界之外，画在这里会被后面的文件区盖住。
+    in-out property <string> hover-name: "";
+    /// 悬停卡片要对齐的那条线相对侧栏顶端的位置（像素）：其它分区是行中心，
+    /// 「标签页」那一整块是承载名称的那一行（面板图标行 / 标题行）的中心。
+    in-out property <length> hover-name-y: 0px;
+    /// 谁在悬停：条目用行号，标签用 1000 + 序号（两者不会撞号）。
+    /// 不能靠「名字是否相同」来清场 —— 同名标签、以及与标签同名的条目会互相误清。
+    private property <int> hover-slot: -1;
+    /// 收起 / 展开侧栏、「标签页」分区收起 / 展开、标签列表本身换掉：悬停的那一行
+    /// 可能已经不在了（或被裁剪移位），卡片会停在旧位置。一律先收起来。
+    changed collapsed => {
+        root.hover-slot = -1;
+        root.hover-name = "";
+    }
+    changed tabs-expanded => {
+        root.hover-slot = -1;
+        root.hover-name = "";
+    }
+    changed tabs => {
+        root.hover-slot = -1;
+        root.hover-name = "";
+    }
 
     // ---- 垂直标签页（标签条从顶栏搬进侧栏）----
     in property <bool> vertical-tabs: false;
@@ -90,6 +113,9 @@ export component Sidebar inherits Rectangle {
     in property <bool> tab-loading: false;
     /// 标签区标题（Rust 下发，走 i18n）。
     in property <string> tabs-label: "";
+    /// 「标签页」分区是否展开（与其它分区同一套收起/展开，状态由 Rust 持久化）。
+    /// 收起后：展开态侧栏只留标题行、收起态侧栏只留面板图标那一行（标签角标不画）。
+    in property <bool> tabs-expanded: true;
     /// 标签拖动交换的视觉状态，与顶栏标签条共用一套（两者不会同时显示）。
     in property <int> tab-drag-index: -1;
     in property <int> tab-drop-slot: -1;
@@ -232,7 +258,15 @@ export component Sidebar inherits Rectangle {
 
     flick := Flickable {
         // 滚动同样会移动行的 absolute-position，一并触发几何重发。
-        changed content-y => { root.geom-republish = true; }
+        // 悬停名称卡片的位置是按下发那一刻算好的常量，滚动后会跟行脱开：
+        // 滚轮一动就先把卡片收起来（鼠标再动一格会重新报）。
+        changed content-y => {
+            root.geom-republish = true;
+            if (root.hover-slot >= 0) {
+                root.hover-slot = -1;
+                root.hover-name = "";
+            }
+        }
         x: 0px;
         y: 0px;
         width: parent.width;
@@ -287,8 +321,11 @@ export component Sidebar inherits Rectangle {
                         // 展开态：30px 标题条 + n 个 34px 标签行，行间 2px → 30 + 36n。
                         height: item.id == "header:tabs"
                             ? (root.collapsed
-                                ? (root.tabs.length * 36px + 64px)
-                                : (30px + root.tabs.length * 36px))
+                                ? (root.tabs-expanded
+                                    ? (root.tabs.length * 36px + 64px)
+                                    // 分区收起：只剩 34px 面板图标行 + 2px + 底部 28px 的 +
+                                    : 64px)
+                                : (30px + (root.tabs-expanded ? root.tabs.length * 36px : 0px)))
                             : (item.kind == "header" ? 30px : (item.kind == "drive" && !root.collapsed ? 48px : 34px));
                         background: transparent;
                         // 被拖起的行抬到最上层，直接盖过正在让位的邻居；
@@ -336,6 +373,12 @@ export component Sidebar inherits Rectangle {
                             }
                         }
 
+                        /// 悬停卡片要对齐的那条线：整块里承载名称的是最上面一行
+                        /// （收起侧栏时是 34px 面板图标行，展开侧栏时是 30px 标题行），
+                        /// 其余分区整行就是那一行，取行中心。
+                        private property <length> label-line-y:
+                            item.id != "header:tabs" ? self.height / 2
+                                : (root.collapsed ? 17px : 15px);
                         private property <bool> dragging: root.drag-row == i;
                         /// 这一行是被拖分区标题的展开子项：跟手位移与标题一致，
                         /// 并抬到普通行之上（但不盖过被拖的那张卡片）。
@@ -383,6 +426,26 @@ export component Sidebar inherits Rectangle {
                                     root.row_drag(i, 1, self.mouse-y);
                                 }
                             }
+
+                            // 收起态悬停：把这一行的名称与中心位置报上去，由主窗弹卡片。
+                            // `changed` 不为初始值触发，建行时补一次（与落点命中同理）。
+                            changed has-hover => {
+                                if (self.has-hover) {
+                                    root.hover-slot = i;
+                                    root.hover-name = item.label;
+                                    root.hover-name-y = self.absolute-position.y - root.absolute-position.y + sec-row.label-line-y;
+                                } else if (root.hover-slot == i) {
+                                    root.hover-slot = -1;
+                                    root.hover-name = "";
+                                }
+                            }
+                            init => {
+                                if (self.has-hover) {
+                                    root.hover-slot = i;
+                                    root.hover-name = item.label;
+                                    root.hover-name-y = self.absolute-position.y - root.absolute-position.y + sec-row.label-line-y;
+                                }
+                            }
                         }
 
                         // 外层槽位格（含 item-ta）永远不动，只有这张卡片在滑。
@@ -425,11 +488,17 @@ export component Sidebar inherits Rectangle {
                                         source: Theme.dark
                                             ? @image-url("../assets/ui/panels-top-left-on-dark.png")
                                             : @image-url("../assets/ui/panels-top-left-on-light.png");
+                                        // 分区收起时没有三角形，图标也一起换成主题色（紫 / 绿）。
+                                        colorize: root.tabs-expanded ? transparent : Theme.accent;
                                     }
 
                                     Text {
                                         text: root.tabs-label;
-                                        color: item-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+                                        // 这一行右侧被 + 占着，没有三角形指示展开状态：
+                                        // 收起时标题改用主题色（暗色紫 / 亮色绿）提示「里面有东西」。
+                                        color: !root.tabs-expanded
+                                            ? Theme.accent
+                                            : (item-ta.has-hover ? Theme.text-primary : Theme.text-secondary);
                                         font-size: 11px;
                                         font-weight: 600;
                                         vertical-alignment: center;
@@ -500,9 +569,15 @@ export component Sidebar inherits Rectangle {
                                     source: Theme.dark
                                         ? @image-url("../assets/ui/panels-top-left-on-dark.png")
                                         : @image-url("../assets/ui/panels-top-left-on-light.png");
+                                    // 收起侧栏时这里没有文字，收起分区只能靠这枚图标表态。
+                                    colorize: root.tabs-expanded ? transparent : Theme.accent;
                                     opacity: item-ta.has-hover ? 1.0 : 0.82;
                                 }
                             }
+
+                            if (root.tabs-expanded) : VerticalLayout {
+                                width: 100%;
+                                spacing: 2px;
 
                             for tab[ti] in root.tabs : tab-slot := Rectangle {
                                 width: parent.width;
@@ -672,6 +747,18 @@ export component Sidebar inherits Rectangle {
                                         root.sidebar_tab_activated(tab.id);
                                     }
 
+                                    // 收起态悬停单个标签：卡片显示标签名（收起后只剩角标）。
+                                    changed has-hover => {
+                                        if (self.has-hover) {
+                                            root.hover-slot = 1000 + ti;
+                                            root.hover-name = tab.title;
+                                            root.hover-name-y = self.absolute-position.y - root.absolute-position.y + self.height / 2;
+                                        } else if (root.hover-slot == 1000 + ti) {
+                                            root.hover-slot = -1;
+                                            root.hover-name = "";
+                                        }
+                                    }
+
                                     pointer-event(event) => {
                                         if (event.kind == PointerEventKind.down && event.button == PointerEventButton.middle) {
                                             root.sidebar_tab_closed(tab.id);
@@ -764,8 +851,10 @@ export component Sidebar inherits Rectangle {
                                     }
                                 }
                             }
+                            }
 
-                            // 收起态：新增标签页的 + 放在所有标签下方。
+                            // 收起态：新增标签页的 + 放在最下方 —— 分区收起时也照样在
+                            // 这里（只是上面的标签角标不画了），不跟着分区一起消失。
                             if (root.collapsed) : Rectangle {
                                 width: parent.width;
                                 height: 28px;

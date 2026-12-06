@@ -123,6 +123,8 @@ pub struct Config {
     pub staging_expanded: bool,
     /// 「最近使用」是否展开（默认 false 收起）。
     pub recent_expanded: bool,
+    /// 「标签页」分区是否展开（默认 true 展开）。收起后只留标题行。
+    pub tabs_expanded: bool,
     /// 「快速访问」是否展开（默认 true 展开）。
     pub quick_expanded: bool,
     /// 「此电脑」是否展开（默认 true 展开）。
@@ -408,6 +410,7 @@ impl Default for Config {
             vertical_tabs: false,
             staging_expanded: true,
             recent_expanded: false, // 默认收起
+            tabs_expanded: true,    // 默认展开
             quick_expanded: true,   // 默认展开
             computer_expanded: true,// 默认展开
             network_expanded: true, // 默认展开
@@ -541,6 +544,9 @@ impl Config {
         }
         if let Some(expanded) = json.get("recent_expanded").and_then(|v| v.as_bool()) {
             config.recent_expanded = expanded;
+        }
+        if let Some(expanded) = json.get("tabs_expanded").and_then(|v| v.as_bool()) {
+            config.tabs_expanded = expanded;
         }
         if let Some(expanded) = json.get("quick_expanded").and_then(|v| v.as_bool()) {
             config.quick_expanded = expanded;
@@ -915,6 +921,7 @@ impl Config {
             "vertical_tabs": self.vertical_tabs,
             "staging_expanded": self.staging_expanded,
             "recent_expanded": self.recent_expanded,
+            "tabs_expanded": self.tabs_expanded,
             "quick_expanded": self.quick_expanded,
             "computer_expanded": self.computer_expanded,
             "network_expanded": self.network_expanded,
