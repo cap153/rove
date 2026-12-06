@@ -446,6 +446,7 @@ pub const ZH: &[&str] = &[
     "已剪切 {} 项", // 428
     "已复制 {} 项", // 429
     "垂直标签页", // 430
+    "副本", // 431
 ];
 
 pub const EN: &[&str] = &[
@@ -881,6 +882,8 @@ pub const EN: &[&str] = &[
     "Cut {} items", // 428
     "Copied {} items", // 429
     "Vertical tabs", // 430
+    // 拖拽卡片上跟在动词后面的半句：「复制」+「副本」/「Copy」+「 here」。
+    " here", // 431
 ];
 
 /// 把设置里的语言选项解析成实际使用的字典。
@@ -969,6 +972,7 @@ mod tests {
             "打开",
             "禁止移动自己",
             "禁止删除自己",
+            "副本",
         ] {
             assert!(
                 text_index().contains_key(key),

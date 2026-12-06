@@ -55,6 +55,36 @@ pub static IS_DRAGGING: AtomicBool = AtomicBool::new(false);
 #[allow(dead_code)]
 pub static DRAG_RELEASED: AtomicBool = AtomicBool::new(false);
 
+/// 拖拽循环里最后一次拿到的修饰键状态（OLE 的 `QueryContinueDrag` 参数）。
+///
+/// 松手之后要等一小会儿才判落点（见 `process_dropped_paths` 的 120ms）：那会儿
+/// 用户往往已经松开了 Ctrl / Shift，`GetKeyState` 现读必然偏。这里把每次回调
+/// 拿到的 `grfKeyState` 连同时刻记下来，判落点时取「松手前最后一眼」。
+static KEY_STATE_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static KEY_STATE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 记下拖拽循环里的修饰键状态（`MK_CONTROL` / `MK_SHIFT` 位）。
+pub fn note_drag_keys(key_state: u32) {
+    KEY_STATE_BITS.store(key_state, Ordering::Relaxed);
+    KEY_STATE_MS.store(crate::app::now_ms(), Ordering::Relaxed);
+}
+
+/// 刚刚拖过的那一下，松手时按没按 Ctrl / Shift。
+///
+/// 只在「两秒内拖过」时返回：超过这个窗口的一律当成没有（比如之后从别的程序
+/// 拖进来的那一次不能沿用上一回的状态）。
+pub fn drag_keys_recent() -> Option<(bool, bool)> {
+    const MK_SHIFT: u32 = 0x0004;
+    const MK_CONTROL: u32 = 0x0008;
+    const FRESH_MS: u64 = 2_000;
+    let ms = KEY_STATE_MS.load(Ordering::Relaxed);
+    if ms == 0 || crate::app::now_ms().saturating_sub(ms) > FRESH_MS {
+        return None;
+    }
+    let bits = KEY_STATE_BITS.load(Ordering::Relaxed);
+    Some((bits & MK_CONTROL != 0, bits & MK_SHIFT != 0))
+}
+
 /// 最近一次拖放是否是「松手」结束的。
 #[cfg(windows)]
 #[allow(dead_code)]
@@ -172,6 +202,8 @@ fn drag_out_impl(
             if escape_pressed.as_bool() {
                 return DRAGDROP_S_CANCEL;
             }
+            // 松手判落点时要用「松手前最后一眼」的修饰键状态（见 `drag_keys_recent`）。
+            note_drag_keys(key_state.0);
             // 左键已松开 → 触发放置
             if key_state & MK_LBUTTON == MODIFIERKEYS_FLAGS(0) {
                 // 记下来：拖到 rove 自己的面包屑这类「无 IDropTarget」的区域，

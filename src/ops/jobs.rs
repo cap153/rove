@@ -37,6 +37,11 @@ pub enum JobKind {
     /// 从回收站**复制**出来（Ctrl 拖出 / Ctrl+C 后粘贴）：按原名落到目标目录，
     /// 回收站里的条目保持不动。
     RestoreCopy { keys: Vec<PathBuf>, dest_dir: PathBuf },
+    /// 原地生成副本（Ctrl 按住却落在原目录）：条目的新路径已由调用方按
+    /// 「名称 - 副本」「名称 - 副本 (2)」算好（见 `unique_dest`），这里只负责复制。
+    /// 走这条而不是 Shell 的复制，是因为源和目标是同一个目录 —— Shell 那边
+    /// 会当成「文件已在目标目录里」而什么都不做。
+    Duplicate { items: Vec<(PathBuf, PathBuf)> },
 }
 
 impl JobKind {
@@ -46,6 +51,7 @@ impl JobKind {
             JobKind::Delete { paths, .. } => paths.len(),
             JobKind::RestoreRecycle { keys } => keys.len(),
             JobKind::RestoreMove { keys, .. } | JobKind::RestoreCopy { keys, .. } => keys.len(),
+            JobKind::Duplicate { items } => items.len(),
             JobKind::History { .. } => 1,
         }
     }
@@ -219,6 +225,7 @@ fn run_job(
         JobKind::RestoreCopy { keys, dest_dir } => {
             run_restore_copy(keys, dest_dir, status, cancel, en)
         }
+        JobKind::Duplicate { items } => run_duplicate(items, status, cancel, en),
     }
 }
 
@@ -1229,6 +1236,86 @@ pub fn unique_dest(dest_dir: &Path, name: &str) -> PathBuf {
 ///
 /// Windows 上也用它：「从回收站复制出来」按原名落盘，Shell 的复制引擎给的是
 /// `$RXXXX` 存储名，用不上。
+/// 原地生成副本：`items` 是（源, 已经算好的新路径）对。
+///
+/// 复制引擎用 Rove 自己那份（`copy_recursive`）：目标路径由我们命名，
+/// 不会覆盖任何已有条目（`unique_dest` 已经避开撞名）。
+fn run_duplicate(
+    items: &[(PathBuf, PathBuf)],
+    status: &Arc<Mutex<JobStatus>>,
+    cancel: &Arc<AtomicBool>,
+    en: bool,
+) -> JobSummary {
+    let mut affected: Vec<PathBuf> = Vec::new();
+    for (_, dst) in items {
+        if let Some(parent) = dst.parent() {
+            if !affected.iter().any(|d| d == parent) {
+                affected.push(parent.to_path_buf());
+            }
+        }
+    }
+    let mut created: Vec<PathBuf> = Vec::new();
+    let mut failed = 0usize;
+    let mut cancelled = false;
+    let mut last_error: Option<String> = None;
+    for (i, (src, dst)) in items.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            // 中途取消：已经复制出来的照样要能撤消（否则那就是「删不掉的垃圾」）。
+            cancelled = true;
+            break;
+        }
+        let name = dst
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if let Ok(mut s) = status.lock() {
+            s.done = i;
+            s.current = name.clone();
+        }
+        match copy_recursive(src, dst) {
+            Ok(()) => created.push(dst.clone()),
+            Err(e) => {
+                failed += 1;
+                crate::logal!("!! [copy] 原地副本失败 {:?} → {:?}: {e}", src, dst);
+                last_error = Some(format!("{name}: {e}"));
+            }
+        }
+    }
+    let n = created.len();
+    let message = match (n, last_error, cancelled) {
+        (_, _, true) => tf(en, "已取消（已创建 {} 个副本）", "Cancelled ({} copies created)", &[n.to_string()]),
+        (0, Some(e), _) => tf(
+            en,
+            "创建副本失败：{}",
+            "Could not create the copies: {}",
+            &[e],
+        ),
+        (0, None, _) => t(en, "没有可复制的条目", "Nothing to copy"),
+        _ => tf(en, "已创建 {} 个副本", "Created {} copies", &[n.to_string()]),
+    };
+    let recorded = if n > 0 {
+        Some(crate::ops::undo::Kind::Copy {
+            sources: items.iter().map(|(s, _)| s.clone()).collect(),
+            dest: items
+                .first()
+                .and_then(|(_, d)| d.parent().map(|p| p.to_path_buf()))
+                .unwrap_or_default(),
+            created: created.clone(),
+        })
+    } else {
+        None
+    };
+    JobSummary {
+        message,
+        affected_dirs: affected,
+        failed,
+        outcome: JobOutcome::Other,
+        recorded,
+        select: created,
+        ..Default::default()
+    }
+}
+
 pub fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     let meta = std::fs::metadata(src).map_err(|e| e.to_string())?;
     if meta.is_dir() {
@@ -1382,6 +1469,27 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("old.txt")).unwrap(), b"theirs");
         assert_eq!(std::fs::read(dir.join("new.txt")).unwrap(), b"ours");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 同目录 Ctrl 拖放：生成副本，原文件不动，可撤消、可揭示。
+    #[test]
+    fn duplicate_keeps_the_original_and_names_the_copy() {
+        let base = std::env::temp_dir().join("rove-test-duplicate");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let src = base.join("a.txt");
+        std::fs::write(&src, b"hello").unwrap();
+        let dst = unique_dest(&base, "a.txt");
+        let status = Arc::new(Mutex::new(JobStatus::default()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let summary = run_duplicate(&[(src.clone(), dst.clone())], &status, &cancel, true);
+        assert!(src.exists(), "原文件不能被改动");
+        assert!(dst.exists(), "副本没落地：{dst:?}");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"hello");
+        assert_eq!(summary.select, vec![dst.clone()]);
+        assert_eq!(summary.failed, 0);
+        assert!(summary.recorded.is_some(), "副本要能撤消");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

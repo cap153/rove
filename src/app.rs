@@ -1364,6 +1364,10 @@ pub struct App {
     /// 多选状态下按下某个「已选中行」时，先保留多选以便批量拖出；
     /// 若直到 Up 都没发生拖动，才把选择集塌缩成该行单选（资源管理器语义）。
     pending_single_click: Option<PathBuf>,
+    /// 按住 Ctrl 按在**已选中**的行上：这一下有可能变成拖拽，取消选中要推迟到
+    /// 抬手且全程没拖动时才做（资源管理器同款）。立刻取消的话，Ctrl 拖出一批
+    /// 文件之后松手，被按住的那一个会从选中集里消失，只剩其余几项。
+    pending_ctrl_toggle: Option<PathBuf>,
     /// Shell 背景菜单（含系统「新建 → 文本文档」）弹出前的目录快照：
     /// Shell 把「新建」命令直接交回系统执行，Rove 拿不到新建项路径（zsdesk
     /// 也只对自己的 NewFolder 命令用 IFileOperation::PostNewItem 回传）。
@@ -1481,6 +1485,9 @@ pub struct App {
     drop_timer: Timer,
     /// 拖出待定手势：(按下时行局部 x, y, 待拖路径)。
     drag_pending: Option<(f32, f32, Vec<PathBuf>)>,
+    /// 按下时按着 Shift：选中集是在按下**之后**才扩展成区间的，快照里没有新区间，
+    /// 真正开始拖的那一刻要按当时的选中集重取一次。
+    drag_pending_use_selection: bool,
     /// 最近一次「落到面包屑 / 侧栏条目 / 回收站」的拖放：`(路径, 时刻)`。
     ///
     /// 一次放下会被两条路各看见一次 —— 窗口自己的放下事件（`process_external_drop`）
@@ -1493,6 +1500,11 @@ pub struct App {
     /// 期间光标早就可能移开了（松手后手一动就偏），落点会算到别的地方去。
     /// 所以在事件到达的那一瞬间就把坐标记下来。
     drop_cursor: Option<(f32, f32)>,
+    /// 放下那一刻是否按着 Ctrl。落点判定在 120ms 之后才跑，那时用户往往已经
+    /// 松开了修饰键 —— 用「此刻再读」会把「按住 Ctrl 松手」误判成普通放下。
+    drop_ctrl: bool,
+    /// 放下那一刻是否按着 Shift（同上：判落点时再读已经晚了）。
+    drop_shift: bool,
     /// 快速访问里**已经不存在的路径**（小写字符串）。
     ///
     /// 固定的文件夹被删掉之后，配置里的那条记录还在，侧栏就会一直挂着它。
@@ -1910,6 +1922,7 @@ impl App {
             menu_anchor_path: None,
             last_left_press_row: None,
             pending_single_click: None,
+            pending_ctrl_toggle: None,
             archive_scan_pending: false,
             archive_extract_picking: false,
             settings_program_picking: false,
@@ -1959,8 +1972,11 @@ impl App {
             dir_mtimes: HashMap::new(),
             drop_timer: Timer::default(),
             drag_pending: None,
+            drag_pending_use_selection: false,
             zone_drop: None,
             drop_cursor: None,
+            drop_ctrl: false,
+            drop_shift: false,
             quick_missing: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashSet::new(),
             )),
@@ -17681,7 +17697,9 @@ impl App {
 
         // 任务里才确定的落地路径（「从回收站剪切粘贴」）：滚进视野并选中。
         if !summary.select.is_empty() {
-            self.reveal_pane = Some(self.state.active().active_pane);
+            // 已经指定过目标栏（跨分屏拖放时由拖放侧记下）就别覆盖成聚焦栏。
+            let active_pane = self.state.active().active_pane;
+            self.reveal_pane.get_or_insert(active_pane);
             self.scroll_to_paths = summary.select.clone();
             self.scroll_select = true;
         }
@@ -18389,6 +18407,17 @@ impl App {
                         }
                     }
                 }
+                // 按住 Ctrl 按在已选中行、但全程没拖动：此刻才把它从选中集里去掉。
+                if let Some(p) = self.pending_ctrl_toggle.take() {
+                    let tab = self.state.active_mut().active_mut();
+                    if tab.selection.remove(&p) {
+                        tab.anchor = Some(p);
+                        self.visible_cache = None;
+                        self.visible_cache_right = None;
+                        self.refresh_visible_rows();
+                        self.sync_status();
+                    }
+                }
                 // 多选下按在已选中行、但全程没拖动：此刻才塌缩成该行单选。
                 // 若已发起拖出，pending 会在 Move 分支被清掉，这里不再改动选择集
                 // （批量拖放后保持多选是符合资源管理器语义的）。
@@ -18443,7 +18472,21 @@ impl App {
                 if !ready {
                     return;
                 }
-                if let Some(paths) = drag_gesture_paths(&self.drag_pending, gx, gy) {
+                if let Some(mut paths) = drag_gesture_paths(&self.drag_pending, gx, gy) {
+                    // Shift 按下：选中集是按下之后才扩展的，快照里只有按下前的那一份。
+                    // 真正开拖时按当时的选中集取一次（资源管理器同款：Shift 拖是
+                    // 「移动这一整段区间」）。
+                    if self.drag_pending_use_selection {
+                        let pane = self.state.active().active();
+                        let pressed = paths.first().cloned();
+                        if pane.selection.len() > 1
+                            && pressed
+                                .as_ref()
+                                .is_some_and(|p| pane.selection.contains(p))
+                        {
+                            paths = pane.selected_paths();
+                        }
+                    }
                     // 一行收尾：真机再出现「点击就拖动」时，这行能区分
                     // 「手真的动了」和「坐标被重排带歪」。（逐帧打印会刷屏，
                     // 只在真的要开始拖拽时记。）
@@ -18459,8 +18502,10 @@ impl App {
                         );
                     }
                     self.drag_pending = None;
-                    // 已经真正开始拖出：不要再塌缩选择集，也不要事后重命名。
+                    // 已经真正开始拖出：不要再塌缩选择集、不要再取消按住的那一项，
+                    // 也不要事后重命名。
                     self.pending_single_click = None;
+                    self.pending_ctrl_toggle = None;
                     self.cancel_rename_defer();
                     self.ui.invoke_set_drag_armed(false);
                     self.begin_drag_out(paths);
@@ -18582,8 +18627,9 @@ impl App {
                 let second_press_on_row =
                     self.last_left_press_row.as_deref() == Some(path.as_path());
                 self.last_left_press_row = Some(path.clone());
-                // 新的一次按下：丢掉上一次未完成的「延迟塌缩单选」。
+                // 新的一次按下：丢掉上一次未完成的「延迟塌缩单选 / 延迟取消选中」。
                 self.pending_single_click = None;
+                self.pending_ctrl_toggle = None;
                 // 双击检测在 Rust 侧做（有效双击间隔内同一路径二次按下）：
                 // 不依赖 Slint 的 double-clicked，行模型重建也不会打断判定。
                 let now = std::time::Instant::now();
@@ -18615,7 +18661,10 @@ impl App {
                     let pane = self.state.active().active();
                     let multi = pane.selection.len() > 1;
                     let row_selected = pane.selection.contains(&path);
-                    let paths = if !ctrl && !shift && multi && row_selected {
+                    // Ctrl 按住也要整批拖：多选之后按住 Ctrl 拖动是「复制这一批」，
+                    // 只带当前那一行的话，复制出来的也只有一行（真机报过）。
+                    // Ctrl 单击的「切换选中」走的是松手后的点击判定，不受这里影响。
+                    let paths = if multi && row_selected && !shift {
                         pane.selected_paths()
                     } else {
                         vec![path.clone()]
@@ -18631,6 +18680,7 @@ impl App {
                     let scale = self.ui.window().scale_factor() as f32;
                     let (gx, gy) = cursor_pos_logical(scale).unwrap_or((x, y));
                     self.drag_pending = Some((gx, gy, drag_paths));
+                    self.drag_pending_use_selection = shift;
                     self.drag_armed_at = Some(std::time::Instant::now());
                     // 按下那一刻光标还在滑（触控板「点着滑」/ 高 DPI 鼠标的常态）。
                     // 只把这个当「门槛抬高」的信号，不当「这是点击」的判决：
@@ -18688,7 +18738,9 @@ impl App {
                 );
                 if ctrl {
                     if tab.selection.contains(&path) {
-                        tab.selection.remove(&path);
+                        // 推迟到抬手（且没拖动）再取消：Ctrl 拖拽要带走整批，
+                        // 中途把按住的这一个从选中集里删掉，松手后它就掉队了。
+                        self.pending_ctrl_toggle = Some(path.clone());
                     } else {
                         tab.selection.insert(path.clone());
                     }
@@ -19029,6 +19081,7 @@ impl App {
                 fmt_to: self.tr("到").to_string(),
                 recycle_name: self.tr("回收站").to_string(),
                 fmt_none: self.tr("没有可放置的位置").to_string(),
+                word_copy_suffix: self.tr("副本").to_string(),
                 lnk_targets: self.lnk_targets.clone(),
             };
             // 拖拽期间落点要在**不碰磁盘**的前提下判断「这一行的快捷方式指向
@@ -19404,9 +19457,61 @@ impl App {
             }
         }
 
-        // 4. 防止原地拖放或拖入自身子目录
+        // 修饰键取「松手前最后一眼」：拖拽循环每次回调都会记一遍（`QueryContinueDrag`
+        // 拿到的就是那一刻的真实键盘状态），距真正放下只有几毫秒。这里是 120ms
+        // 之后，按着 Ctrl 松手后用户往往已经松开，此刻现读会判成普通放下。
+        // 没有这条记录（从别的程序拖进来）时，退回「收到放下事件那一刻」的采样。
+        let from_drag = crate::sys::dnd::drag_keys_recent();
+        let (ctrl, shift) = from_drag.unwrap_or((self.drop_ctrl, self.drop_shift));
+        logv!(
+            "[drag] 处理放下 n={} ctrl={} shift={} 来源={}",
+            paths.len(),
+            ctrl,
+            shift,
+            if from_drag.is_some() { "拖拽循环" } else { "放下瞬间" }
+        );
+
+        // 4. 防止原地拖放或拖入自身子目录。
+        //    同一目录下默认是「移动」，等于什么都不做，直接忽略；
+        //    但按住 Ctrl 时与资源管理器一致 —— 在原地生成一份副本
+        //    （「名称 - 副本」「名称 - 副本 (2)」）。
         if paths.iter().all(|p| p.parent() == Some(target_dir.as_path())) {
-            return; // 同一目录下移动/复制，直接忽略
+            if !ctrl {
+                return;
+            }
+            let items: Vec<(PathBuf, PathBuf)> = paths
+                .iter()
+                .map(|src| {
+                    let name = src
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    (
+                        src.clone(),
+                        crate::ops::jobs::unique_dest(&target_dir, &name),
+                    )
+                })
+                .collect();
+            logln!(
+                "[drag] 同目录 + Ctrl：原地生成 {} 个副本 -> {:?}",
+                items.len(),
+                target_dir
+            );
+            // 新条目名字由我们定，揭示列表直接用它（`expect_new_entries` 只会
+            // 按原名预测，对副本是错的）。
+            if self
+                .state
+                .active()
+                .panes
+                .get(target_pane)
+                .is_some_and(|p| p.path.as_deref() == Some(target_dir.as_path()))
+            {
+                self.reveal_pane = Some(target_pane);
+                self.scroll_to_paths = items.iter().map(|(_, d)| d.clone()).collect();
+                self.scroll_select = !self.scroll_to_paths.is_empty();
+            }
+            self.submit_job(JobKind::Duplicate { items });
+            return;
         }
         // 搜索状态下落到本栏空白处 = 目标就是搜索根目录：结果里子文件夹中的
         // 文件会被搬到根上，属于误操作，直接拒绝。落到具体文件夹行（上面
@@ -19434,8 +19539,6 @@ impl App {
         }
 
         // 5. 判定是复制还是移动（修饰键优先，否则同盘移动、跨盘复制）
-        let ctrl = key_down(VK_CONTROL);
-        let shift = key_down(VK_SHIFT);
         let is_move = if ctrl {
             false
         } else if shift {
@@ -19544,6 +19647,17 @@ impl App {
                     return;
                 }
             }
+            // 按住 Ctrl 按在已选中行、松手落在空白层：和落在行上一样，
+            // 没拖动就把它从选中集里去掉（否则这次「切换」会留到下一次点击才生效）。
+            if let Some(p) = self.pending_ctrl_toggle.take() {
+                let tab = self.state.active_mut().active_mut();
+                if tab.selection.remove(&p) {
+                    self.visible_cache = None;
+                    self.visible_cache_right = None;
+                    self.refresh_visible_rows();
+                    self.sync_status();
+                }
+            }
             self.on_blank_click(x, y);
             return;
         }
@@ -19597,6 +19711,7 @@ impl App {
                 }
                 self.last_click = Some((path.clone(), now));
                 self.pending_single_click = None;
+                self.pending_ctrl_toggle = None;
                 let ctrl = key_down(VK_CONTROL);
                 let tab = self.state.active_mut().active_mut();
                 if ctrl {
@@ -20557,6 +20672,15 @@ fn setup_keyboard(app: &Rc<RefCell<App>>) {
             // 落点判定要等 120ms 之后才跑，光标必须现在记（松手后手一动就偏）。
             let scale = app.ui.window().scale_factor();
             app.drop_cursor = cursor_window_logical(&app.ui, scale);
+            // 修饰键同理：按着 Ctrl 松手、随后手离开键盘，再读就已经是「没按」。
+            app.drop_ctrl = key_down(VK_CONTROL);
+            app.drop_shift = key_down(VK_SHIFT);
+            logv!(
+                "[drag] 收到放下的文件 {:?} ctrl={} shift={}",
+                path,
+                app.drop_ctrl,
+                app.drop_shift
+            );
             let timer_app = key_app.clone();
             app.drop_timer.start(
                 TimerMode::SingleShot,
@@ -22980,6 +23104,8 @@ struct PendingDrag {
     /// 连接词（中文「到」/ 英文「 to 」），后面紧接目标名。
     fmt_to: String,
     fmt_none: String,
+    /// 同目录 + Ctrl（原地生成副本）时卡片写「复制副本」。
+    word_copy_suffix: String,
     /// 落到程序上时用的动词（中文「打开」/ 英文「Open」）。
     verb_open: String,
     /// 拖的东西里有 Rove 自己：移动 / 删除要拦，卡片直接写禁止原因。
@@ -23077,12 +23203,13 @@ fn run_pending_drag() {
         let drag_srcs = pending.paths.clone();
         let pane_dirs = pending.pane_dirs.clone();
         let pane_rows = pending.pane_rows.clone();
-        let (verb_copy, verb_move, verb_delete, fmt_to, fmt_none) = (
+        let (verb_copy, verb_move, verb_delete, fmt_to, fmt_none, word_copy_suffix) = (
             pending.verb_copy.clone(),
             pending.verb_move.clone(),
             pending.verb_delete.clone(),
             pending.fmt_to.clone(),
             pending.fmt_none.clone(),
+            pending.word_copy_suffix.clone(),
         );
         // 回收站没有路径，名字直接取本地化的「回收站」。
         let recycle_name = pending.recycle_name.clone();
@@ -23328,14 +23455,21 @@ fn run_pending_drag() {
                 hover_index_right = -1;
             }
 
+            // 同目录 + Ctrl：与放下侧一致 —— 原地生成副本，卡片写「复制副本」。
+            // 不按修饰键时这一下仍然是「什么都没发生」，照旧显示没有落点。
+            let mut same_dir_copy = false;
             if let Some(dir) = &target {
-                let useless = drag_srcs.iter().any(|p| dir == p || dir.starts_with(p))
-                    || drag_srcs
-                        .iter()
-                        .all(|p| p.parent() == Some(dir.as_path()));
-                if useless {
+                let into_itself = drag_srcs.iter().any(|p| dir == p || dir.starts_with(p));
+                if into_itself {
                     target = None;
                     hover_index = -1;
+                } else if drag_srcs.iter().all(|p| p.parent() == Some(dir.as_path())) {
+                    if key_down(VK_CONTROL) {
+                        same_dir_copy = true;
+                    } else {
+                        target = None;
+                        hover_index = -1;
+                    }
                 }
             }
 
@@ -23361,6 +23495,10 @@ fn run_pending_drag() {
                     (verb_delete.clone(), fmt_to.clone(), recycle_name.clone(), 3)
                 }
                 (None, None) => (String::new(), fmt_none.clone(), String::new(), 0),
+                // 原地生成副本：「复制」按动词上色，「副本」跟正文同色。
+                (None, Some(_)) if same_dir_copy => {
+                    (verb_copy.clone(), word_copy_suffix.clone(), String::new(), 1)
+                }
                 (None, Some(dir)) => {
                     let name = dir
                         .file_name()
