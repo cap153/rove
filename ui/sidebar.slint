@@ -80,6 +80,8 @@ export component Sidebar inherits Rectangle {
     in-out property <bool> loading: false;
     in-out property <[StagingItem]> staging-items: [];
     in-out property <bool> staging-expanded: true;
+    /// 拖动中的指针压在暂存盘上（Rust 每帧写）。
+    in-out property <bool> staging-drop-hover: false;
     /// 收起态：整栏只剩图标（宽度由外层压到 46px），文字、容量条、暂存托盘都不画。
     in property <bool> collapsed: false;
     /// 收起态悬停时机名：正在悬停的那一行的名称（空 = 没有）。名称卡片由主窗画 ——
@@ -104,6 +106,16 @@ export component Sidebar inherits Rectangle {
     changed tabs => {
         root.hover-slot = -1;
         root.hover-name = "";
+    }
+
+    /// 指针是否落在暂存盘上（拖动落点判定用，外面调不到 if 子树里的 id）。
+    public function staging-hit(wx: length, wy: length) -> bool {
+        return tray.contains(wx, wy);
+    }
+
+    /// 新条目加进暂存盘：让托盘列表滚到末尾（外面调不到 if 子树里的 id）。
+    public function staging-scroll-to-end() {
+        tray.scroll-to-end();
     }
 
     /// 拖拽文件时：指针（窗口坐标）落在本栏里就按边缘把列表滚一格。
@@ -1243,6 +1255,7 @@ export component Sidebar inherits Rectangle {
         width: parent.width;
         items: root.staging-items;
         expanded <=> root.staging-expanded; // 使用 <=> 双向绑定，确保托盘折叠状态实时传回外层
+        drop-hover <=> root.staging-drop-hover;
         item_removed(index) => {
             root.staging_item_removed(index);
         }

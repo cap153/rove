@@ -5,8 +5,39 @@ import { Theme, StagingItem, IconClose, IconBrushCleaning } from "common.slint";
 // 支持折叠（仅剩标题栏）、单项移除、全部清空。
 export component StagingTray inherits Rectangle {
     in-out property <[StagingItem]> items: [];
+    /// 拖动中的指针正压在本托盘上（由 Rust 每帧写，落点高亮用）。
+    in-out property <bool> drop-hover: false;
+
+    /// 指针（窗口坐标）是否落在本托盘上：拖动反馈与放下判定共用这一处。
+    public function contains(wx: length, wy: length) -> bool {
+        if (!self.visible) {
+            return false;
+        }
+        let p = self.absolute-position;
+        return wx >= p.x && wx <= p.x + self.width && wy >= p.y && wy <= p.y + self.height;
+    }
+
+    /// 新条目加进来了：把列表滚到末尾，让它落在看得见的地方。
+    ///
+    /// 内容高度要等这一帧布局完才更新，所以先滚一次（可能被旧范围夹住），
+    /// 再由 `content-height` 的变化补一次。
+    public function scroll-to-end() {
+        self.scroll-end-pending = true;
+        staging-flick.content-y = min(0px, staging-flick.height - staging-flick.content-height);
+    }
+
+    private property <bool> scroll-end-pending: false;
+
+    // 这一趟没等到内容高度变化（列表本来就没超出一屏）：到点就把标记清掉。
+    // 不清的话它会一直挂着，以后某次「删掉一项、高度变了」会把列表莫名滚到末尾。
+    Timer {
+        interval: 150ms;
+        running: root.scroll-end-pending;
+        triggered => { root.scroll-end-pending = false; }
+    }
+
     /// 拖拽文件时：指针（窗口坐标）落在暂存盘列表里就按边缘滚一格。
-    /// 返回 true = 真的滚了。
+    /// 返回 0 = 没动，7 = 向上滚了一格，8 = 向下滚了一格。
     public function drag-scroll-tick(wx: length, wy: length) -> int {
         if (!self.visible || !root.expanded || root.items.length == 0) {
             return 0;
@@ -124,13 +155,13 @@ export component StagingTray inherits Rectangle {
                 }
 
                 if (root.items.length > 0) : Rectangle {
-                    width: 18px;
+                    width: max(18px, min(34px, badge-text.preferred-width + 8px));
                     height: 16px;
                     y: (parent.height - 16px) / 2;
                     border-radius: 8px;
                     background: Theme.accent;
 
-                    Text {
+                    badge-text := Text {
                         text: root.items.length;
                         color: Theme.accent-text;
                         font-size: 10px;
@@ -166,6 +197,14 @@ export component StagingTray inherits Rectangle {
                 width: parent.width;
                 height: parent.height;
                 content-height: max(staging-layout.preferred-height, self.height);
+
+                // 新条目加进来时内容高度才变：这一下补滚到末尾。
+                changed content-height => {
+                    if (root.scroll-end-pending) {
+                        self.content-y = min(0px, self.height - self.content-height);
+                        root.scroll-end-pending = false;
+                    }
+                }
 
                 staging-layout := VerticalLayout {
                     x: 0px;
@@ -219,6 +258,17 @@ export component StagingTray inherits Rectangle {
                                 vertical-alignment: center;
                                 overflow: elide;
                                 horizontal-stretch: 1;
+                            }
+
+                            // 重名时才显示（Rust 只在这时填 hint）：否则两行同名看不出
+                            // 是哪个，复制到同一目录必弹冲突。
+                            if (item.hint != "") : Text {
+                                text: item.hint;
+                                color: Theme.text-disabled;
+                                font-size: 10px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 2;
                             }
 
                             Rectangle {
@@ -455,5 +505,21 @@ export component StagingTray inherits Rectangle {
                 }
             }
         }
+    }
+
+    // 拖动落点虚线框：和文件行 / 侧栏条目 / 标签同款。
+    if (root.drop-hover) : Path {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        stroke: Theme.accent;
+        stroke-width: 1px;
+        stroke-dash-array: [4px, 3px];
+        MoveTo { x: 0; y: 0; }
+        LineTo { x: parent.width / 1px; y: 0; }
+        LineTo { x: parent.width / 1px; y: parent.height / 1px; }
+        LineTo { x: 0; y: parent.height / 1px; }
+        LineTo { x: 0; y: 0; }
     }
 }

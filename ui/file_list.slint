@@ -712,7 +712,14 @@ export component FileList inherits Rectangle {
         let rel-x = lx - flick.content-x;
         let rel-y = ly - header-h - flick.content-y;
 
-        // 仅在鼠标位于表头区域上方时返回 -1（其余越界由下方的总行数自然保护）
+        // 表头之上、视口之下都不属于列表：视口外必须直接 -1。
+        //
+        // 只靠「总行数」挡不住下面那种情况：列表滚上去之后，指针停在视口下方
+        // （状态栏 / 窗口底部）算出来的行号依然是一条真实存在的行 —— 拖放时就是
+        // 「在状态栏上松手，文件被搬进某个文件夹」，而且滚动时那条假行还会跟着变。
+        if (ly < header-h || ly > header-h + flick.height) {
+            return -1;
+        }
         if (rel-y < 0px) {
             return -1;
         }

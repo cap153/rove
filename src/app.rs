@@ -7857,12 +7857,30 @@ impl App {
     }
 
     fn sync_staging(&self) {
+        // 同名条目在列表里长得一模一样，看不出是哪个：重名时把所在文件夹一起显示。
+        let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for s in &self.state.staging {
+            *seen
+                .entry(crate::fs::dir::leaf_name(&s.path).to_lowercase())
+                .or_insert(0) += 1;
+        }
         let items: Vec<StagingItem> = self
             .state
             .staging
             .iter()
             .map(|s| StagingItem {
-                path: s.path.to_string_lossy().into_owned().into(),
+                hint: {
+                    let name = crate::fs::dir::leaf_name(&s.path).to_lowercase();
+                    if seen.get(&name).copied().unwrap_or(0) > 1 {
+                        s.path
+                            .parent()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                            .into()
+                    } else {
+                        SharedString::new()
+                    }
+                },
                 name: crate::fs::dir::leaf_name(&s.path).into(),
                 is_dir: s.is_dir,
                 icon_color: if s.is_dir {
@@ -16092,6 +16110,32 @@ impl App {
             .position(|p| p.path.as_deref() == Some(dir))
     }
 
+    /// 把这些路径收进暂存盘：右键「添加到暂存盘」和「拖到暂存盘上松手」共用。
+    ///
+    /// 整块磁盘 / 回收站条目 / Rove 自己在这里挡掉（加进去也用不了：复制是整盘复制，
+    /// 操作的还是自己）。真假文件夹与失效判断交给后台核对，界面线程不 stat。
+    fn stage_paths_checked(&mut self, paths: &[PathBuf]) {
+        let keep: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| !is_drive_root(p) && !is_recycle_entry_path(p) && !is_self_path(p))
+            .cloned()
+            .collect();
+        let added = self.state.stage_paths(&keep);
+        if added == 0 && keep.is_empty() {
+            self.set_status_job(self.tr("整块磁盘、回收站条目和 Rove 自己不能加入暂存盘"));
+        } else if added == 0 {
+            self.set_status_job(self.tr("这些条目已经暂存过，或在其中某个文件夹里"));
+        } else {
+            self.set_status_job(self.trf("已加入暂存盘 {} 项", &[added.to_string()]));
+        }
+        self.sync_staging();
+        if added > 0 {
+            // 新条目要落在看得见的地方（超过一屏时否则只能看到角标变了）。
+            self.ui.invoke_staging_scroll_to_end();
+        }
+        self.prune_staging_stale();
+    }
+
     /// 暂存盘内容复制/移动到当前目录。
     ///
     /// 列表里的条目都当还在（真假由后台核对，见 `prune_staging_stale`）：界面线程不
@@ -16999,32 +17043,7 @@ impl App {
                 }
                 "builtin.stage" => {
                     if let MenuScope::Selection(paths) = &target {
-                        // 整块磁盘 / 回收站条目 / Rove 自己：加进去也用不了
-                        // （复制是整盘复制，操作的还是自己），加的时候就挡住。
-                        let keep: Vec<PathBuf> = paths
-                            .iter()
-                            .filter(|p| {
-                                !is_drive_root(p)
-                                    && !is_recycle_entry_path(p)
-                                    && !is_self_path(p)
-                            })
-                            .cloned()
-                            .collect();
-                        let added = self.state.stage_paths(&keep);
-                        if added == 0 && keep.is_empty() {
-                            self.set_status_job(self.tr(
-                                "整块磁盘、回收站条目和 Rove 自己不能加入暂存盘",
-                            ));
-                        } else if added == 0 {
-                            self.set_status_job(self.tr("这些条目已经在暂存盘里"));
-                        } else {
-                            self.set_status_job(
-                                self.trf("已加入暂存盘 {} 项", &[added.to_string()]),
-                            );
-                        }
-                        self.sync_staging();
-                        // 真假文件夹交给后台补，界面线程不 stat。
-                        self.prune_staging_stale();
+                        self.stage_paths_checked(paths);
                     }
                     return;
                 }
@@ -19252,6 +19271,7 @@ impl App {
                 pane_dirs,
                 pane_rows,
                 verb_copy: self.tr("复制").to_string(),
+                verb_stage: self.tr("添加到暂存盘").to_string(),
                 verb_move: self.tr("移动").to_string(),
                 verb_delete: self.tr("删除").to_string(),
                 verb_open: self.tr("打开").to_string(),
@@ -19304,6 +19324,7 @@ impl App {
         blocked_zone: bool,
         launch: Option<&std::path::Path>,
         from_recycle: bool,
+        on_tray: bool,
     ) {
         // 「松开左键」那条消息被 OLE 的模态循环吃掉了（DoDragDrop 自己捕获鼠标直到
         // 松手），Slint 收不到 up，按下状态就一直卡着：拖完之后点哪儿，那一次点击都
@@ -19323,6 +19344,17 @@ impl App {
             if crate::sys::dnd::drag_released() && self.claim_zone_drop(paths) {
                 self.launch_dropped(program, paths);
             }
+        }
+
+        // 拖到暂存盘上松手：收进暂存盘，什么都不搬。
+        //
+        // 托盘没有 IDropTarget（它只是侧栏里的一块界面），所以这一下只能按
+        // 「松手结束」标志 + 反馈回调里记下的悬停状态来收尾。
+        if on_tray && crate::sys::dnd::drag_released() && self.claim_zone_drop(paths) {
+            logv!("[drag] 松手落在暂存盘上 → 收进暂存盘 n={}", paths.len());
+            self.stage_paths_checked(paths);
+            clear_drag_visuals(&self.ui);
+            return;
         }
 
         // 拖到面包屑 / 侧栏条目松手：无 IDropTarget 的区域只会返回 CANCEL，用
@@ -19467,6 +19499,21 @@ impl App {
         });
         #[cfg(not(windows))]
         let drop_at: Option<(f32, f32)> = None;
+
+        // 落到暂存盘上：这里不是搬文件，而是把这几项收进暂存盘（与右键
+        // 「添加到暂存盘」完全同一条路）。托盘压在侧栏底部，必须先于侧栏条目判定。
+        #[cfg(windows)]
+        if let Some((x, y)) = drop_at {
+            if self.ui.invoke_staging_hit(x.into(), y.into()) {
+                // 同一次放下拖拽收尾那边也会收（先到先得）：认领过就不再收一遍，
+                // 否则状态栏会从「已加入 1 项」变成「已经暂存过」。
+                if self.claim_zone_drop(&paths) {
+                    logv!("[drag] 落在暂存盘上 → 收进暂存盘 n={}", paths.len());
+                    self.stage_paths_checked(&paths);
+                }
+                return;
+            }
+        }
 
         // 0. 面包屑 / 侧栏条目 / 标签页 / 回收站优先：这几块不是文件行，按行算出来
         //    的目标会退化成「当前目录」，是错的。外部拖入（从资源管理器拖到面包屑 /
@@ -22189,6 +22236,11 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
                 if app.ui.get_staging_expanded() != expanded {
                     return;
                 }
+                // 展开就是「我要看暂存盘」：顺手核对一遍失效条目，
+                // 否则被别处删掉的文件只有等到下次任务结束才会消失。
+                if expanded && !app.state.staging.is_empty() {
+                    app.prune_staging_stale();
+                }
                 if app.config.staging_expanded == expanded {
                     return;
                 }
@@ -23293,6 +23345,8 @@ struct PendingDrag {
     pane_rows: [Vec<(bool, PathBuf)>; 2],
     /// 动词（复制 / 移动 / 删除）：卡片上单独上色。
     verb_copy: String,
+    /// 拖到暂存盘上松手 = 收进暂存盘，卡片用这个动词。
+    verb_stage: String,
     verb_move: String,
     verb_delete: String,
     /// 连接词（中文「到」/ 英文「 to 」），后面紧接目标名。
@@ -23384,6 +23438,32 @@ fn edge_scroll_tick() {
     let Some((x, y)) = cursor_window_logical(&ui, scale) else {
         return;
     };
+    edge_scroll_step_throttled(&ui, x, y);
+}
+
+/// 上一次滚动的时刻（毫秒）。
+///
+/// 窗口定时器不是唯一的驱动源：鼠标消息一密集，`WM_TIMER` 会被饿死（表现就是
+/// 「手一直在抖，滚动就停了」）。所以指针每动一次也顺手走一格，两条路共用这个
+/// 时刻做节流，合起来仍是最多 16ms 一步。
+static EDGE_STEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 走一格，但 16ms 内只走一次：心跳和「指针动了」两条驱动共用这份预算，
+/// 否则手抖得越快滚得越快（两条路各自按满速走）。
+#[cfg(windows)]
+fn edge_scroll_step_throttled(ui: &MainWindow, x: f32, y: f32) {
+    let now = now_ms();
+    let last = EDGE_STEP_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now.saturating_sub(last) < 16 {
+        return;
+    }
+    EDGE_STEP_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+    edge_scroll_step(ui, x, y);
+}
+
+/// 真正走一格：交给界面判定滚哪个区域、滚多少。
+#[cfg(windows)]
+fn edge_scroll_step(ui: &MainWindow, x: f32, y: f32) {
     let code = ui.invoke_edge_scroll_tick(x.into(), y.into());
     if code != 0 {
         ui.window().request_redraw();
@@ -23431,6 +23511,8 @@ fn run_pending_drag() {
     let fb_count = std::rc::Rc::new(std::cell::Cell::new(0u32));
     // 最后一次反馈算出来的落点：拖拽结束时有这一行，才知道「停在哪个文件夹上」。
     let last_hover = std::rc::Rc::new(std::cell::Cell::new(-1i32));
+    // 松手时是不是压在暂存盘上（收进暂存盘，而不是搬文件）。
+    let tray_hover = std::rc::Rc::new(std::cell::Cell::new(false));
     let last_target: std::rc::Rc<std::cell::RefCell<Option<PathBuf>>> =
         std::rc::Rc::new(std::cell::RefCell::new(None));
     // 停在哪个程序上（exe / 脚本 / 指向程序的快捷方式）：松手就启动它。
@@ -23466,10 +23548,12 @@ fn run_pending_drag() {
         let blocked_zone = blocked_zone.clone();
         let fb_count = fb_count.clone();
         let last_hover = last_hover.clone();
+        let tray_hover = tray_hover.clone();
         let last_target = last_target.clone();
         let last_launch = last_launch.clone();
         let lnk_targets = pending.lnk_targets.clone();
         let verb_open = pending.verb_open.clone();
+        let verb_stage = pending.verb_stage.clone();
         crate::sys::dnd::begin_drag_out(
             &pending.paths,
             pending.icon_px,
@@ -23495,6 +23579,7 @@ fn run_pending_drag() {
                 ui.set_drop_cursor_y(-99999.0);
                 ui.set_sidebar_drop_id("".into());
                 ui.set_sidebar_drop_hit_live("".into());
+                ui.set_staging_drop_hover(false);
                 ui.set_drop_card_visible(false);
                 last_crumb.set(-1);
                 blocked_zone.set(false);
@@ -23510,6 +23595,49 @@ fn run_pending_drag() {
                 }
                 return;
             }
+
+            // 指针压在暂存盘上：松手是「收进暂存盘」，不搬文件。
+            //
+            // 托盘压在侧栏底部，必须先于侧栏条目判定 —— 否则底下那个 pin/分区行
+            // 会先抢走落点，表现为「拖到托盘上松手，结果文件被搬进了某个快速访问项」。
+            let on_tray = ui.invoke_staging_hit(lx.into(), ly.into());
+            ui.set_staging_drop_hover(on_tray);
+            if on_tray {
+                tray_hover.set(true);
+                ui.set_file_drop_hover_index(-1);
+                ui.set_file_drop_hover_index_right(-1);
+                ui.set_crumb_drop_index(-1);
+                ui.set_tab_drop_index(-1);
+                ui.set_sidebar_drop_id("".into());
+                ui.set_sidebar_drop_hit_live("".into());
+                last_crumb.set(-1);
+                blocked_zone.set(false);
+                last_hover.set(-1);
+                *last_target.borrow_mut() = None;
+                *last_launch.borrow_mut() = None;
+                ui.set_drop_card_verb(verb_stage.clone().into());
+                ui.set_drop_card_rest("".into());
+                ui.set_drop_card_path("".into());
+                ui.set_drop_card_kind(0);
+                ui.set_drop_card_x(lx - 40.0);
+                ui.set_drop_card_y(ly + 24.0);
+                ui.set_drop_card_visible(true);
+                if hwnd != 0 {
+                    unsafe {
+                        use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
+                        InvalidateRect(hwnd as _, std::ptr::null(), 0);
+                        UpdateWindow(hwnd as _);
+                    }
+                }
+                return;
+            }
+            tray_hover.set(false);
+
+            // 指针还在窗口里：顺手走一格自动滚动。
+            //
+            // 心跳只管「手不动」的时候；指针每动一次也顺手走一格，进带那一下就
+            // 立刻有反应，不必等最多 16ms 的下一拍。
+            edge_scroll_step_throttled(&ui, lx, ly);
 
             // 0. 面包屑 / 侧栏条目 / 标签页优先：命中就不高亮文件行。
             //    三块全部在 Slint 侧按实时光标判定，不用 Rust 的矩形快照
@@ -23885,6 +24013,7 @@ fn run_pending_drag() {
             blocked_zone.get(),
             launch.as_deref(),
             pending.drag_from_recycle,
+            tray_hover.get(),
         );
         return;
     }
@@ -23930,6 +24059,7 @@ fn clear_drag_visuals(ui: &MainWindow) {
     ui.set_drop_cursor_y(-99999.0);
     ui.set_sidebar_drop_id("".into());
     ui.set_sidebar_drop_hit_live("".into());
+    ui.set_staging_drop_hover(false);
     ui.set_drop_card_visible(false);
     ui.window().request_redraw();
 }
@@ -24077,15 +24207,25 @@ mod drag_hittest {
     /// 拖拽自动滚动的窗口定时器 id（`SetTimer` 用，窗口内唯一即可）。
     pub const EDGE_TIMER: usize = 0x7E1;
 
-    /// 启动拖拽自动滚动的心跳（16ms 一格）。
+    /// 心跳是否在跑。
+    static EDGE_DRIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// 启动拖拽自动滚动的心跳（16ms 一拍）。
     ///
-    /// 为什么不用界面自己的定时器：拖动文件时系统跑的是它自己的模态循环，
-    /// 界面事件循环被挡住，界面定时器一帧都不转；窗口消息却照常派发。
+    /// 为什么是窗口定时器而不是「界面自己的定时器 / 后台线程投闭包」：拖动文件时
+    /// 系统跑的是它自己的模态循环，界面事件循环被挡住，界面定时器一帧都不转，
+    /// 投给界面的闭包也要等拖拽结束才跑 —— 都会表现为「按住拖的时候纹丝不动」。
+    ///
+    /// 也试过「后台线程按 16ms 往窗口投一条消息」，实测更差：投递版每秒能推进的
+    /// 步数不比这里多，反而因为每拍都强制跑一遍滚动而拖慢了拖拽本身（落点开始错乱）。
+    /// 窗口定时器只在队列空时派发，正好避开和鼠标消息抢时间；指针一直在动的时候
+    /// 由「指针动了也走一格」那条路接管（见 `edge_scroll_step_throttled`）。
     pub fn start_edge_timer(hwnd: isize) {
         use windows_sys::Win32::UI::WindowsAndMessaging::SetTimer;
         if hwnd == 0 {
             return;
         }
+        EDGE_DRIVE.store(true, Ordering::Relaxed);
         unsafe {
             let ok = SetTimer(hwnd as _, EDGE_TIMER, 16, None);
             if crate::app::log_enabled(2) {
@@ -24099,12 +24239,19 @@ mod drag_hittest {
 
     /// 停掉心跳（拖拽结束后必须调用，否则光标一动列表就会自己滚）。
     pub fn stop_edge_timer(hwnd: isize) {
-        use windows_sys::Win32::UI::WindowsAndMessaging::KillTimer;
-        if hwnd == 0 {
+        if !EDGE_DRIVE.swap(false, Ordering::Relaxed) {
             return;
         }
-        unsafe {
-            KillTimer(hwnd as _, EDGE_TIMER);
+        // 定时器必须在这里真的杀掉：只把标志置false 的话，16ms 的拍子会一直跑下去，
+        // 之后**没在拖东西**时指针停在边缘也会滚动（这就是漏掉这行时的表现）。
+        if hwnd != 0 {
+            use windows_sys::Win32::UI::WindowsAndMessaging::KillTimer;
+            unsafe {
+                KillTimer(hwnd as _, EDGE_TIMER);
+            }
+        }
+        if crate::app::log_enabled(2) {
+            crate::app::log_write_lvl("L2", "[drag] 拖动心跳停止");
         }
     }
 
@@ -24211,8 +24358,12 @@ mod drag_hittest {
         }
 
         // 拖拽自动滚动的心跳：拖文件期间靠它把光标位置喂给界面。
+        // 没有拖拽在跑时一律不滚 —— 定时器要是漏杀了，也只是空转，不会让
+        // 「指针停在边缘就自己滚」这种毛病漏到用户手里。
         if msg == WM_TIMER && wparam == EDGE_TIMER {
-            super::edge_scroll_tick();
+            if EDGE_DRIVE.load(Ordering::Relaxed) {
+                super::edge_scroll_tick();
+            }
             return 0;
         }
 
@@ -26911,6 +27062,11 @@ pub fn destroy_session() {
         return;
     };
     logln!("destroy_session running");
+    // 拖拽中途关窗：自动滚动的心跳要停（定时器属于这个窗口，窗口没了就该收掉）。
+    #[cfg(windows)]
+    if let Some(hwnd) = get_window_hwnd(&app.borrow().ui) {
+        drag_hittest::stop_edge_timer(hwnd);
+    }
     SESSION_ALIVE.store(false, std::sync::atomic::Ordering::Release);
     // 销毁本该在一瞬间做完。卡住时进程既没有窗口、事件循环也不再转，托盘点了
     // 没反应，用户只能去任务管理器杀 —— 记下开始时刻，看门狗超时后自己换进程。

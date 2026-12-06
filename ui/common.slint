@@ -198,11 +198,12 @@ export struct TypeFilterItem {
 }
 
 export struct StagingItem {
-    path: string,
     name: string,
     is-dir: bool,
     icon-color: color,
     icon-text: string,
+    /// 名称重复时用来区分：显示它所在的文件夹（不重复时为空）。
+    hint: string,
 }
 
 export struct BreadcrumbSegment {

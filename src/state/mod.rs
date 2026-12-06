@@ -1215,24 +1215,28 @@ impl AppState {
         (removed, fixed)
     }
 
-    /// 添加到暂存盘（去重）。
+    /// 添加到暂存盘（去重、并且不重复收同一棵目录树里的东西）。
     ///
     /// 这里**不 stat**：界面线程上碰一次 `metadata()`，碰上掉线的网络位置就能把窗口
     /// 卡住几十秒。真假文件夹与「文件还在不在」交给后台核对
     /// （`App::prune_staging_stale`），先按文件显示。
     ///
-    /// 去重用 `same_path_loose`：Windows 路径不分大小写，`C:\Temp\a.txt` 和
-    /// `c:\temp\A.TXT` 是同一个文件，按字符串比会存成两条。
+    /// 去重与去嵌套都走宽松比较（大小写、正反斜杠、末尾分隔符不计较）：
+    /// - 同一个文件换个写法不算新条目；
+    /// - 父目录已经在里面时不再收它里面的东西，反过来收了目录就把里面零散的条目去掉。
+    ///   否则「选一个文件夹和它里面的文件」会变成同一份内容搬两遍。
     pub fn stage_paths(&mut self, paths: &[PathBuf]) -> usize {
+        use crate::fs::dir::{is_descendant_loose, same_path_loose};
         let mut added = 0;
         for path in paths {
-            if self
-                .staging
-                .iter()
-                .any(|s| crate::fs::dir::same_path_loose(&s.path, path))
-            {
+            if self.staging.iter().any(|s| {
+                same_path_loose(&s.path, path) || is_descendant_loose(&s.path, path)
+            }) {
                 continue;
             }
+            // 收进来的这一项如果是个目录，先前零散收过的子项就别留着了。
+            self.staging
+                .retain(|s| !is_descendant_loose(path, &s.path));
             self.staging.push(StagingEntry {
                 path: path.clone(),
                 is_dir: false,
@@ -1246,6 +1250,24 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 同一棵目录树不重复收：父目录已在里面就不收它里面的东西，
+    /// 反过来收了目录就把先前零散收进来的子项去掉（否则同一份内容要搬两遍）。
+    #[test]
+    fn staging_skips_paths_nested_in_a_staged_folder() {
+        let mut st = AppState::new(Some(PathBuf::from(r"C:\work")), SortState::default());
+        // 先收子项，再收父目录：子项要被顶掉。
+        assert_eq!(st.stage_paths(&[PathBuf::from(r"C:\Tree\a.txt")]), 1);
+        assert_eq!(st.stage_paths(&[PathBuf::from(r"C:\Tree")]), 1);
+        assert_eq!(st.staging.len(), 1, "父目录进来后子项不该留着");
+        assert!(crate::fs::dir::same_path_loose(
+            &st.staging[0].path,
+            std::path::Path::new(r"C:\Tree")
+        ));
+        // 父目录已在里面：再收它里面的东西（大小写、正斜杠都算同一个树）直接跳过。
+        assert_eq!(st.stage_paths(&[PathBuf::from("c:/tree/sub/b.txt")]), 0);
+        assert_eq!(st.staging.len(), 1);
+    }
 
     /// 暂存盘去重不分大小写：Windows 上多是同一个文件，按字符串比会存成两条。
     #[test]

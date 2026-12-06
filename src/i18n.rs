@@ -452,7 +452,7 @@ pub const ZH: &[&str] = &[
     "回收站里的条目不能这样搬动",
     "禁止操作自己",
     "整块磁盘、回收站条目和 Rove 自己不能加入暂存盘",
-    "这些条目已经在暂存盘里",
+    "这些条目已经暂存过，或在其中某个文件夹里",
 ];
 
 pub const EN: &[&str] = &[
@@ -895,7 +895,7 @@ pub const EN: &[&str] = &[
     "Recycle Bin items can't be moved this way",
     "Rove can't operate on itself",
     "A whole drive, Recycle Bin items and Rove itself can't be added to the staging tray",
-    "Those items are already in the staging tray",
+    "Those items are already staged, or inside one of the staged folders",
 ];
 
 /// 把设置里的语言选项解析成实际使用的字典。

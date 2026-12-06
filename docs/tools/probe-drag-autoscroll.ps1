@@ -216,6 +216,15 @@ $listBottom = 582                          # 10px above the status bar at y=592
 $statusBar = @(450, 606)
 $searchBox = @(600, 50)
 
+# --- 0. no drag at all: a resting pointer near the edge must not scroll anything.
+#        (A heartbeat timer left running shows up exactly here.)
+P $row0[0] ($listBottom - 4)
+Start-Sleep -Milliseconds 1200
+P $row0[0] ($listBottom - 80)
+Start-Sleep -Milliseconds 300
+$idle0 = (Count-Scroll 'files' 'down') + (Count-Scroll 'files' 'up')
+Check 'hovering the edge without dragging does not scroll' ($idle0 -eq 0) ("$idle0 log line(s)")
+
 # --- 1. file list, vertical: hold in the bottom band until the list bottoms out.
 DragFrom $row0 @(
   @($row0[0], ($row0[1] + 8)),
@@ -241,6 +250,32 @@ function Reset-View {
   Start-Sleep -Milliseconds 1500
 }
 
+# --- 1b. after the drag is over, hovering the edge must do nothing.
+#        A heartbeat timer left running shows up exactly here: the list scrolls while
+#        the pointer merely rests near the bottom edge.
+# The list is at its very end after the drag, and a scroll that cannot move logs nothing:
+# wheel back to the top first, otherwise this check passes even with a heartbeat left over.
+P $row0[0] 300
+for ($i = 0; $i -lt 25; $i++) {
+  [ScrollProbe]::mouse_event(0x0800, 0, 0, 120, [UIntPtr]::Zero)
+  Start-Sleep -Milliseconds 25
+}
+Start-Sleep -Milliseconds 500
+$bIdle = (Count-Scroll 'files' 'down') + (Count-Scroll 'files' 'up')
+P $row0[0] ($listBottom - 4)
+Start-Sleep -Milliseconds 1200
+P $row0[0] ($listBottom - 80)
+Start-Sleep -Milliseconds 300
+$idle = ((Count-Scroll 'files' 'down') + (Count-Scroll 'files' 'up')) - $bIdle
+Check 'hovering the edge after a drag does not scroll' ($idle -eq 0) ("$idle log line(s)")
+# Put the list back at its end: the next phase needs room to scroll up.
+P $row0[0] 300
+for ($i = 0; $i -lt 25; $i++) {
+  [ScrollProbe]::mouse_event(0x0800, 0, 0, -120, [UIntPtr]::Zero)
+  Start-Sleep -Milliseconds 25
+}
+Start-Sleep -Milliseconds 500
+
 # --- 2. sidebar / search box / status bar: one drag that sweeps the three zones.
 #      The list is at its very end after section 1, so "up" has plenty of room.
 Reset-View
@@ -249,8 +284,8 @@ $bUp = Count-Scroll 'search' 'up'
 $bStatus = Count-Scroll 'status' 'down'
 $sweepPts = New-Object System.Collections.ArrayList
 # Sidebar column: whatever the row heights are, some point sits inside its list.
-foreach ($y in 120, 160, 200, 240, 280, 320, 360, 400, 440, 480, 510, 540, 560, 575) {
-  [void]$sweepPts.Add(@(90, $y, 120))
+foreach ($y in 120, 160, 200, 240, 280, 320, 360, 420, 434, 442, 450, 456, 500, 560) {
+  [void]$sweepPts.Add(@(90, $y, 200))
 }
 # Top bar: the search box is somewhere on the right half of that row.
 foreach ($x in 300, 360, 420, 480, 540, 580, 620, 660, 700, 740, 780, 820) {
@@ -292,23 +327,73 @@ Reset-View
 $bRight = Count-Scroll 'files' 'right'
 # In columns view the row under a press depends on the column layout: try a few source
 # points and keep whatever actually starts a drag (a miss only selects something).
+# The wobble is vertical here, at mid-column height so it never enters the top/bottom
+# bands: sideways scrolling has to keep going through the jitter.
+function WobbleY($x, $y0, $pairs) {
+  for ($i = 1; $i -le $pairs; $i++) {
+    [ScrollProbe]::SetCursorPos([int]($script:win.Left + $x * $script:scale), [int]($script:win.Top + ($y0 + 8) * $script:scale)) | Out-Null
+    Start-Sleep -Milliseconds 6
+    [ScrollProbe]::SetCursorPos([int]($script:win.Left + $x * $script:scale), [int]($script:win.Top + ($y0 - 8) * $script:scale)) | Out-Null
+    Start-Sleep -Milliseconds 6
+  }
+}
 $started = $false
 foreach ($src in @(250, 300, 360)) {
   foreach ($sy in @(105, 130, 155)) {
     if ($started) { continue }
-    DragFrom @($src, $sy) @(
-      @($src, $sy),
-      @(($src + 60), $sy),
-      @(($src + 60), $sy),
-      @(700, $sy, 500),
-      @(880, $sy, 700),
-      @($statusBar[0], $statusBar[1], 300)
-    )
-    if ((Count-Scroll 'files' 'right') -gt 0) { $started = $true }
+    P $src $sy
+    Dn
+    Start-Sleep -Milliseconds 220
+    P $src ($sy + 8)
+    P $src ($sy + 8)
+    P 700 340
+    P 880 340
+    Start-Sleep -Milliseconds 300
+    if ((Count-Scroll 'files' 'right') -gt $bRight) { $started = $true }
+    WobbleY 880 340 60
+    P 880 340
+    Up
+    Start-Sleep -Milliseconds 400
   }
 }
 $dRight = (Count-Scroll 'files' 'right') - $bRight
-Check 'columns view scrolls right in its right band' ($dRight -ge 3) ("$dRight log line(s) of files right")
+Check 'columns view keeps scrolling right while the pointer wobbles' ($dRight -ge 15) ("$dRight log line(s) of files right")
+Stop-Rove
+
+# -------------------------------------------- run 3: jittery hand (details view)
+# A real drag is never perfectly still: while the pointer keeps moving inside the band
+# the scroll must keep going. A window timer alone gets starved by the mouse messages,
+# which showed up as "keep jittering and the scrolling stops".
+Write-Cfg 'details'
+Start-Rove
+Reset-View
+$bJitter = Count-Scroll 'files' 'down'
+# Press the first row, walk into the bottom band, then wobble sideways *fast*: a jittery
+# hand sends a mouse message every few milliseconds, and the app has to keep scrolling
+# through that. Slow wobbling (45ms apart) never reproduces the stall.
+P $row0[0] $row0[1]
+Dn
+Start-Sleep -Milliseconds 220
+P $row0[0] ($row0[1] + 8)
+P $row0[0] ($row0[1] + 8)
+P $row0[0] ($listBottom - 40)
+P $row0[0] $listBottom
+Start-Sleep -Milliseconds 200
+function Wobble($x0, $y, $pairs) {
+  for ($i = 1; $i -le $pairs; $i++) {
+    [ScrollProbe]::SetCursorPos([int]($script:win.Left + ($x0 + 7) * $script:scale), [int]($script:win.Top + $y * $script:scale)) | Out-Null
+    Start-Sleep -Milliseconds 6
+    [ScrollProbe]::SetCursorPos([int]($script:win.Left + ($x0 - 7) * $script:scale), [int]($script:win.Top + $y * $script:scale)) | Out-Null
+    Start-Sleep -Milliseconds 6
+  }
+}
+Wobble $row0[0] $listBottom 90
+P $row0[0] $listBottom
+Up
+Start-Sleep -Milliseconds 500
+$dJitter = (Count-Scroll 'files' 'down') - $bJitter
+Check 'keeps scrolling while the pointer keeps wobbling' ($dJitter -ge 25) ("$dJitter log line(s)")
+Check 'the drag survived the wobble' ((@(Get-Content $logPath -Encoding UTF8 | Where-Object { $_ -match '\[drag\] 拖拽循环结束' })).Count -ge 1) 'see rove.log'
 Stop-Rove
 
 $panics = @(Get-Content $logPath -Encoding UTF8 -ErrorAction SilentlyContinue | Where-Object { $_ -match '!! \[panic\]' })

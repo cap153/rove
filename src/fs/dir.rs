@@ -173,6 +173,29 @@ pub fn same_path_loose(a: &std::path::Path, b: &std::path::Path) -> bool {
     norm(a) == norm(b)
 }
 
+/// `child` 是不是在 `parent` 里面（含多层；本身不算）。
+///
+/// 与 [`same_path_loose`] 同一套归一化：大小写、正反斜杠、末尾分隔符都不计较。
+/// 暂存盘靠它判断「父目录已经暂存过了，子项不用再加一遍」。
+pub fn is_descendant_loose(parent: &std::path::Path, child: &std::path::Path) -> bool {
+    fn norm(path: &std::path::Path) -> String {
+        let text = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        let trimmed = text.trim_end_matches('\\');
+        if trimmed.is_empty() || (trimmed.len() <= 2 && trimmed.ends_with(':')) {
+            text
+        } else {
+            trimmed.to_string()
+        }
+    }
+    let p = norm(parent);
+    let c = norm(child);
+    if c.len() <= p.len() || !c.starts_with(&p) {
+        return false;
+    }
+    // 必须落在分隔符后面：`C:\ab` 不能吃掉 `C:\abc`。
+    p.ends_with('\\') || c.as_bytes().get(p.len()) == Some(&b'\\')
+}
+
 /// 枚举服务器上的共享目录（等价于资源管理器打开 `\\host` 看到的东西）。
 #[cfg(windows)]
 fn list_unc_shares(host: &str) -> Vec<FileEntry> {
@@ -590,6 +613,20 @@ mod tests {
 
     use super::*;
     use std::time::SystemTime;
+
+    /// 「在里面」不能把同名前缀的兄弟目录吃进来（`C:\ab` 不在 `C:\a` 里），
+    /// 大小写 / 正反斜杠 / 末尾分隔符都不计较，盘符根也一样。
+    #[test]
+    fn descendant_is_strict_about_the_separator() {
+        let p = |t: &str| std::path::PathBuf::from(t);
+        assert!(is_descendant_loose(&p(r"C:\Users"), &p(r"C:\Users\captain")));
+        assert!(is_descendant_loose(&p(r"C:\Users"), &p("c:/users/captain/x.txt")));
+        assert!(is_descendant_loose(&p(r"C:\Users\"), &p(r"C:\Users\captain")));
+        assert!(!is_descendant_loose(&p(r"C:\a"), &p(r"C:\ab")));
+        assert!(!is_descendant_loose(&p(r"C:\Users"), &p(r"C:\Users")));
+        assert!(is_descendant_loose(&p(r"D:\"), &p(r"D:\Videos")));
+        assert!(!is_descendant_loose(&p(r"D:\Videos"), &p(r"D:\")));
+    }
 
     #[test]
     fn dirs_sort_first_then_by_name() {
