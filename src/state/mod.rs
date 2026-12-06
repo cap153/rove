@@ -48,6 +48,9 @@ pub struct PaneState {
     pub history_scroll_x: Vec<f32>,
     /// 进入搜索前的滚动位置；清空搜索框时恢复到这里。
     pub pre_filter_scroll_y: f32,
+    /// 搜索前的横向位置（多列视图）。进搜索归 0、清空搜索时回到这里，
+    /// 与 `pre_filter_scroll_y` 同一套规则。
+    pub pre_filter_scroll_x: f32,
     /// 记录每个目录的滚动位置。只要标签不关，不管用什么方式回到该目录，都能精准恢复。
     /// 用 `Option<PathBuf>` 作为 Key，是为了兼容“此电脑（None）”视图的滚动记忆。
     pub path_scroll_memo: std::collections::HashMap<Option<PathBuf>, f32>,
@@ -85,6 +88,8 @@ pub struct PaneState {
     pub history_selection: Vec<PageSelection>,
     /// 进入类型筛选前的滚动位置（清空筛选时回到这里，而不是弹回顶部）。
     pub pre_type_scroll_y: f32,
+    /// 类型筛选前的横向位置，规则同上。
+    pub pre_type_scroll_x: f32,
     /// 刚恢复过历史页面的选中项、还没跟新列表核对过（见 `prune_selection`）。
     ///
     /// 只对「恢复」这一件事生效：普通的选择集依旧原样保留（比如把「显示隐藏的
@@ -185,6 +190,7 @@ impl PaneState {
             history_scroll: vec![0.0],
             history_scroll_x: vec![0.0],
             pre_filter_scroll_y: 0.0,
+            pre_filter_scroll_x: 0.0,
             path_scroll_memo: std::collections::HashMap::new(), // 按路径记忆滚动位置
             path_scroll_x_memo: std::collections::HashMap::new(), // 横向（多列视图）
             view_scroll_memo: Vec::new(),
@@ -200,6 +206,7 @@ impl PaneState {
             history_selection: vec![PageSelection::default()],
             prune_pending: false,
             pre_type_scroll_y: 0.0,
+            pre_type_scroll_x: 0.0,
             selection: HashSet::new(),
             anchor: None,
             scroll_y: 0.0,
@@ -340,6 +347,8 @@ impl PaneState {
         self.type_filter.clear();
         self.pre_filter_scroll_y = 0.0;
         self.pre_type_scroll_y = 0.0;
+        self.pre_filter_scroll_x = 0.0;
+        self.pre_type_scroll_x = 0.0;
         self.search_total = None;
         self.clear_deep();
     }
@@ -431,6 +440,7 @@ impl PaneState {
         if was_empty && !now_empty {
             // 记住搜索前的滚动位置，清空搜索框时回到这里。
             self.pre_filter_scroll_y = self.scroll_y;
+            self.pre_filter_scroll_x = self.scroll_x;
         }
         let scroll = if !was_empty && now_empty {
             self.pre_filter_scroll_y
@@ -439,9 +449,19 @@ impl PaneState {
         } else {
             self.scroll_y
         };
+        // 横向同理：多列视图里搜索结果和原目录的列数完全不是一回事，沿用原来的
+        // 横向位置会被 Flickable 夹到最右（表现：一搜索滚动条就跳到最右边），
+        // 而且这个被夹出来的位置还会被记进历史，后退再前进照样在最右边。
+        let scroll_x = if !was_empty && now_empty {
+            self.pre_filter_scroll_x
+        } else if was_empty && !now_empty {
+            0.0
+        } else {
+            self.scroll_x
+        };
         self.filter = text.to_string();
         let types = self.type_filter.clone();
-        self.book_page_change(text.to_string(), types, scroll);
+        self.book_page_change(text.to_string(), types, scroll, scroll_x);
     }
 
     /// 改搜索词 / 改类型筛选之后的历史记账。
@@ -452,7 +472,7 @@ impl PaneState {
     ///  · 当前页已经是派生页（搜索页 / 筛选页）→ 就地改它，同一段搜索里反复
     ///    改词改筛选都不堆历史；
     ///  · 当前页是普通目录页 → 压入一页派生页，这样才退得回未筛选的状态。
-    fn book_page_change(&mut self, filter: String, types: Vec<String>, scroll: f32) {
+    fn book_page_change(&mut self, filter: String, types: Vec<String>, scroll: f32, scroll_x: f32) {
         if self.history_index > 0 {
             let i = self.history_index;
             let same_as_prev = self.history[i] == self.history[i - 1]
@@ -470,8 +490,12 @@ impl PaneState {
                 self.history_scroll_x.truncate(i);
                 self.history_index = i - 1;
                 self.scroll_y = scroll;
+                self.scroll_x = scroll_x;
                 if let Some(s) = self.history_scroll.get_mut(self.history_index) {
                     *s = scroll;
+                }
+                if let Some(s) = self.history_scroll_x.get_mut(self.history_index) {
+                    *s = scroll_x;
                 }
                 return;
             }
@@ -501,15 +525,19 @@ impl PaneState {
                 *t = types;
             }
             self.scroll_y = scroll;
+            self.scroll_x = scroll_x;
             if let Some(s) = self.history_scroll.get_mut(self.history_index) {
                 *s = scroll;
             }
+            if let Some(s) = self.history_scroll_x.get_mut(self.history_index) {
+                *s = scroll_x;
+            }
         } else {
-            self.push_search_page(filter, scroll, types);
+            self.push_search_page(filter, scroll, scroll_x, types);
         }
     }
 
-    fn push_search_page(&mut self, filter: String, scroll: f32, types: Vec<String>) {
+    fn push_search_page(&mut self, filter: String, scroll: f32, scroll_x: f32, types: Vec<String>) {
         let n = self.history_index + 1;
         self.history.truncate(n);
         self.history_filters.truncate(n);
@@ -522,8 +550,12 @@ impl PaneState {
         self.history_types.push(types);
         self.history_selection.push(PageSelection::default());
         self.history_scroll.push(scroll);
+        // 横向这一列原来只 truncate 没有 push：每压一页搜索页，`history_scroll_x`
+        // 就比别的历史表短一格，后退/前进时按下标取到的是**上一页**的横向位置。
+        self.history_scroll_x.push(scroll_x);
         self.history_index = self.history.len() - 1;
         self.scroll_y = scroll;
+        self.scroll_x = scroll_x;
     }
 
     /// 类型筛选变化：历史规则同搜索词（见 `book_page_change`）——
@@ -543,6 +575,7 @@ impl PaneState {
         if was_empty && !now_empty {
             // 记住筛选前的滚动位置，清空筛选时回到这里。
             self.pre_type_scroll_y = self.scroll_y;
+            self.pre_type_scroll_x = self.scroll_x;
         }
         let scroll = if !was_empty && now_empty {
             self.pre_type_scroll_y
@@ -551,9 +584,16 @@ impl PaneState {
         } else {
             self.scroll_y
         };
+        let scroll_x = if !was_empty && now_empty {
+            self.pre_type_scroll_x
+        } else if was_empty && !now_empty {
+            0.0
+        } else {
+            self.scroll_x
+        };
         self.type_filter = keys.clone();
         let filter = self.filter.clone();
-        self.book_page_change(filter, keys, scroll);
+        self.book_page_change(filter, keys, scroll, scroll_x);
     }
 
     /// 改名成功后就地更新条目：路径换成新名字，重算扩展名与类型徽标。
@@ -1168,6 +1208,48 @@ mod tests {
 
     fn pane() -> PaneState {
         PaneState::new(Some(PathBuf::from("C:\\work")), SortState::default())
+    }
+
+    /// 多列视图里进搜索要把横向位置归 0，清空搜索回到搜索前的位置。
+    ///
+    /// 真机：多列视图滚到中部 → 搜索 → 滚动条直接跳到最右边（搜索结果列数不同，
+    /// 旧的 content-x 被 Flickable 夹成了最大值）；后退再前进也照样在最右边，
+    /// 因为那个被夹出来的位置还被记进了历史页。
+    #[test]
+    fn search_resets_horizontal_scroll_and_restores_it() {
+        let mut p = pane();
+        p.scroll_x = 1500.0;
+        p.scroll_y = 900.0;
+
+        p.set_filter_from_search("sys");
+        assert_eq!(p.scroll_x, 0.0, "进搜索横向应归 0");
+        assert_eq!(p.scroll_y, 0.0, "进搜索纵向应归 0（既有行为）");
+        assert_eq!(
+            p.history_scroll_x.last().copied(),
+            Some(0.0),
+            "搜索页的横向位置必须是 0，不能是夹出来的最右边"
+        );
+        assert_eq!(
+            p.history_scroll_x.len(),
+            p.history.len(),
+            "横向历史表必须和其它历史表等长（否则后退/前进按下标取到上一页的位置）"
+        );
+
+        p.set_filter_from_search("");
+        assert_eq!(p.scroll_x, 1500.0, "清空搜索应回到搜索前的横向位置");
+        assert_eq!(p.scroll_y, 900.0, "纵向同理");
+    }
+
+    /// 类型筛选与搜索词走同一套横向规则。
+    #[test]
+    fn type_filter_resets_horizontal_scroll_and_restores_it() {
+        let mut p = pane();
+        p.scroll_x = 800.0;
+        p.set_type_filter(vec!["txt".into()]);
+        assert_eq!(p.scroll_x, 0.0);
+        assert_eq!(p.history_scroll_x.last().copied(), Some(0.0));
+        p.set_type_filter(Vec::new());
+        assert_eq!(p.scroll_x, 800.0);
     }
 
     /// 悬空的「等列举回来再恢复滚动」标记必须能被解掉，且不能误杀在途列举。

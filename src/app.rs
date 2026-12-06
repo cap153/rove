@@ -3521,9 +3521,26 @@ impl App {
             self.start_deep_search();
             self.state.active_mut().active_mut().rebuild_display();
         }
+        // 横向：`set_filter_from_search` 进搜索时把 scroll_x 归 0（多列视图里搜索
+        // 结果和原目录的列数完全不同，沿用旧位置会被 Flickable 夹到最右），但那只
+        // 改了 Rust 里的数。`live_scroll_x` 必须**在重建行模型之前**改：多列视图的
+        // 可见列窗口是按它算的（`columns_viewport`），晚一步的话这一帧的模型还是按
+        // 旧位置那一批列，屏幕上先闪一下错误的列区再被回调纠正。
+        let pane_index = self.state.active().active_pane.min(1);
+        let scroll_x = self
+            .state
+            .active()
+            .panes
+            .get(pane_index)
+            .map(|p| p.scroll_x.max(0.0))
+            .unwrap_or(0.0);
+        self.live_scroll_x[pane_index] = scroll_x;
         self.visible_cache = None;
         self.visible_cache_right = None;
         self.sync_file_list();
+        // 再把位置推给 Flickable（要在行模型/列宽换好之后，否则 Slint 会按旧范围
+        // 把 content-x 夹回去）。
+        push_scroll_x(&self.ui, pane_index, scroll_x);
         self.sync_status();
         // 搜索会改动历史（set_filter_from_search 压入/弹出搜索页），必须同步前进/后退
         // 按钮状态；否则刚搜出来的页面在 UI 上仍是「不可后退」（与分屏/切换面板时
@@ -3742,6 +3759,16 @@ impl App {
             pane.set_type_filter(keys);
             pane.rebuild_display();
         }
+        // `live_scroll_x` 要在重建行模型之前改：多列视图的可见列窗口按它算
+        // （见 `columns_viewport`），晚一步这一帧的模型还是旧位置那一批列。
+        let live_x = self
+            .state
+            .active()
+            .panes
+            .get(pane_index)
+            .map(|p| p.scroll_x.max(0.0))
+            .unwrap_or(0.0);
+        self.live_scroll_x[pane_index.min(1)] = live_x;
         self.visible_cache = None;
         self.visible_cache_right = None;
         self.sync_file_list();
@@ -3758,6 +3785,8 @@ impl App {
             .map(|p| p.scroll_y.max(0.0))
             .unwrap_or(0.0);
         push_scroll(&self.ui, pane_index, scroll);
+        // 横向同理（`set_type_filter` 也把 scroll_x 归 0 / 还原成筛选前的位置）。
+        push_scroll_x(&self.ui, pane_index.min(1), live_x);
         self.sync_status();
         // 筛选改了历史页，前进/后退按钮的可用状态要跟着变。
         self.sync_nav();
@@ -8484,6 +8513,22 @@ impl App {
         (width, x.max(0.0))
     }
 
+    /// 多列视图此刻横向能滚到的最大值（列总宽 - 视口宽）。
+    ///
+    /// 深度搜索结果是一批批并进来的：恢复横向位置时内容往往还只有一两列，
+    /// 上限很小，推下去会被界面夹成 0。`land` 用这个值判断「现在推还早」。
+    fn columns_max_scroll_x(&self, pane_index: usize) -> f32 {
+        let Some((xs, ws, _)) = self.columns_layout(pane_index) else {
+            return f32::MAX;
+        };
+        let Some(&last_x) = xs.last() else {
+            return 0.0;
+        };
+        let last = last_x + ws.last().copied().unwrap_or(0.0) + COL_GAP;
+        let view_w = self.columns_viewport(pane_index).0.max(1.0);
+        (last - view_w).max(0.0)
+    }
+
     /// 多列视图的列布局：每列宽 = 该列最长名称 + 图标 + 内边距，
     /// 上限 = 文件区宽度的 **2/3**（名字再长也不让一列吃掉整个面板）。
     ///
@@ -8989,6 +9034,28 @@ impl App {
             // 落位判定：多列视图推一次就算数（列宽表自己会 clamp）；详细 / 列表
             // 视图要看 Slint 回报的实际 x —— 被 clamp 掉了就下一轮再推，最多 12 次。
             let land = |app: &mut App, x: f32, tag: &str| -> bool {
+                if col_view {
+                    // 列宽表自己会 clamp，但「此刻能滚到的上限」会随深度搜索结果
+                    // 一批批变大：内容还只有一两列时推 360 会被夹成 0，一旦认定
+                    // 落位就再没人把它推回去（真机：搜 "xi" 后退再前进，滚动条
+                    // 停回最左边；搜 "x" 时结果早已够多所以看不出来）。
+                    //
+                    // 上限还没长到目标就**先不推**（推了只会闪一下再被夹回 0），
+                    // 等下一轮 refresh 内容更宽时再推。上限给 200 轮：每轮都对应
+                    // 一次行模型重建，搜索完就不会再空转。
+                    app.pending_scroll_x_tries[idx] += 1;
+                    let max_x = app.columns_max_scroll_x(idx);
+                    if x > max_x + 1.0 && app.pending_scroll_x_tries[idx] < 200 {
+                        // 只记前三次：一轮搜索会重建几十次行模型，全记会刷屏。
+                        if app.pending_scroll_x_tries[idx] <= 3 {
+                            crate::logv!(
+                                "[scrollx] 等内容变宽 pane={idx} want={x:.0} max={max_x:.0} tries={}",
+                                app.pending_scroll_x_tries[idx]
+                            );
+                        }
+                        return false;
+                    }
+                }
                 if !apply_x(app, x, tag) {
                     return false;
                 }
@@ -21322,6 +21389,11 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
             let pi = (pane.max(0) as usize).min(1);
             {
                 app.live_scroll_x[pi] = sx;
+                // 位置已经由界面报回来了（用户自己滚的，或我们推的那一下生效了）：
+                // 挂着的「等内容变宽再推」到此为止，否则它会在后面的每轮刷新里
+                // 把用户刚滚到的地方又推回去。
+                app.pending_scroll_x[pi] = None;
+                app.pending_scroll_x_tries[pi] = 0;
                 let tab = app.state.active_mut();
                 match tab.panes.get_mut(pi) {
                     Some(p) if !p.loading => p.scroll_x = sx,
