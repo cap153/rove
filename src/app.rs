@@ -11069,13 +11069,29 @@ mod name_w {
     /// 一代缓存的容量上限（两代合起来最多两倍）。
     const CAP: usize = 16384;
 
+    thread_local! {
+        /// 量宽用的 UTF-16 临时缓冲，跨调用复用。
+        ///
+        /// 一个目录动辄几千个名字，每条都 `encode_utf16().collect()` 就是几千次
+        /// 分配（`C:\Windows\System32` 有 4584 条）。这里留一条缓冲、每次
+        /// `clear + extend`，容量涨到最长那个名字之后就不再分配。
+        static WIDE: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     /// 用给定 DC 量一段文字的步进宽度（设备像素，尚未除以 `SCALE`）。
     ///
     /// 安全：`dc` 必须是本线程持有的有效 DC（只由 `init` 建、用完即留）。
     unsafe fn raw_extent(dc: HDC, text: &str) -> f32 {
-        let wide: Vec<u16> = text.encode_utf16().collect();
         let mut size = windows::Win32::Foundation::SIZE::default();
-        if !unsafe { GetTextExtentPoint32W(dc, &wide, &mut size) }.as_bool() {
+        let ok = WIDE.with(|buf| {
+            let mut buf = buf.borrow_mut();
+            buf.clear();
+            buf.extend(text.encode_utf16());
+            // 安全：`dc` 是本线程持有的有效 DC；切片长度由 GDI 参数单独给出，
+            // 不需要结尾 NUL。
+            unsafe { GetTextExtentPoint32W(dc, &buf[..], &mut size) }.as_bool()
+        });
+        if !ok {
             return 0.0;
         }
         size.cx as f32
