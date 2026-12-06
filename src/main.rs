@@ -10,6 +10,8 @@ mod about;
 mod app;
 mod config;
 mod daemon;
+// 显示用的 emoji 呈现修正（`❤` 这类只有彩色字体才有字形的字符）。
+mod emoji;
 mod fs;
 mod ops;
 mod search;

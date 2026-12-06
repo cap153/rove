@@ -9952,12 +9952,18 @@ impl App {
                         };
                         let selected = pane.selection.contains(&entry.path);
                         let cut = cut.contains(&entry.path);
+                        // 显示用的名字：界面字体里没有字形的 emoji 补一个选择符
+                        //（`❤` 否则会画成方框），真实文件名不受影响。
+                        let shown = crate::emoji::display_name(&entry.name);
                         // 完整高亮分段（不截断）：浮层专用，保证搜索态也能显示全名。
                         let tip_parts: Vec<(String, bool)> = if hl_query.is_empty() {
                             Vec::new()
                         } else {
                             pane.display_parts(di)
                                 .map(|(e, fields)| {
+                                    // 高亮区间按**真实名字**算（拼音/匹配缓存都是按
+                                    // 它建的），再对每段补 emoji 选择符 —— 插入不影响
+                                    // 字符顺序，所以区间不会错位。
                                     crate::search::highlight_parts(
                                         &e.name,
                                         fields,
@@ -9965,6 +9971,11 @@ impl App {
                                         &mut hl_matcher,
                                         &mut hl_bufs,
                                     )
+                                    .into_iter()
+                                    .map(|(t, hl)| {
+                                        (crate::emoji::display_name(&t).into_owned(), hl)
+                                    })
+                                    .collect::<Vec<_>>()
                                 })
                                 .unwrap_or_default()
                         };
@@ -9980,14 +9991,14 @@ impl App {
                             (grid_name_w, 3)
                         };
                         let full: Vec<(String, bool)> = if tip_parts.is_empty() {
-                            vec![(entry.name.clone(), false)]
+                            vec![(shown.clone().into_owned(), false)]
                         } else {
                             tip_parts.clone()
                         };
                         let layout = grid_display_lines(&full, budget, max_lines);
                         // 未截断时切行结果拼起来 == 原名；超宽时末行补 `…` 并丢掉尾部。
                         // 用长度比较而不是「是否含 …」，避免文件名本身带省略号时误判。
-                        let original_len: usize = entry.name.chars().count();
+                        let original_len: usize = shown.chars().count();
                         let kept_len: usize = layout
                             .iter()
                             .flat_map(|line| line.iter())
@@ -10009,7 +10020,7 @@ impl App {
                         let display_name: SharedString = if computer_view {
                             self.tr_drive_label(&entry.name)
                         } else {
-                            entry.name.clone().into()
+                            shown.as_ref().into()
                         };
                         // 图标网格的 name-area-w 恰好 = item-w-8 = cell-w-16，与渲染
                         // 预算同源，所以上面那次截断探针的切行结果可以直接当
@@ -10018,7 +10029,7 @@ impl App {
                         let grid_lines = if !grid_view {
                             Vec::new()
                         } else {
-                            grid_row_lines(&layout, &display_name, &entry.name, grid_name_w)
+                            grid_row_lines(&layout, &display_name, &shown, grid_name_w)
                         };
                         // 文字宽度按该视图的字号换算：估算表是按图标视图的 11.5px
                         // 定的，详细信息/列表用 13px、小图标用 12px。
@@ -10044,6 +10055,7 @@ impl App {
                             modified: entry.modified,
                             size: entry.size,
                             name: display_name,
+                            name_edit: entry.name.clone().into(),
                             grid_lines,
                             // 「路径」列显示删除前的原始路径，而不是内部唯一 Shell id。
                             path_text: entry
@@ -10267,6 +10279,7 @@ impl App {
                 FileRow {
                     index: p.index,
                     name: p.name,
+                    name_edit: p.name_edit,
                     grid_lines: if p.grid_lines.is_empty() {
                         // details / list / icons-small 不渲染 grid-lines：给空模型，
                         // 省掉每行一次三行切分（搜索高亮那几段在这里也没人读）。
@@ -10938,7 +10951,10 @@ struct PreRow {
     thumb_path: PathBuf,
     modified: Option<SystemTime>,
     size: u64,
+    /// 显示用的名字（可能给 emoji 补过选择符）。
     name: SharedString,
+    /// 真实名字：重命名框要用它，绝不能把不可见的选择符带进编辑。
+    name_edit: SharedString,
     /// 图标网格专用切行；其余视图留空（渲染器不读这个字段）。
     grid_lines: GridLines,
     path_text: SharedString,
@@ -11031,6 +11047,11 @@ fn est_char_w(c: char) -> f32 {
     // 符号字体时，若仍按 12px 计就会累积超宽，整行被水平裁掉两端。
     const SYMBOL_W: f32 = 14.0;
     let code = c as u32;
+    // 变体选择符是零宽字符：给 emoji 补上选择符（见 `emoji` 模块）之后，
+    // 名字里会多出它，宽度不能按符号的 14px 算，否则切行/省略全乱。
+    if (0xFE00..=0xFE0F).contains(&code) {
+        return 0.0;
+    }
     if (32..=126).contains(&code) {
         return ASCII_W[(code - 32) as usize];
     }
@@ -11053,6 +11074,9 @@ fn est_char_w(c: char) -> f32 {
 /// 但 emoji 回退到彩色字体时比估算用的 14px 宽。
 fn est_char_upper(c: char) -> f32 {
     let code = c as u32;
+    if (0xFE00..=0xFE0F).contains(&code) {
+        return 0.0;
+    }
     if (32..=126).contains(&code) {
         return ASCII_W[(code - 32) as usize];
     }
@@ -11099,9 +11123,10 @@ mod name_w {
     use std::cell::RefCell;
     use std::collections::HashMap;
     use windows::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject, GetTextExtentPoint32W,
-        GetTextFaceW, SelectObject, HDC, HGDIOBJ, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-        DEFAULT_PITCH, FF_DONTCARE, OUT_DEFAULT_PRECIS, PROOF_QUALITY,
+        CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject, GetGlyphIndicesW,
+        GetTextExtentPoint32W, GetTextFaceW, SelectObject, GGI_MARK_NONEXISTING_GLYPHS, HDC,
+        HGDIOBJ, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE,
+        OUT_DEFAULT_PRECIS, PROOF_QUALITY,
     };
 
     /// 量宽时把字号放大 10 倍（`CreateFontW` 的高度只能是整数，直接给 11/12
@@ -11123,6 +11148,8 @@ mod name_w {
         /// 四千多条，宽度缓存刚填到 4096 就被清空，于是**每次**算列宽都把所有
         /// 名字重新量一遍 GDI（实测一次 6.7 秒的 CPU 里六成花在这上面）。
         prev: HashMap<String, f32>,
+        /// 字符 → 这个字体里有没有它的字形（显示时决定要不要补 emoji 选择符）。
+        glyphs: HashMap<char, bool>,
     }
 
     /// 一代缓存的容量上限（两代合起来最多两倍）。
@@ -11222,6 +11249,7 @@ mod name_w {
             factor,
             cache: HashMap::new(),
             prev: HashMap::new(),
+            glyphs: HashMap::new(),
         })
     }
 
@@ -11268,6 +11296,53 @@ mod name_w {
         })
     }
 
+    /// 当前字体里有没有这个字符的字形。
+    ///
+    /// 显示名字时用它决定要不要补「emoji 呈现」选择符：字体里**没有**字形才补
+    /// （补了排版库会去彩色 emoji 字体里找，`❤` 才不会画成方框）；有的保持原样，
+    /// 免得 `★`、`▶` 这类字符被无端变成彩色 emoji。
+    ///
+    /// 量不了（建不出 DC）时一律按「有」处理：宁可不改显示，也不要凭猜测往名字里
+    /// 塞不可见字符。
+    pub(super) fn has_glyph(c: char) -> bool {
+        SLOT.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = unsafe { init() };
+                if slot.is_none() {
+                    return true;
+                }
+            }
+            let Some(m) = slot.as_mut() else {
+                return true;
+            };
+            if let Some(v) = m.glyphs.get(&c) {
+                return *v;
+            }
+            let mut wide = [0u16; 3];
+            let n = c.encode_utf16(&mut wide[..2]).len();
+            wide[n] = 0;
+            let mut idx = [0u16; 2];
+            let dc = HDC(m.dc as *mut core::ffi::c_void);
+            // 返回 GDI_ERROR 或 0 表示这次查不了：按「有」处理，不进缓存。
+            let got = unsafe {
+                GetGlyphIndicesW(
+                    dc,
+                    windows::core::PCWSTR(wide.as_ptr()),
+                    n as i32,
+                    idx.as_mut_ptr(),
+                    GGI_MARK_NONEXISTING_GLYPHS,
+                )
+            };
+            if got == u32::MAX || got == 0 {
+                return true;
+            }
+            let has = idx[..n].iter().all(|i| *i != 0xFFFF);
+            m.glyphs.insert(c, has);
+            has
+        })
+    }
+
     /// 释放缓存与 GDI 对象，返回被丢掉的缓存条数。
     ///
     /// 关到托盘时线程还活着，`thread_local` 不会自己收 —— 这里把 DC / 字体删掉、
@@ -11297,6 +11372,19 @@ mod name_w {
 #[cfg(windows)]
 fn measure_name_w(name: &str) -> Option<f32> {
     name_w::measure(name)
+}
+
+/// 当前界面字体里有没有这个字符的字形（显示名字时决定要不要补 emoji 选择符）。
+pub(crate) fn name_glyph_covered(c: char) -> bool {
+    #[cfg(windows)]
+    {
+        name_w::has_glyph(c)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = c;
+        true
+    }
 }
 
 /// 释放「名称量宽」用的 GDI 对象与缓存（销毁会话时调用，见 `destroy_session`）。
@@ -15577,6 +15665,10 @@ impl App {
             path, new_name
         );
 
+        // 输入框里是显示形式（见 `begin_rename`）：提交前把显示时补上的 emoji
+        // 选择符去掉，否则它们会被写进文件名。
+        let new_name = crate::emoji::plain_name(new_name);
+
         // 核心修复：防重复提交。输入框的 accepted 与 changed has-focus 可能先后都触发
         // （回车后 rename-path 被清空 → 输入框销毁 → 失焦），点击别处也可能重入。
         // 首次提交后 Rust 已把 rename-path 清空，所以这里用“当前 rename_path 是否仍等于
@@ -15885,15 +15977,19 @@ impl App {
             .set_rename_pane(self.state.active().active_pane as i32);
         self.ui
             .set_rename_path(path.to_string_lossy().into_owned().into());
-        self.ui.set_rename_text(name.as_str().into());
+        // 输入框里放**显示形式**：字体里没有字形的 emoji 补了选择符，`❤` 才不会
+        // 变成方框；提交时 `commit_rename` 会把补上的选择符去掉，磁盘上的名字不变。
+        let shown = crate::emoji::display_name(&name);
+        self.ui.set_rename_text(shown.as_ref().into());
         // 只选主名，不选扩展名。-1 表示目录/无扩展名时全选。
         // set-selection-offsets 用 UTF-8 字节偏移，rfind('.') 正是字节索引；
         // 开头点（.gitignore）和末尾点都不算扩展名，与 clamp_file_name 同口径。
+        // 偏移必须按输入框里那一份文本算（显示形式可能多出选择符）。
         let stem_end = if path.is_dir() {
             -1
         } else {
-            match name.rfind('.') {
-                Some(i) if i > 0 && i + 1 < name.len() => i as i32,
+            match shown.rfind('.') {
+                Some(i) if i > 0 && i + 1 < shown.len() => i as i32,
                 _ => -1,
             }
         };

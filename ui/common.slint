@@ -17,6 +17,8 @@ export struct FileRow {
     // 绝对行号（在完整排序后的列表中的下标），用于虚拟列表定位。
     index: int,
     name: string,
+    // 真实文件名（不带显示用的 emoji 选择符）：重命名框必须用它。
+    name-edit: string,
     // 图标网格专用：Rust 按格宽预算切好的最多 3 行（超长时末行带 …），
     // 每行保留搜索命中的高亮片段。用显式分行绕开多行 Text 的 overflow:elide
     // —— 文件名里的 ❀ 等装饰符号会触发字体回退，elide 会整行丢掉首行。

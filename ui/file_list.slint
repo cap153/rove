@@ -1777,7 +1777,7 @@ export component FileList inherits Rectangle {
                         // 那也会再跑一遍 init —— 这里绝不能无条件把 `rename-text`
                         // 覆盖成原文件名，否则用户已经打了一半的字会被整段抹掉。
                         if (root.rename-text == "") {
-                            root.rename-text = row.name;
+                            root.rename-text = row.name-edit;
                         }
                         root.rename-dbg("init", self.has-focus);
                     }
@@ -1807,7 +1807,7 @@ export component FileList inherits Rectangle {
                                 // 必须先 focus 再 select-all：获得焦点会把光标重置到文末。
                                 let keep-y = flick.content-y;
                                 rename-input-details.focus-input();
-                                if (root.rename-text != row.name) {
+                                if (root.rename-text != row.name-edit) {
                                     // 用户已经改过名（说明这个输入框是被重建出来的）：
                                     // 只把光标放到末尾，不能再重选主名/全选，否则下一次
                                     // 按键会把已输入的字替换掉。偏移给一个大值，Slint 会
@@ -2419,7 +2419,7 @@ export component FileList inherits Rectangle {
                         // 同 details：行元素重建会再跑一次 init，别覆盖已输入的内容。
                         init => {
                             if (root.rename-text == "") {
-                                root.rename-text = row.name;
+                                root.rename-text = row.name-edit;
                             }
                         }
 
@@ -2432,7 +2432,7 @@ export component FileList inherits Rectangle {
                                     && (root.view-mode == "icons-small" || root.is-columns-view)) {
                                     let keep-y = flick.content-y;
                                     rename-input-icon-small.focus-input();
-                                    if (root.rename-text != row.name) {
+                                    if (root.rename-text != row.name-edit) {
                                         rename-input-icon-small.put-caret(999999);
                                     } else if (root.rename-select-end > 0) {
                                         rename-input-icon-small.select-range(0, root.rename-select-end);
