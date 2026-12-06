@@ -1059,9 +1059,12 @@ const COL_ICON_W: f32 = 24.0;
 /// 名称右侧内边距。`est_name_w` 是估算，实测常宽 2–3 px，所以留 4px 余量
 /// （再多就会让「名字结尾 → 下一列图标」这段看着比列间 15px 宽一截）。
 const COL_TEXT_PAD: f32 = 8.0;
-/// 名称文字的左边距（= file_list.slint 里 columns 的 `name-left` − 4）。
-/// Slint 侧名称 `Text` 宽 = 列宽 − 这个值，Rust 判截断必须用同一份预算。
-const COL_NAME_LEFT: f32 = 26.0;
+/// 多列视图名称区**左右两边**占掉的宽度（不是左边距）。
+///
+/// 行内名称 `Text` 的宽度 = 列宽 − 这个值：Slint 侧 `name-left` = 30，名称又在
+/// 一个左右各内缩 4px 的容器里，所以 = 4 + 26 + 4 = 34。Rust 切高亮分段、
+/// 判截断都必须用这一份预算，否则会比真正画得下的宽度多算 8px。
+const COL_NAME_LEFT: f32 = 34.0;
 /// 虚拟化时左右各多渲染的像素，避免快速横向拖动时看到空白列。
 const COL_OVERSCAN_PX: f32 = 320.0;
 
