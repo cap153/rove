@@ -8552,23 +8552,47 @@ impl App {
         let mut ws = Vec::with_capacity(cols);
         let mut x = COL_PAD_X;
         let mut w = COL_MIN_W;
+        // 每列候选（上界, 显示下标），跨列复用。
+        let mut col_cand: Vec<(f32, usize)> = Vec::with_capacity(rows);
         for c in 0..cols {
             if c > 0 {
                 x += w + COL_GAP;
             }
             let start = c * rows;
             let end = ((c + 1) * rows).min(total);
-            let mut max_w = 0.0f32;
+            // 列宽只需要知道这一列**最宽的那一条**，不必每条都量。
+            // 先用字符宽估算表（纯内存查表）算出每条的上界，再反复挑「上界最大
+            // 且还没量过」的那条精测；一旦剩下的上界都超不过已测到的最大值就停。
+            // 一列约 30 条，通常只精测 1～2 条。
+            //
+            // 候选缓冲跨列复用：大目录几百上千列，一列一个 `Vec` 就是上千次分配。
+            col_cand.clear();
             for di in start..end {
                 if let Some(e) = pane.display_entry(di) {
-                    // 名称宽度见 `name_col_w`：能实测就实测（GDI），量不到才用字符
-                    // 宽估算表。两侧都留了一点余量，避免 Slint 的 elide 啃掉字尾。
-                    let w = name_col_w(&e.name);
-                    if w > max_w {
-                        max_w = w;
+                    col_cand.push((name_width_upper(&e.name), di));
+                }
+            }
+            let mut best_raw = 0.0f32;
+            while let Some(i) = col_cand
+                .iter()
+                .enumerate()
+                .filter(|(_, (up, _))| *up > best_raw)
+                .max_by(|a, b| a.1 .0.total_cmp(&b.1 .0))
+                .map(|(i, _)| i)
+            {
+                let (_, di) = col_cand[i];
+                // 量过就出局（上界清零后不会再被挑中）。
+                col_cand[i].0 = 0.0;
+                if let Some(e) = pane.display_entry(di) {
+                    let raw = measure_name_w(&e.name).unwrap_or_else(|| est_name_w(&e.name));
+                    if raw > best_raw {
+                        best_raw = raw;
                     }
                 }
             }
+            // 名称宽度两侧都留了一点余量，避免 Slint 的 elide 啃掉字尾
+            // （量不到真实宽度时 `best_raw` 来自估算表，余量同理）。
+            let max_w = col_w_from_raw(best_raw);
             w = (COL_ICON_W + max_w + COL_TEXT_PAD).clamp(COL_MIN_W, cap);
             xs.push(x);
             ws.push(w);
@@ -11020,6 +11044,40 @@ fn est_char_w(c: char) -> f32 {
     }
 }
 
+/// 单字符渲染宽度的**上界**（粗筛用）。
+///
+/// 粗筛只用来排序和「剩下的还需不需要精测」的判断，高估无害（多量两条），
+/// 低估才会让列宽偏窄、名字被截断，所以一律取宽：
+/// ASCII 直接给实测表的值（逐字符可加）；CJK 实测 11.5px，这里给 12px 兜住
+/// 取整；其余（符号 / emoji / 组合附加符）给 20px —— 组合符真实宽度可能是 0，
+/// 但 emoji 回退到彩色字体时比估算用的 14px 宽。
+fn est_char_upper(c: char) -> f32 {
+    let code = c as u32;
+    if (32..=126).contains(&code) {
+        return ASCII_W[(code - 32) as usize];
+    }
+    if c.is_ascii() {
+        return 4.0;
+    }
+    if is_wide_cjk(c) {
+        12.0
+    } else {
+        20.0
+    }
+}
+
+/// 名称渲染宽度的**上界**（粗筛用，一趟扫完）。
+///
+/// 上界里额外留 1% + 2px：逐字符相加与「整串一次量」之间有累积取整差
+/// （60 个 ASCII 字符实测差到 1.6px）。
+fn name_width_upper(name: &str) -> f32 {
+    let mut up = 0.0f32;
+    for c in name.chars() {
+        up += est_char_upper(c);
+    }
+    up * 1.01 + 2.0
+}
+
 /// 名称的**真实渲染宽度**（多列视图定列宽用），单位与 `est_char_w` 一致（逻辑像素）。
 ///
 /// 估算表 `est_char_w` 把「非 CJK 的非 ASCII」一律按 14px 记 —— 组合附加符
@@ -11035,6 +11093,7 @@ fn est_char_w(c: char) -> f32 {
 ///
 /// 单独成模块是为了让它有**释放**入口：表挂在 thread_local 上，活到线程结束
 /// 为止；关到托盘只是销毁会话、线程还在，所以得由 `destroy_session` 主动收。
+
 #[cfg(windows)]
 mod name_w {
     use std::cell::RefCell;
@@ -11067,7 +11126,11 @@ mod name_w {
     }
 
     /// 一代缓存的容量上限（两代合起来最多两倍）。
-    const CAP: usize = 16384;
+    ///
+    /// 只装**被精测过的**名字：列宽改成「粗筛 + 精测」之后，每列只量出最宽的一
+    /// 两条（`C:\Windows\System32` 4584 条只量 252 条，`WinSxS` 24372 条量
+    /// 3570 条），所以这里不需要按目录条目数留容量。
+    const CAP: usize = 4096;
 
     thread_local! {
         /// 量宽用的 UTF-16 临时缓冲，跨调用复用。
@@ -11261,15 +11324,12 @@ fn measure_name_w(_name: &str) -> Option<f32> {
 /// 实测值只留 2% + 4px：GDI 与 Slint 的排版（kerning / 回退字体）会差几个像素，
 /// 一条字都不许被 `elide` 啃掉；但也不能像估算表那样一律给 5%（那正是「列比最长
 /// 名字宽一截」的来源）。
-fn name_col_w(name: &str) -> f32 {
-    match measure_name_w(name) {
-        Some(w) => w * 1.02 + 4.0,
-        None => est_name_w(name) * 1.05 + 2.0,
-    }
+fn col_w_from_raw(raw: f32) -> f32 {
+    raw * 1.02 + 4.0
 }
 
 /// 一段（可能拆成多段的）文字的估算像素宽。
-/// 纯名称的宽度估算（不构造 parts）：`name_col_w` 量不到真实宽度时的兜底。
+/// 纯名称的宽度估算（不构造 parts）：量不到真实宽度时的兜底。
 fn est_name_w(name: &str) -> f32 {
     name.chars().map(est_char_w).sum()
 }
