@@ -17358,6 +17358,25 @@ impl App {
         self.state.clipboard_paths = paths.clone();
         self.state.clipboard_operation = if is_move { "move".into() } else { "copy".into() };
         let pane = self.state.active().active_pane;
+        // 源就在当前目录里：复制 = 原地生成副本（资源管理器同款），剪切 = 什么都没变。
+        // 交给 Shell 的话，它会认为「源和目标是同一个文件」，弹一个只能点跳过/取消的
+        // 错误框（真机截图就是这个）。
+        if paths.iter().all(|p| p.parent() == Some(dest.as_path())) {
+            if is_move {
+                // 剪切后粘回原处：位置没变，不做任何事（资源管理器也是静默的）。
+                logv!("[paste] 剪切的内容本来就在当前目录，忽略");
+            } else {
+                logln!("[paste] 同目录粘贴 → 生成 {} 个副本 -> {:?}", paths.len(), dest);
+                // 新名字由任务在后台算（`unique_dest` 要逐个 exists()，网络目录上
+                // 很慢）；「选中 + 滚进视野」也由任务完成时按实际落地的副本做。
+                self.reveal_pane = Some(pane);
+                self.submit_job(JobKind::Duplicate {
+                    sources: paths,
+                    dest_dir: dest,
+                });
+            }
+            return;
+        }
         self.expect_new_entries(&paths, &dest, Some(pane));
         let kind = if is_move {
             JobKind::Move {
@@ -19479,26 +19498,13 @@ impl App {
             if !ctrl {
                 return;
             }
-            let items: Vec<(PathBuf, PathBuf)> = paths
-                .iter()
-                .map(|src| {
-                    let name = src
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    (
-                        src.clone(),
-                        crate::ops::jobs::unique_dest(&target_dir, &name),
-                    )
-                })
-                .collect();
             logln!(
                 "[drag] 同目录 + Ctrl：原地生成 {} 个副本 -> {:?}",
-                items.len(),
+                paths.len(),
                 target_dir
             );
-            // 新条目名字由我们定，揭示列表直接用它（`expect_new_entries` 只会
-            // 按原名预测，对副本是错的）。
+            // 副本名字由任务在后台算（`unique_dest` 要逐个 exists()）；
+            // 「选中 + 滚进视野」由任务完成时按实际落地的副本做。
             if self
                 .state
                 .active()
@@ -19507,10 +19513,11 @@ impl App {
                 .is_some_and(|p| p.path.as_deref() == Some(target_dir.as_path()))
             {
                 self.reveal_pane = Some(target_pane);
-                self.scroll_to_paths = items.iter().map(|(_, d)| d.clone()).collect();
-                self.scroll_select = !self.scroll_to_paths.is_empty();
             }
-            self.submit_job(JobKind::Duplicate { items });
+            self.submit_job(JobKind::Duplicate {
+                sources: paths,
+                dest_dir: target_dir,
+            });
             return;
         }
         // 搜索状态下落到本栏空白处 = 目标就是搜索根目录：结果里子文件夹中的

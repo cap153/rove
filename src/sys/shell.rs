@@ -6,7 +6,8 @@ mod imp {
     use windows_sys::Win32::Foundation::HWND;
     use std::sync::atomic::{AtomicIsize, Ordering};
     use windows_sys::Win32::UI::Shell::{
-        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR, FOF_WANTNUKEWARNING, FO_COPY, FO_DELETE,
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR, FOF_RENAMEONCOLLISION,
+        FOF_WANTNUKEWARNING, FO_COPY, FO_DELETE,
         FO_MOVE, SHFILEOPSTRUCTW,
     };
 
@@ -129,13 +130,22 @@ mod imp {
     }
 
     pub fn shell_copy(from: &[PathBuf], dest_dir: &Path, hwnd: isize) -> Result<bool, String> {
-        run_shell_op(
-            FO_COPY,
-            from,
-            Some(dest_dir),
-            FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR,
-            hwnd,
-        )
+        // 源就在目标目录里（同目录复制）：Shell 默认会认为「源和目标是同一个文件」
+        // 并弹一个「The source and destination file names are the same」的错误框，
+        // 用户只能点跳过/取消。加上 FOF_RENAMEONCOLLISION 后与资源管理器一致 ——
+        // 直接生成「名称 - 副本」这样的新名字（zsdesk 用的是 IFileOperation 的
+        // 同一个标志位）。跨目录复制不受影响，撞名仍由系统弹替换确认。
+        let same_dir = !from.is_empty()
+            && from.iter().all(|p| {
+                p.parent().is_some_and(|parent| {
+                    parent == dest_dir || crate::fs::dir::same_path_loose(parent, dest_dir)
+                })
+            });
+        let mut flags = FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR;
+        if same_dir {
+            flags |= FOF_RENAMEONCOLLISION;
+        }
+        run_shell_op(FO_COPY, from, Some(dest_dir), flags, hwnd)
     }
 
     pub fn shell_move(from: &[PathBuf], dest_dir: &Path, hwnd: isize) -> Result<bool, String> {
