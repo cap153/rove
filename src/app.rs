@@ -23467,7 +23467,8 @@ fn edge_scroll_step(ui: &MainWindow, x: f32, y: f32) {
     let code = ui.invoke_edge_scroll_tick(x.into(), y.into());
     if code != 0 {
         ui.window().request_redraw();
-        // 1/2 = 文件区上/下，3/4 = 多列左右，5/6 = 侧栏上/下，7/8 = 暂存盘上/下。
+        // 1/2 = 文件区上/下，3/4 = 多列左右，5/6 = 侧栏上/下，7/8 = 暂存盘上/下，
+        // 9 = 顶部工具条（滚文件区向上），10 = 底部状态栏（滚文件区向下）。
         // 日志方便确认「拖动时到底有没有在滚、滚的是哪个区域」。
         logv!(
             "[drag] 自动滚动 {} {} lx={:.0} ly={:.0}",
@@ -23475,8 +23476,8 @@ fn edge_scroll_step(ui: &MainWindow, x: f32, y: f32) {
                 1 | 2 | 3 | 4 => "files",
                 5 | 6 => "sidebar",
                 7 | 8 => "tray",
-                9 => "search",
-                _ => "status",
+                9 => "toolbar",
+                _ => "statusbar",
             },
             match code {
                 1 | 5 | 7 | 9 => "up",

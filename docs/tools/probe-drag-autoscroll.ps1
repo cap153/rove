@@ -280,19 +280,20 @@ Start-Sleep -Milliseconds 500
 #      The list is at its very end after section 1, so "up" has plenty of room.
 Reset-View
 $bSide = Count-Scroll 'sidebar' 'down'
-$bUp = Count-Scroll 'search' 'up'
-$bStatus = Count-Scroll 'status' 'down'
+$bUp = Count-Scroll 'toolbar' 'up'
+$bSideUp = Count-Scroll 'sidebar' 'up'
+$bStatus = Count-Scroll 'statusbar' 'down'
 $sweepPts = New-Object System.Collections.ArrayList
 # Sidebar column: whatever the row heights are, some point sits inside its list.
 foreach ($y in 120, 160, 200, 240, 280, 320, 360, 420, 434, 442, 450, 456, 500, 560) {
   [void]$sweepPts.Add(@(90, $y, 200))
 }
-# Top bar: the search box is somewhere on the right half of that row.
-foreach ($x in 300, 360, 420, 480, 540, 580, 620, 660, 700, 740, 780, 820) {
-  [void]$sweepPts.Add(@($x, 50, 120))
+# Toolbar row: the left column (over the sidebar) scrolls the sidebar, the rest the list.
+foreach ($x in 100, 300, 420, 540, 620, 700, 780, 820) {
+  [void]$sweepPts.Add(@($x, 50, 150))
 }
 # Status bar spans the window.
-foreach ($x in 120, 300, 450, 600, 750) {
+foreach ($x in 100, 300, 450, 600, 750) {
   [void]$sweepPts.Add(@($x, 606, 150))
 }
 $via = New-Object System.Collections.ArrayList
@@ -304,11 +305,13 @@ foreach ($pt in $sweepPts) { [void]$via.Add($pt) }
 DragFrom $row0 $via
 
 $dSide = (Count-Scroll 'sidebar' 'down') - $bSide
-$dUp = (Count-Scroll 'search' 'up') - $bUp
-$dStatus = (Count-Scroll 'status' 'down') - $bStatus
+$dUp = (Count-Scroll 'toolbar' 'up') - $bUp
+$dSideUp = (Count-Scroll 'sidebar' 'up') - $bSideUp
+$dStatus = (Count-Scroll 'statusbar' 'down') - $bStatus
 Check 'sidebar scrolls down in its bottom band' ($dSide -ge 2) ("$dSide log line(s)")
-Check 'search box scrolls the file list up' ($dUp -ge 3) ("$dUp log line(s)")
-Check 'status bar scrolls the file list down' ($dStatus -ge 3) ("$dStatus log line(s)")
+Check 'the toolbar scrolls the file list up' ($dUp -ge 3) ("$dUp log line(s)")
+Check 'the toolbar left column scrolls the sidebar up' ($dSideUp -ge 1) ("$dSideUp log line(s)")
+Check 'the status bar scrolls the file list down' ($dStatus -ge 3) ("$dStatus log line(s)")
 Check 'dropping on the status bar moves nothing' ((@(Get-ChildItem -Path $view -Directory).Count) -eq 40) ((@(Get-ChildItem -Path $view -Directory).Count).ToString() + ' folders in view')
 Copy-Item $logPath (Join-Path (Split-Path -Parent $Exe) 'rove-run1.log') -Force
 Check 'drag really ran in run 1' ((@(Get-Content $logPath -Encoding UTF8 | Where-Object { $_ -match '\[drag\] 拖拽循环结束' })).Count -ge 1) 'see rove-run1.log'

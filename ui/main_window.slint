@@ -310,6 +310,13 @@ export component MainWindow inherits Window {
     in-out property <bool> staging-expanded: true;
     /// 拖动中的指针压在暂存盘上（Rust 每帧写，托盘据此描边高亮）。
     in-out property <bool> staging-drop-hover: false;
+    /// 面包屑那一块在窗口里的左边界与宽度。
+    ///
+    /// 拖动经过顶部工具条时，这一块必须让开：它是真正的落点（拖文件到面包屑上
+    /// 是跳到那一级），滚起来会和操作抢。地址栏在 `if` 子树里，id 外面看不见，
+    /// 所以由它自己把几何写上来。
+    out property <length> crumb-left: 0px;
+    out property <length> crumb-w: 0px;
     /// 展开/收起变化时上报给 Rust 落盘；启动时灌入同值会被 Rust 侧幂等挡掉。
     changed staging-expanded => {
         root.staging_expanded_changed(root.staging-expanded);
@@ -832,6 +839,33 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
         return sidebar.staging-hit(wx, wy);
     }
 
+    /// 顶部工具条里拖动该滚哪儿：1 = 文件区，2 = 侧栏，0 = 不滚。
+    ///
+    /// 规则与底部状态栏一致：以侧栏右边界分列 —— 指针在侧栏那一列就滚侧栏。
+    /// 让开两处落点：标签条（拖到标签上切换标签）与面包屑（拖上去跳那一级）。
+    function top-chrome-scroll-dir(wx: length, wy: length) -> int {
+        if (root.path-editing) {
+            return 0;
+        }
+        // 顶栏的下边界 = 文件区上边界（含表头）。
+        if (wy >= file-list.absolute-position.y) {
+            return 0;
+        }
+        if (!root.vertical-tabs && tab-bar.visible) {
+            let t = tab-bar.absolute-position;
+            if (wy >= t.y && wy <= t.y + tab-bar.height) {
+                return 0;
+            }
+        }
+        if (root.crumb-w > 0px
+            && wx >= root.crumb-left && wx <= root.crumb-left + root.crumb-w
+            && wy >= toolbar-row.absolute-position.y
+            && wy <= toolbar-row.absolute-position.y + toolbar-row.height) {
+            return 0;
+        }
+        return wx < root.sidebar-w ? 2 : 1;
+    }
+
     /// 新条目加进暂存盘：把托盘列表滚到末尾。
     public function staging-scroll-to-end() {
         sidebar.staging-scroll-to-end();
@@ -853,18 +887,25 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
             return 0;
         }
         let pane = root.active-pane;
-        if (search-box.visible) {
-            let p = search-box.absolute-position;
-            if (wx >= p.x && wx <= p.x + search-box.width
-                && wy >= p.y && wy <= p.y + search-box.height) {
-                // 9 = 搜索框 → 文件区向上滚一格
-                return (pane == 0 ? file-list.drag-scroll-nudge(-1) : file-list-right.drag-scroll-nudge(-1)) ? 9 : 0;
-            }
+        // 顶部工具条（标签条那一行、按钮组、搜索框、右侧空白与窗口按钮）：
+        // 按列归属向上滚 —— 指针在侧栏那一列就滚侧栏，否则滚文件区。
+        // 标签条与面包屑让开：它们自己有落点（拖到标签切换、拖到面包屑跳级）。
+        let top-dir = root.top-chrome-scroll-dir(wx, wy);
+        if (top-dir == 1) {
+            // 9 = 顶部工具条 → 文件区向上滚一格
+            return (pane == 0 ? file-list.drag-scroll-nudge(-1) : file-list-right.drag-scroll-nudge(-1)) ? 9 : 0;
+        }
+        if (top-dir == 2) {
+            // 5 = 顶部工具条左段 → 侧栏向上滚一格
+            return sidebar.nudge(-1);
         }
         if (status-bar.visible) {
             let p = status-bar.absolute-position;
-            if (wx >= p.x && wx <= p.x + status-bar.width
-                && wy >= p.y && wy <= p.y + status-bar.height) {
+            if (wy >= p.y && wy <= p.y + status-bar.height) {
+                // 底部状态栏同理按列归属：左段滚侧栏，右段滚文件区（全局向下滚）。
+                if (wx < root.sidebar-w) {
+                    return sidebar.nudge(1);
+                }
                 // 10 = 状态栏 → 文件区向下滚一格
                 return (pane == 0 ? file-list.drag-scroll-nudge(1) : file-list-right.drag-scroll-nudge(1)) ? 10 : 0;
             }
@@ -986,7 +1027,7 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                 }
             }
 
-            HorizontalLayout {
+            toolbar-row := HorizontalLayout {
                 x: 0px;
                 y: 0px;
                 width: 100%;
@@ -1017,6 +1058,19 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
 
                 // 面包屑地址栏（复刻 Pulse：常态即为 28px 圆角输入框，与右侧搜索框严格统一）
                 if (!root.settings-open) : Rectangle {
+                    // 拖拽自动滚动要把它整个让开（见 `crumb-left` 的注释）。
+                    init => {
+                        root.crumb-left = self.absolute-position.x;
+                        root.crumb-w = self.width;
+                    }
+                    changed width => {
+                        root.crumb-left = self.absolute-position.x;
+                        root.crumb-w = self.width;
+                    }
+                    // 侧栏宽度一变，它在窗口里的位置也跟着动：跟着重报。
+                    changed x => {
+                        root.crumb-left = self.absolute-position.x;
+                    }
                     horizontal-stretch: 1;
                     // 必须给一个「想要的宽度」：地址栏里全是用百分比定宽的 Flickable，
                     // 不给 preferred-width 时它的 preferred 是 0 —— 布局永远认为地址栏
@@ -1461,7 +1515,7 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                 // stretch 0 + 固定 200px，窗口一窄就只有地址栏往 0 压（最小窗口时
                 // 地址栏完全看不见）。现在给同样的 stretch 1：两边等比让位，最低
                 // 压到 100px，剩下的宽度留给地址栏。
-                search-box := Rectangle {
+                Rectangle {
                     visible: !root.settings-open;
                     // 设置页打开时压到 0 宽、不参与拉伸：id 还在（filter-input 别处要引用），
                     // 但不给布局留位置 —— 否则这一整条空白会被它"占住"却点不动。

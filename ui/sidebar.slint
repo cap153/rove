@@ -108,6 +108,21 @@ export component Sidebar inherits Rectangle {
         root.hover-name = "";
     }
 
+    /// 指针不在本栏里也要滚一格（拖到顶部工具条 / 状态栏的左侧段时用）：
+    /// dir = 1 向下、-1 向上。返回 0 = 没动，5 = 向上，6 = 向下。
+    public function nudge(dir: int) -> int {
+        if (dir == 0) {
+            return 0;
+        }
+        let want = flick.content-y - dir * Theme.edge-step;
+        let next = max(min(0px, flick.height - flick.content-height), min(0px, want));
+        if (next == flick.content-y) {
+            return 0;
+        }
+        flick.content-y = next;
+        return dir > 0 ? 6 : 5;
+    }
+
     /// 指针是否落在暂存盘上（拖动落点判定用，外面调不到 if 子树里的 id）。
     public function staging-hit(wx: length, wy: length) -> bool {
         return tray.contains(wx, wy);
