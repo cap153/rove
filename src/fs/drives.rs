@@ -463,6 +463,7 @@ pub fn empty_recycle_bin(hwnd: isize) -> EmptyResult {
             0,
         )
     };
+    crate::logln!("[recycle] SHEmptyRecycleBin hwnd=0x{hwnd:X} hr=0x{:08X}", hr as u32);
     if hr >= 0 {
         // S_OK = 清掉了；S_FALSE = 本来就没有东西，两种都不该报错。
         return if hr == 0 { EmptyResult::Emptied } else { EmptyResult::AlreadyEmpty };

@@ -1167,6 +1167,9 @@ fn spawn_dir_signal_factory(
 /// **绝不能放在 UI 线程上**。探测线程只在收到请求时跑一轮。
 #[derive(Default)]
 struct SidebarProbe {
+    /// 发起这一轮时的轮次（见 `App::sidebar_probe_gen`）：回收站统计是慢操作，
+    /// 清空回收站之后才回来的旧一轮结果不能覆盖已经改好的数字。
+    gen: u64,
     drives: Vec<DriveInfo>,
     stats: crate::fs::drives::RecycleBinStats,
     wnet: Vec<String>,
@@ -1175,14 +1178,15 @@ struct SidebarProbe {
 
 /// 启动侧栏探测线程：收到一个 `()` 就跑一轮并把结果发回去。
 fn spawn_sidebar_probe(
-    req_rx: std::sync::mpsc::Receiver<()>,
+    req_rx: std::sync::mpsc::Receiver<u64>,
     out_tx: std::sync::mpsc::Sender<SidebarProbe>,
 ) {
     let _ = std::thread::Builder::new()
         .name("rove-sidebar".into())
         .spawn(move || {
-            while req_rx.recv().is_ok() {
+            while let Ok(gen) = req_rx.recv() {
                 let probe = SidebarProbe {
+                    gen,
                     drives: list_drives(),
                     stats: recycle_bin_stats(),
                     wnet: list_network_locations(),
@@ -1209,10 +1213,14 @@ pub struct App {
     /// `%APPDATA%\...\Network Shortcuts` 里的快捷方式（后台探测）。
     net_places: Vec<(String, String)>,
     /// 侧栏探测请求 / 结果通道（系统调用全在后台线程，见 `SidebarProbe`）。
-    sidebar_probe_tx: std::sync::mpsc::Sender<()>,
+    sidebar_probe_tx: std::sync::mpsc::Sender<u64>,
     sidebar_probe_rx: std::sync::mpsc::Receiver<SidebarProbe>,
     /// 已有一个探测在跑：不重复排队（15s 定时器 / 刷新按钮 / 缩略图刷新会挤在一起）。
     sidebar_probe_busy: bool,
+    /// 已发起的探测轮次（每排队一次 +1）。
+    sidebar_probe_gen: u64,
+    /// 回收站数字从哪一轮起才算数（清空回收站时置为「下一次请求的轮次」）。
+    recycle_stats_gen: u64,
     /// 侧栏 32px 图标已更新：需要同步侧栏（只此一种情况，别为每批缩略图重建侧栏）。
     sidebar_icon_dirty: bool,
     /// 目录 mtime 探测请求 / 结果通道（stat 在后台线程，见 `poll_dir_changes`）。
@@ -1817,7 +1825,7 @@ impl App {
         }
         let keymap = crate::ops::keymap::Keymap::new(&config.shortcuts);
         let (path_probe_tx, path_probe_rx) = mpsc::channel::<PathProbe>();
-        let (sidebar_probe_tx, sidebar_probe_req_rx) = mpsc::channel::<()>();
+        let (sidebar_probe_tx, sidebar_probe_req_rx) = mpsc::channel::<u64>();
         let (sidebar_probe_out_tx, sidebar_probe_rx) = mpsc::channel::<SidebarProbe>();
         spawn_sidebar_probe(sidebar_probe_req_rx, sidebar_probe_out_tx);
         let (log_dir_tx, log_dir_rx) = mpsc::channel::<PathBuf>();
@@ -1836,7 +1844,7 @@ impl App {
         // 启动时立刻排一轮侧栏探测（盘符 / 回收站 / 网络位置），
         // 结果由 40ms 轮询应用 —— 连盘符也不在这里同步取：掉线的映射盘
         // 上一次 `GetVolumeInformationW` 就能卡住好几秒，那会卡死在启动路径上。
-        let _ = sidebar_probe_tx.send(());
+        let _ = sidebar_probe_tx.send(1);
         Self {
             ui,
             state,
@@ -1850,6 +1858,8 @@ impl App {
             sidebar_probe_tx,
             sidebar_probe_rx,
             sidebar_probe_busy: true,
+            sidebar_probe_gen: 1,
+            recycle_stats_gen: 0,
             sidebar_icon_dirty: false,
             mtime_probe_tx,
             mtime_probe_rx,
@@ -7099,7 +7109,8 @@ impl App {
         if self.sidebar_probe_busy {
             return;
         }
-        if self.sidebar_probe_tx.send(()).is_ok() {
+        self.sidebar_probe_gen += 1;
+        if self.sidebar_probe_tx.send(self.sidebar_probe_gen).is_ok() {
             self.sidebar_probe_busy = true;
         }
     }
@@ -15036,7 +15047,11 @@ impl App {
     #[cfg(not(windows))]
     fn show_network_item_menu(&mut self, _path: &str) {}
 
-    /// 「快速访问」条目右键菜单：取消固定。特殊项（回收站）置灰。
+    /// 「快速访问」条目右键菜单。
+    ///
+    /// 普通文件夹：取消固定。特殊项（回收站）不能取消固定 —— 那种情况下菜单里
+    /// 只剩一行，所以直接换成「清空回收站」，与回收站空白处右键的那一项同 key、
+    /// 同图标、同动作。
     #[cfg(windows)]
     fn show_quick_item_menu(&mut self, key: &str) {
         let Some(entry) = self
@@ -15048,12 +15063,21 @@ impl App {
         else {
             return;
         };
-        let nodes = vec![crate::sys::menu::MenuNode::Item {
-            key: format!("quick:unpin:{key}"),
-            label: self.tr("取消固定").to_string(),
-            enabled: !entry.is_special(),
-            checked: false,
-        }];
+        let nodes = if entry.is_special() {
+            vec![crate::sys::menu::MenuNode::Item {
+                key: "recycle-empty".to_string(),
+                label: self.tr("清空回收站").to_string(),
+                enabled: true,
+                checked: false,
+            }]
+        } else {
+            vec![crate::sys::menu::MenuNode::Item {
+                key: format!("quick:unpin:{key}"),
+                label: self.tr("取消固定").to_string(),
+                enabled: true,
+                checked: false,
+            }]
+        };
         self.open_native_menu(crate::sys::menu::Target::AppOnly, nodes, Vec::new(), false);
     }
 
@@ -15159,6 +15183,51 @@ impl App {
         }
         self.config.last_tabs.clear();
         self.config.save();
+    }
+
+    /// 清空回收站（确认框 / 进度条 / 提示音都由系统提供）。
+    ///
+    /// 两个入口共用：文件区空白处的右键菜单、侧栏回收站条目的右键菜单。
+    fn empty_recycle_bin_action(&mut self) {
+        crate::logln!("[menu] 清空回收站：开始");
+        // 走系统 API：确认框 / 进度条 / 提示音都由它提供（见 `empty_recycle_bin`）。
+        let result = fs::drives::empty_recycle_bin(crate::sys::shell::current_owner_hwnd());
+        crate::logln!("[menu] 清空回收站：结果 {result:?}");
+        match result {
+            fs::drives::EmptyResult::Emptied | fs::drives::EmptyResult::AlreadyEmpty => {
+                self.set_status_job(self.tr("回收站已清空"));
+            }
+            // 用户点了「否」：列表没变，不刷新也不报错。
+            fs::drives::EmptyResult::Cancelled => return,
+            fs::drives::EmptyResult::Failed => {
+                self.set_status_job(self.tr("清空回收站失败"));
+                return;
+            }
+        }
+        // 条目真的没了（或本来就是空的）：重新列举，否则列表还挂着旧条目。
+        // 只有某一栏正在显示回收站才需要重列 —— 从侧栏触发而当前显示的是普通目录时，
+        // 白刷一遍会把选中项和滚动位置丢掉；侧栏的数目靠 `sidebar_fingerprint`
+        // 重算，不依赖重列。
+        let recycle_path = fs::drives::recycle_virtual_path();
+        if self
+            .state
+            .active()
+            .panes
+            .iter()
+            .any(|p| p.path.as_deref() == Some(recycle_path.as_path()))
+        {
+            self.reload_active();
+        }
+        // 侧栏的回收站条目上挂着「N 项 · X MB」，那是后台探测来的数字，作废缓存
+        // 还不够：先把数字按「已经空了」立刻改掉并重建侧栏，再排队一次探测把真实值
+        // 取回来（清空是在系统里做的，条目不在我们的枚举里）。
+        // 否则条目会一直显示清空前的数字，直到下一次定时探测（真机被当成「没反应」）。
+        self.recycle_stats = crate::fs::drives::RecycleBinStats::default();
+        // 在飞的那一轮可能是清空前发起的（系统确认框能开很久），它的数字要丢掉。
+        self.recycle_stats_gen = self.sidebar_probe_gen + 1;
+        self.sidebar_fingerprint = 0;
+        self.sync_sidebar();
+        self.request_sidebar_probe();
     }
 
     /// 取消固定：只从侧栏移除，不动磁盘上的文件夹；特殊项不可移除。
@@ -16487,6 +16556,14 @@ impl App {
             return;
         }
 
+        // 0.15 清空回收站：不依赖当前栏的选中项和目录（清空是全局动作），所以
+        // 必须在下面「菜单作用域」判空之前处理 —— 侧栏回收站的右键菜单没有作用域，
+        // 放在后面会被直接丢掉（真机：点了没反应，日志里只有菜单选中记录）。
+        if id == "recycle-empty" {
+            self.empty_recycle_bin_action();
+            return;
+        }
+
         // 2. 需要操作目标的常规文件动作
         let Some(target) = self.menu_scope.clone() else {
             return;
@@ -16906,23 +16983,7 @@ impl App {
                     self.purge_items_with_confirm(paths.clone());
                 }
             }
-            "recycle-empty" => {
-                // 走系统 API：确认框 / 进度条 / 提示音都由它提供（见 `empty_recycle_bin`）。
-                match fs::drives::empty_recycle_bin(crate::sys::shell::current_owner_hwnd()) {
-                    fs::drives::EmptyResult::Emptied | fs::drives::EmptyResult::AlreadyEmpty => {
-                        self.set_status_job(self.tr("回收站已清空"));
-                    }
-                    // 用户点了「否」：列表没变，不刷新也不报错。
-                    fs::drives::EmptyResult::Cancelled => return,
-                    fs::drives::EmptyResult::Failed => {
-                        self.set_status_job(self.tr("清空回收站失败"));
-                        return;
-                    }
-                }
-                // 条目真的没了（或本来就是空的）：重新列举，否则列表还挂着旧条目。
-                self.reload_active();
-                self.sidebar_fingerprint = 0;
-            }
+            "recycle-empty" => self.empty_recycle_bin_action(),
             "recycle-properties" => {
                 if let MenuScope::Selection(paths) = &target {
                     // Shell 的 properties 动词一次只处理一个条目，多选时显示第一项。
@@ -20005,7 +20066,11 @@ fn setup_timers(app: &Rc<RefCell<App>>) {
                         Ok(probe) => {
                             app.sidebar_probe_busy = false;
                             app.drives = probe.drives;
-                            app.recycle_stats = probe.stats;
+                            // 清空回收站之后才回来的旧一轮结果里，回收站数字是
+                            // 清空前的：只认发起时间不早于那次清空的轮次。
+                            if probe.gen >= app.recycle_stats_gen {
+                                app.recycle_stats = probe.stats;
+                            }
                             app.net_wnet = probe.wnet;
                             app.net_places = probe.places;
                             app.sidebar_fingerprint = 0;
@@ -24284,6 +24349,7 @@ pub(crate) fn handle_native_menu_action(action: crate::sys::menu::MenuAction) {
         return;
     };
     let mut app = app.borrow_mut();
+    crate::logv!("[menu] 动作 {:?}", action);
     match action {
         MenuAction::App(key) => app.run_menu_action(&key),
         MenuAction::Rename => {
