@@ -1534,12 +1534,11 @@ export component FileList inherits Rectangle {
                 private property <bool> name-overlay-shown: root.rename-path != row.path
                     && !root.is-selecting
                     && (ta.has-hover || (row.selected && root.single-selection))
-                    // 放不放得下只看实测：普通渲染直接问行内那个 Text 自己
-                    // （`preferred-width` vs `width`，也就是它决定要不要打省略号
-                    // 用的那两个值）；搜索态换成 HighlightName，没有同名宽可比，
-                    // 只能拿完整名字去比同一个宽度。
+                    // 放不放得下只看实测：直接问行内那个元素自己
+                    // （`preferred-width` / 高亮分段的 `natural-w` 对 `width`），
+                    // 也就是它决定要不要打省略号用的那对值。
                     && (row.name-parts.length > 0
-                        ? name-measure-details.preferred-width > detail-name.width
+                        ? detail-hl-probe.natural-w > detail-name.width
                         : detail-name.preferred-width > detail-name.width);
 
                 y: row.index * root.row-h;
@@ -1712,7 +1711,7 @@ export component FileList inherits Rectangle {
                     }
                 }
 
-                // 完整名称测量（不显示）：判断名称是否被列宽截断，并给浮层定宽。
+                // 完整名称测量（不显示）：只用来给浮层定宽（判定已改成问行内元素）。
                 name-measure-details := Text {
                     visible: false;
                     text: row.name;
@@ -1882,12 +1881,21 @@ export component FileList inherits Rectangle {
                     opacity: row.cut ? 0.45 : (row.is-hidden ? 0.5 : 1.0);
                 }
                 // 名称(搜索命中高亮):命中片段用强调色。
-                if (root.rename-path != row.path && row.name-parts.length > 0) : HighlightName {
+                detail-hl-probe := HighlightName {
+                    visible: false;
+                    parts: root.view-mode == "details" || root.view-mode == "list"
+                        ? row.tip-parts : [];
+                    font-size: 13px;
+                    is-dir: row.is-dir;
+                }
+                detail-name-hl := HighlightName {
+                    visible: root.rename-path != row.path && row.name-parts.length > 0;
                     x: root.col-name-x;
                     width: root.col-name-w;
                     y: root.path-line-h > 0px ? root.path-block-top : 0px;
                     height: root.path-line-h > 0px ? 18px : parent.height;
-                    parts: row.name-parts;
+                    parts: detail-hl-probe.natural-w <= detail-name.width
+                        ? row.tip-parts : row.name-parts;
                     font-size: 13px;
                     is-dir: row.is-dir;
                     opacity: row.cut ? 0.45 : (row.is-hidden ? 0.5 : 1.0);
@@ -2230,15 +2238,6 @@ export component FileList inherits Rectangle {
                         }
                     }
 
-                    if (root.rename-path != row.path && row.name-parts.length > 0) : HighlightName {
-                        x: root.name-left - 4px;
-                        y: 0px;
-                        width: parent.width - (root.name-left - 4px);
-                        height: parent.height;
-                        parts: row.name-parts;
-                        font-size: 11.5px;
-                        is-dir: row.is-dir;
-                    }
                 }
 
                 // 多列的行内名称。**必须放在格子作用域**（不能用 `if (...) : Text`）：
@@ -2257,6 +2256,31 @@ export component FileList inherits Rectangle {
                     font-weight: row.is-dir ? 500 : 400;
                     vertical-alignment: center;
                     overflow: elide;
+                }
+
+                // 多列 · 搜索命中。
+                //
+                // 两件事都交给**同一类元素**量，别再拿字符宽表估：
+                //  · `col-hl-probe` 用完整分段（未截断）量出「这行高亮文字要多宽」；
+                //  · 放得下就原样渲染完整分段（与普通浏览完全一致），
+                //    放不下才用 Rust 预先截好、末尾带省略号的那份。
+                col-hl-probe := HighlightName {
+                    visible: false;
+                    parts: root.is-columns-view ? row.tip-parts : [];
+                    font-size: 11.5px;
+                    is-dir: row.is-dir;
+                }
+                col-name-hl := HighlightName {
+                    visible: root.is-columns-view
+                        && root.rename-path != row.path && row.name-parts.length > 0;
+                    x: root.name-left;
+                    y: 0px;
+                    width: max(0px, parent.width - 8px - (root.name-left - 4px));
+                    height: root.col-row-h;
+                    parts: col-hl-probe.natural-w <= col-name.width
+                        ? row.tip-parts : row.name-parts;
+                    font-size: 11.5px;
+                    is-dir: row.is-dir;
                 }
 
                 // 小图标：横排（图标左 + 名称右，垂直居中）。
@@ -2323,31 +2347,30 @@ export component FileList inherits Rectangle {
                     vertical-alignment: center;
                     overflow: elide;
                 }
-                if (root.view-mode == "icons-small"
-                    && root.rename-path != row.path && row.name-parts.length > 0) : HighlightName {
+                small-hl-probe := HighlightName {
+                    visible: false;
+                    parts: root.view-mode == "icons-small" ? row.tip-parts : [];
+                    font-size: 12px;
+                    is-dir: row.is-dir;
+                }
+                small-name-hl := HighlightName {
+                    visible: root.view-mode == "icons-small"
+                        && root.rename-path != row.path && row.name-parts.length > 0;
                     x: 54px;
                     y: (parent.height - 44px) / 2;
                     width: max(0px, parent.width - 58px);
                     height: 44px;
-                    parts: row.name-parts;
+                    parts: small-hl-probe.natural-w <= small-name.width
+                        ? row.tip-parts : row.name-parts;
                     font-size: 12px;
                     is-dir: row.is-dir;
                 }
 
-                // 小图标视图的完整名测量（判断截断 + 给浮层定宽）。
+                // 小图标视图的完整名测量：只用来给浮层定宽（判定已改成问行内元素）。
                 name-measure-small := Text {
                     visible: false;
                     text: row.name;
                     font-size: 12px;
-                    font-weight: row.is-dir ? 500 : 400;
-                    wrap: no-wrap;
-                }
-                // 多列视图的同一份测量：字号必须与行内名称一致（11.5px），
-                // 否则比出来的宽度偏大，会把「其实显示得下」的条目判成截断。
-                name-measure-columns := Text {
-                    visible: false;
-                    text: row.name;
-                    font-size: 11.5px;
                     font-weight: row.is-dir ? 500 : 400;
                     wrap: no-wrap;
                 }
@@ -2359,14 +2382,14 @@ export component FileList inherits Rectangle {
                 // Slint 自己判定「要不要打省略号」用的正是这一对值，所以判定与绘制
                 // 一定是同一把尺子，不会再出现「字号/可用宽度复制品与真身差几像素」。
                 //
-                // 搜索态行内换成 HighlightName（命中高亮分段），没有同名宽可比，
-                // 只能拿完整名字在同一宽度上量（此时 Rust 已按同一预算切好分段）。
+                // 搜索态行内换成「高亮分段」组件，它同样把自己的自然宽交出来
+                // （各段按各自字体排出来的宽之和），所以两种情形都是同一套判据。
                 private property <bool> name-overflow: root.is-columns-view
                     ? (row.name-parts.length > 0
-                        ? name-measure-columns.preferred-width > col-name.width
+                        ? col-hl-probe.natural-w > col-name.width
                         : col-name.preferred-width > col-name.width)
                     : (row.name-parts.length > 0
-                        ? name-measure-small.preferred-width > small-name.width
+                        ? small-hl-probe.natural-w > small-name.width
                         : small-name.preferred-width > small-name.width);
 
                 // 小图标：重命名单行浮层 + 截断展示浮层，共用的几何：

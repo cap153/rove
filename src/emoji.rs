@@ -21,13 +21,13 @@ const VS16: char = '\u{FE0F}';
 const VS15: char = '\u{FE0E}';
 
 /// 零宽字符：变体选择符、零宽连接符、方向标记。它们本身不占位，也不该在后面补。
-fn is_zero_width(c: char) -> bool {
+pub(crate) fn is_zero_width(c: char) -> bool {
     matches!(c as u32, 0x200B..=0x200F | 0xFE00..=0xFE0F | 0xE0100..=0xE01EF)
 }
 
 /// 组合附加符（重音符号、天城文/泰文的附加符、假名浊点等）：补选择符会改变它
 /// 依附的基字符，直接跳过。
-fn is_combining(c: char) -> bool {
+pub(crate) fn is_combining(c: char) -> bool {
     matches!(
         c as u32,
         0x0300..=0x036F

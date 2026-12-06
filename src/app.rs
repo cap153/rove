@@ -5238,6 +5238,18 @@ mod tests {
         assert_eq!(queue[0].deep_generation, 3);
     }
 
+    /// 组合附加符与变体选择符不占宽度：按符号宽度算会把名字估得偏宽，
+    /// 搜索态于是把「其实放得下」的名字切掉尾巴（真实故障现场）。
+    #[test]
+    fn combining_marks_cost_no_width() {
+        let plain = est_text_w(&[("bao".to_string(), false)]);
+        let marked = est_text_w(&[("ba\u{340}\u{317}o\u{fe0f}".to_string(), false)]);
+        assert!(
+            (plain - marked).abs() < 0.01,
+            "组合符/选择符不该占宽：plain={plain} marked={marked}"
+        );
+    }
+
     /// 分屏两栏同时搜索：两个面板的请求都要留着，谁也不能把谁挤掉
     ///（以前队列只留最后一个，先发的那一栏只收到一条空 done，子文件夹结果全丢）。
     #[test]
@@ -10033,15 +10045,6 @@ impl App {
                             tip_parts.clone()
                         };
                         let layout = grid_display_lines(&full, budget, max_lines);
-                        let name_parts = if !small_icons || tip_parts.is_empty() {
-                            tip_parts.clone()
-                        } else {
-                            // 小图标/多列行内：按本行预算切成单行、末段补省略号（保留高亮）。
-                            grid_display_lines(&tip_parts, row_name_w, 1)
-                                .into_iter()
-                                .next()
-                                .unwrap_or_default()
-                        };
                         // 此电脑视图的驱动器条目：显示名里的类型标签（"本地磁盘"）走
                         // 字典翻译，卷标保持原样（与侧边栏 / 面包屑的 tr_drive_label
                         // 一致）。只改显示名；排序、打开、重命名仍用 entry.name/path。
@@ -10049,6 +10052,30 @@ impl App {
                             self.tr_drive_label(&entry.name)
                         } else {
                             shown.as_ref().into()
+                        };
+                        // 小图标 / 多列的行内名称（搜索态）怎么交给界面：
+                        //
+                        // 行内那条高亮分段只有**末段**能被压缩并打省略号，前面的段
+                        // 宽度是钉死的。所以：
+                        //  · 除末段外的部分放得下 → 原样交完整分段，让界面把溢出
+                        //    推给末段、在真正放不下的位置打省略号（与普通浏览的
+                        //    省略位置逐像素一致）；
+                        //  · 放不下 → 高亮那几段根本落不进可见范围，退回「整名一段、
+                        //    不高亮」，界面按单段省略，截断位置同样与普通浏览一致。
+                        //
+                        // 不再按字宽表估算去「预切」：那个估算误差能到一成多
+                        // （`ෆ ˶ ᵕ ’` 这类符号只能猜），会把截断位置提前两三个字，
+                        // 于是出现「搜索时截在铃酱、普通浏览截在铃酱变」这种不一致。
+                        let head_w = if tip_parts.len() > 1 {
+                            est_text_w(&tip_parts[..tip_parts.len() - 1])
+                        } else {
+                            0.0
+                        };
+                        let needs_cut = small_icons && !tip_parts.is_empty() && head_w > row_name_w;
+                        let name_parts = if needs_cut {
+                            vec![(display_name.to_string(), false)]
+                        } else {
+                            tip_parts.clone()
                         };
                         // 图标网格的 name-area-w 恰好 = item-w-8 = cell-w-16，与渲染
                         // 预算同源，所以上面那次截断探针的切行结果可以直接当
@@ -11085,9 +11112,12 @@ fn est_char_w(c: char) -> f32 {
     // 符号字体时，若仍按 12px 计就会累积超宽，整行被水平裁掉两端。
     const SYMBOL_W: f32 = 14.0;
     let code = c as u32;
-    // 变体选择符是零宽字符：给 emoji 补上选择符（见 `emoji` 模块）之后，
-    // 名字里会多出它，宽度不能按符号的 14px 算，否则切行/省略全乱。
-    if (0xFE00..=0xFE0F).contains(&code) {
+    // 零宽字符（变体选择符、零宽连接符）与组合附加符本身不占位：给 emoji 补上
+    // 选择符（见 `emoji` 模块）之后名字里会多出它们，而组合符（` ̗̀`、` ̖́` 里那几个）
+    // 依附在基字符上也不占宽度。按 14px 算会**大幅高估**，于是搜索态在宽度够的
+    // 情况下也把名字切了（真机：一个含 4 个组合符的名字估 500px、实际约 430px，
+    // 多列列宽 473 被切掉尾巴，而普通浏览同一名字完整显示）。
+    if crate::emoji::is_zero_width(c) || crate::emoji::is_combining(c) {
         return 0.0;
     }
     if (32..=126).contains(&code) {

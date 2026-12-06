@@ -258,7 +258,14 @@ export component HighlightName inherits Rectangle {
     clip: true;
     background: transparent;
 
-    HorizontalLayout {
+    /// 这一串分段的**自然宽度**（各段按自己字体排出来的宽之和）。
+    ///
+    /// 名字浮层要不要弹，判据是「放不下」—— 要么另拿一份测量、要么问绘制它的
+    /// 元素自己。这里让它自己把答案交出来：`> width` 就等于「放不下、会出省略号」，
+    /// 与内部那条「最后一段压到 0 并 elide」的规则天然一致。
+    out property <length> natural-w: parts-layout.preferred-width;
+
+    parts-layout := HorizontalLayout {
         width: 100%; // 必须撑满外层容器，否则 alignment:center 无足够横向空间生效
         spacing: 0px;
         // 核心修复：根据外部传入的开关，决定是居中拼装还是靠左拼装
