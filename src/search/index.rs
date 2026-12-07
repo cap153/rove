@@ -545,7 +545,7 @@ pub fn request_full_rebuild() {
 
 /// 路径的比较键：小写、统一分隔符。Windows 路径不区分大小写，监视器报上来
 /// 的大小写跟索引里记的可能不一样，不归一化就会漏删。
-fn norm_key(path: &Path) -> String {
+pub(super) fn norm_key(path: &Path) -> String {
     path.to_string_lossy().replace('/', "\\").to_lowercase()
 }
 
@@ -930,11 +930,13 @@ pub fn ensure_loaded() {
     if load_cache(&idx) {
         notify_ready();
         // 与首次初始化一致：缓存过期了就顺手重扫，别让用户一直吃旧索引。
+        // 走全量那条路 —— 「十分钟内建过就跳过」的省事做法在这里会把过期
+        // 当成没事，白刷一轮。
         if !cache_is_fresh(&idx) {
-            spawn_builder(idx);
+            rebuild_full();
         }
     } else {
-        spawn_builder(idx);
+        rebuild_full();
     }
 }
 
@@ -950,12 +952,14 @@ fn cache_is_fresh(idx: &SharedIndex) -> bool {
     let Some(built_unix) = built_unix else {
         return false;
     };
-    is_fresh_enough(
-        built_unix,
-        unix_now(),
-        config.search_idle_rescan_minutes,
-        read_session_end(),
-    )
+    let now = unix_now();
+    let closed_at = read_session_end();
+    let fresh = is_fresh_enough(built_unix, now, config.search_idle_rescan_minutes, closed_at);
+    crate::logv!(
+        "index: freshness built={built_unix} now={now} interval={}min closed_at={closed_at:?} -> {fresh}",
+        config.search_idle_rescan_minutes
+    );
+    fresh
 }
 
 /// 通知界面「索引可用了」。

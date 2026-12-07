@@ -6983,6 +6983,9 @@ impl App {
         if !crate::search::index::has_data() && !crate::search::index::is_building() {
             logln!("index: first global search -> lazy load {query:?}");
             self.pending_global_search = Some(query.to_string());
+            // 这次搜索同样是「在用索引」，得刷空闲计时：不刷的话懒加载刚装回来
+            // 就被 15 秒后的卸载判定当成「已经空闲五分钟」再卸一次。
+            crate::search::index::touch();
             crate::search::index::warm_up_async();
             return;
         }
@@ -25238,6 +25241,12 @@ struct JumpState {
     /// 后台常驻时的索引空闲卸载定时器（见 `init_dialog_jump`）。
     /// 必须存在这里：`slint::Timer` 一析构就停，放局部变量等于从没启动。
     unload_timer: slint::Timer,
+    /// 上一次吸附到的对话框 HWND（0 = 还没吸附过）。
+    ///
+    /// `target` 在收起时会被清掉，所以它答不了「这次和上次是不是同一个对话框」。
+    /// 换到另一个软件的对话框时要清空输入框，同一个对话框收起再弹回则保留
+    /// （见 `show_dialog_jump`）。
+    last_hwnd: usize,
 }
 
 thread_local! {
@@ -25255,9 +25264,15 @@ fn jump_query_active() -> bool {
 }
 
 /// 吸附窗**正显示着**且输入框里有内容：真的在用索引那一轨。
+///
+/// 判「显示着」而不是判「还挂着某个对话框」：挂钩子有可能收不到对话框的
+/// 销毁通知（对方进程直接退出、hook 被系统丢掉），那样 `target` 会一直留着，
+/// 索引就永远等不到卸载 —— 内存一直不还。窗口已经藏起来，就不该再算在用。
 fn jump_searching() -> bool {
-    with_jump(|state| state.target.is_some() && !state.window.get_query().is_empty())
-        .unwrap_or(false)
+    with_jump(|state| {
+        !state.window.get_query().is_empty() && state.window.window().is_visible()
+    })
+    .unwrap_or(false)
 }
 
 /// 只读/可变访问吸附窗状态；未初始化（非 Windows 或初始化失败）时返回 None。
@@ -25434,16 +25449,21 @@ pub(crate) fn init_dialog_jump(language: &str, theme: ThemeChoice) {
             geom: None,
             language: language.to_string(),
             unload_timer: slint::Timer::default(),
+            last_hwnd: 0,
         });
     });
 
     // 后台常驻（没有主窗口）时没人跑空闲卸载：吸附窗自己看着点。
     // 主窗口在的时候由 `App::maybe_unload_index` 负责，这里直接让路。
+    // 两条路共用同一个「上一次真正搜索」的时间戳：**5 分钟没搜就卸载**。
     with_jump(|state| {
         state
             .unload_timer
             .start(slint::TimerMode::Repeated, Duration::from_secs(60), || {
                 if SESSION.with(|slot| slot.borrow().is_some()) || jump_searching() {
+                    return;
+                }
+                if crate::search::index::is_building() {
                     return;
                 }
                 let idle = crate::search::index::idle_for();
@@ -25679,10 +25699,15 @@ pub(crate) fn show_dialog_jump(
 ) {
     // 记下目标与几何，然后把借用放掉再动窗口：show() 会同步派发焦点回调，
     // 那时回调还要借 JUMP（RefCell 二次借用会让进程直接 abort）。
-    let Some(window) = with_jump(|state| {
+    let Some((window, switched)) = with_jump(|state| {
+        // 换了一个对话框：清空上一次留下的关键词。
+        // 只判「是不是同一个窗口」而不是「收起过没有」—— 收起是失焦、切输入法
+        // 都会发生的事，那时候清空会把用户打了一半的字抹掉（11 月踩过的坑）。
+        let switched = state.last_hwnd != hwnd;
+        state.last_hwnd = hwnd;
         state.target = Some((hwnd, current_dir.clone()));
         state.geom = Some((x, y, w, placement.clone()));
-        state.window.clone_strong()
+        (state.window.clone_strong(), switched)
     }) else {
         return;
     };
@@ -25700,6 +25725,13 @@ pub(crate) fn show_dialog_jump(
 
     // 2. 再定位（此时必然能取到有效 HWND，底边锚定一次到位）
     with_jump(|state| position_jump_window(&state.window, x, y, w, &placement));
+
+    // 换了一个对话框才清空输入框（清空会同步派发 text-changed，必须放在
+    // 释放 JUMP 借用之后）。
+    if switched {
+        logln!("[rove:dialog_jump] 吸附到新的对话框，清空上一次的输入");
+        window.invoke_clear_query();
+    }
 
     // 默认不抢焦点：由用户主动点击吸附条再聚焦，避免在原生对话框里打字被劫持。
     // 仅登记吸附窗自身 HWND，供事件钩子豁免「用户点击吸附条」引发的 FOREGROUND 事件。
