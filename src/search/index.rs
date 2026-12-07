@@ -1,27 +1,23 @@
 //! 全盘文件索引（Phase 5）：后台线程递归扫描固定驱动器，
 //! 构建拼音预计算的内存索引；查询走 RwLock 读锁，毫秒级返回。
 //!
-//! 范围控制：
-//! - 跳过系统目录（Windows / Program Files* / $Recycle.Bin / System Volume
-//!   Information / AppData）避免噪声与超长扫描；
-//! - 总量上限 [`MAX_ENTRIES`]（达上限即停止，防止极端磁盘拖垮内存）。
+//! 范围控制：跳过系统目录（Windows / Program Files* / $Recycle.Bin /
+//! System Volume Information / AppData）避免噪声与超长扫描。
+//!
+//! **条目数不设上限**：构建期走流式写入（见 [`super::index_builder`]），
+//! 内存只跟目录个数有关，与文件条数无关。以前那个「一百万条」的名额会让
+//! 大盘后面的盘、后面的大片子树压根进不了索引，而界面上一个字都不提示。
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::pinyin_fields;
 
-/// 索引条目上限（防失控）。落盘后每条约 60–90 B（名字 + 拼音各一份，路径靠
-/// 父指针重建），100 万条约 60–90 MB 磁盘、常驻只占其中被查询碰到的那几页。
-pub const MAX_ENTRIES: usize = 1_000_000;
-
-/// 一条全局索引记录（**构建期**形态：带完整路径，MFT / walker 直接往里填）。
+/// 内存里的一条索引记录（**测试与兜底**用；正常构建直接流式写盘，不经过它）。
 ///
-/// 落盘时会被压成「父指针 + 名字池」（见 [`encode`]）：路径不再逐条存，
-/// 对外查询的那一份永远是映射文件，内存里不留全路径 —— 这是把常驻内存
-/// 从"每条一份完整路径"降下来的关键。
+/// 落盘形态是「父指针 + 名字池」（见 [`super::index_builder`]）：路径不再逐条存，
+/// 对外查询的那一份永远是映射文件。
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct IndexEntry {
     pub path: PathBuf,
@@ -31,11 +27,11 @@ pub struct IndexEntry {
 }
 
 /// 一条定长记录占用的字节数（布局见 [`encode`]）。
-const REC_SIZE: usize = 20;
+pub(crate) const REC_SIZE: usize = 20;
 /// `parent` 取这个值表示「名字槽里装的是完整路径」：盘符根与孤儿条目。
-const REC_ROOT: u32 = u32::MAX;
+pub(crate) const REC_ROOT: u32 = u32::MAX;
 /// 缓存文件头长度。
-const HEADER_LEN: usize = 40;
+pub(crate) const HEADER_LEN: usize = 40;
 
 /// 映射好的只读索引视图。
 struct View {
@@ -130,7 +126,8 @@ struct Row<'a> {
 /// 全局索引（后台构建，读多写少）。
 #[derive(Default)]
 pub struct GlobalIndex {
-    /// 构建期条目（MFT / walker 往这里填）。提交后清空。
+    /// 内存形态的条目：**只有测试和「映射失败」的兜底用**。正常构建直接
+    /// 流式写盘（[`super::index_builder`]），提交后这里始终是空的。
     pub entries: Vec<IndexEntry>,
     /// 已映射的只读索引：对外查询走这个。
     view: Option<View>,
@@ -326,75 +323,6 @@ fn drive_letter_of(path: &Path) -> u8 {
     }
 }
 
-/// 把字符串写进池子：`u16 长度 + UTF-8`，返回偏移。
-fn push_slot(pool: &mut Vec<u8>, text: &str) -> u32 {
-    let bytes = text.as_bytes();
-    // 槽长度用 u16；Windows 单个文件名/路径远达不到 64 KB，极端情况截断。
-    // **必须在字符边界上截断**：截在多字节字符中间会让整个池子不再是合法
-    // UTF-8，加载时被判为损坏从而每次启动都重建（真机复现过）。
-    let mut len = bytes.len().min(u16::MAX as usize);
-    while len > 0 && !text.is_char_boundary(len) {
-        len -= 1;
-    }
-    let off = pool.len() as u32;
-    pool.extend_from_slice(&(len as u16).to_le_bytes());
-    pool.extend_from_slice(&bytes[..len]);
-    off
-}
-
-/// 内存条目 → 定长记录 + 字符串池。
-///
-/// 每条记录 20 字节（小端）：
-///
-/// ```text
-/// 0..4   parent   父记录下标；u32::MAX = 名字槽里装的是完整路径
-/// 4..8   name     名字（或完整路径）槽偏移
-/// 8..12  full     全拼槽偏移
-/// 12..16 abbr     简拼槽偏移（空串 = 与全拼相同）
-/// 16..18 flags    bit0 = 目录
-/// 18     vol      盘符 'A'..'Z'；0 = 未知
-/// 19     pad
-/// ```
-///
-/// 父指针让"每条都存一份完整路径"变成"每个目录存一次名字"：15 万个文件
-/// 都挂在 `C:\Users\...\Videos\` 下时，那串前缀只存在于父记录里一次。
-fn encode(entries: &[IndexEntry]) -> (Vec<u8>, Vec<u8>, u32) {
-    use std::collections::HashMap;
-    let mut dirs: HashMap<&Path, u32> = HashMap::with_capacity(entries.len() / 8 + 16);
-    for (i, e) in entries.iter().enumerate() {
-        if e.is_dir {
-            dirs.insert(e.path.as_path(), i as u32);
-        }
-    }
-    let mut recs: Vec<u8> = Vec::with_capacity(entries.len() * REC_SIZE);
-    let mut pool: Vec<u8> = Vec::with_capacity(entries.len() * 24);
-    for (i, e) in entries.iter().enumerate() {
-        // 父目录不在索引里（被排除 / 没扫到）就当孤儿：整条存自己的完整路径。
-        let parent = e
-            .path
-            .parent()
-            .and_then(|p| dirs.get(p).copied())
-            .filter(|&p| p != i as u32)
-            .unwrap_or(REC_ROOT);
-        let name = if parent == REC_ROOT {
-            e.path.to_string_lossy()
-        } else {
-            e.name.as_str().into()
-        };
-        let name_off = push_slot(&mut pool, &name);
-        let full_off = push_slot(&mut pool, &e.fields.full);
-        let abbr_off = push_slot(&mut pool, &e.fields.abbr);
-        recs.extend_from_slice(&parent.to_le_bytes());
-        recs.extend_from_slice(&name_off.to_le_bytes());
-        recs.extend_from_slice(&full_off.to_le_bytes());
-        recs.extend_from_slice(&abbr_off.to_le_bytes());
-        recs.extend_from_slice(&(e.is_dir as u16).to_le_bytes());
-        recs.push(drive_letter_of(&e.path));
-        recs.push(0);
-    }
-    (recs, pool, entries.len() as u32)
-}
-
 /// 共享句柄。
 pub type SharedIndex = Arc<RwLock<GlobalIndex>>;
 
@@ -406,9 +334,9 @@ pub type SharedIndex = Arc<RwLock<GlobalIndex>>;
 /// 下一条的 Vec 长度，于是启动时试图一次性分配几个 GB，界面永远出不来
 /// （真机复现过两次，日志停在 `request_listing` 之后再无输出）。
 /// 带上魔数与版本号后，旧文件在读任何条目之前就被判为过期，正常走重建。
-const CACHE_MAGIC: [u8; 8] = *b"ROVEIDX1";
+pub(crate) const CACHE_MAGIC: [u8; 8] = *b"ROVEIDX1";
 /// 缓存格式版本。**`IndexEntry` 布局有任何变化都必须 +1**。
-const CACHE_VERSION: u32 = 4;
+pub(crate) const CACHE_VERSION: u32 = 4;
 
 /// 全局索引单例（首次调用初始化，后台线程异步填充）。
 static INDEX: std::sync::OnceLock<SharedIndex> = std::sync::OnceLock::new();
@@ -420,6 +348,21 @@ static INDEX: std::sync::OnceLock<SharedIndex> = std::sync::OnceLock::new();
 static LOADED: AtomicBool = AtomicBool::new(false);
 /// 是否有构建线程在跑（用于区分「构建中，直接查部分结果」和「没加载，去读盘」）。
 static BUILDING: AtomicBool = AtomicBool::new(false);
+
+/// 本轮重建的附带说明，供界面在完成时补一句（目前只有「提权被拒」一种）。
+///
+/// 构建线程不能直接碰界面，所以只在这里留一个标记，由界面在建库结束那一拍
+/// 读走（[`take_build_note`]）。
+static BUILD_NOTE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(NOTE_NONE);
+/// 没有附带说明。
+pub const NOTE_NONE: u8 = 0;
+/// 本轮本该用管理员权限读目录总表，但被拒了（或提权本身失败）。
+pub const NOTE_ELEVATION_DECLINED: u8 = 1;
+
+/// 取走本轮说明（取完即清，避免下一轮被重复提到）。
+pub fn take_build_note() -> u8 {
+    BUILD_NOTE.swap(NOTE_NONE, Ordering::Relaxed)
+}
 
 /// 构建线程退出时清标记。
 struct ClearBuilding;
@@ -444,6 +387,14 @@ pub fn is_building() -> bool {
 
 /// 构建轮次：新轮次启动会令旧轮次在下次检查时自行退出并丢弃结果。
 static BUILD_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// `rebuild()` 正在里面：`shared()` 的首次初始化不要再顺手拉起一轮构建。
+///
+/// 不加这个守卫就会**同时起两轮**：`rebuild()` 先调 `shared()`（缓存过期时它
+/// 自己会 spawn 一轮），紧接着自己又 spawn 一轮。两轮都会去要一次管理员权限，
+/// 后一轮把前一轮顶掉 —— 真机日志里表现为 8ms 内两次 `asking for elevations`、
+/// 两个子进程、其中一个 `cancelled`。在 UAC 会弹窗的机器上就是弹两次。
+static SUPPRESS_AUTOSPAWN: AtomicBool = AtomicBool::new(false);
 /// 当前构建线程的停止开关（重新扫描时先置位旧线程）。
 static CURRENT_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 
@@ -477,10 +428,10 @@ pub fn shared() -> SharedIndex {
                     crate::app::on_index_ready();
                 });
                 // 校验时效：未超过空闲重扫周期则直接复用，不无端扫盘
-                if !cache_is_fresh(&idx) {
+                if !cache_is_fresh(&idx) && !SUPPRESS_AUTOSPAWN.load(Ordering::SeqCst) {
                     spawn_builder(idx.clone());
                 }
-            } else {
+            } else if !SUPPRESS_AUTOSPAWN.load(Ordering::SeqCst) {
                 spawn_builder(idx.clone());
             }
             idx
@@ -636,36 +587,6 @@ pub fn cache_file_size() -> Option<u64> {
     std::fs::metadata(cache_path()).ok().map(|m| m.len())
 }
 
-/// 把索引写成「定长记录 + 字符串池」并原子落盘（`index.bin.tmp` → `index.bin`）。
-///
-/// 头 40 字节：魔数 8 + 版本 4 + 条数 4 + 记录长度 4 + 保留 4 + 池偏移 8 + 构建时刻 8。
-fn save_cache(entries: &[IndexEntry]) -> std::io::Result<()> {
-    let (recs, pool, count) = encode(entries);
-    let path = cache_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp_path = path.with_extension("bin.tmp");
-    let mut writer = std::io::BufWriter::new(std::fs::File::create(&tmp_path)?);
-    let built_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    writer.write_all(&CACHE_MAGIC)?;
-    writer.write_all(&CACHE_VERSION.to_le_bytes())?;
-    writer.write_all(&count.to_le_bytes())?;
-    writer.write_all(&(REC_SIZE as u32).to_le_bytes())?;
-    writer.write_all(&0u32.to_le_bytes())?;
-    writer.write_all(&((HEADER_LEN + recs.len()) as u64).to_le_bytes())?;
-    writer.write_all(&built_unix.to_le_bytes())?;
-    writer.write_all(&recs)?;
-    writer.write_all(&pool)?;
-    writer.flush()?;
-    drop(writer);
-    std::fs::rename(&tmp_path, &path)?;
-    Ok(())
-}
-
 fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
@@ -704,16 +625,12 @@ fn open_view(path: &Path) -> Option<View> {
         logln!("index: cache record size {rec_size} != {REC_SIZE}, rebuild");
         return None;
     }
-    let mut count = u32_at(bytes, 12);
+    let count = u32_at(bytes, 12);
     let pool = u64_at(bytes, 24) as usize;
     let records_end = HEADER_LEN.checked_add(count as usize * REC_SIZE)?;
     if pool < records_end || pool > len {
         logln!("index: cache layout invalid (pool {pool}, records end {records_end}, len {len}), rebuild");
         return None;
-    }
-    if count as usize > MAX_ENTRIES {
-        logln!("index: cache has {count} entries > cap, truncating view");
-        count = MAX_ENTRIES as u32;
     }
     // 注意：**不能**把整池当成一个字符串校验 —— 池是「u16 长度 + 文本」的
     // 拼接，长度前缀本身就是任意字节，整池必然含非法 UTF-8 序列（踩过这个坑）。
@@ -763,10 +680,7 @@ fn parse_cache_header(header: &[u8], bytes: u64) -> Option<CacheMeta> {
     if u32_at(header, 16) as usize != REC_SIZE {
         return None;
     }
-    let mut count = u32_at(header, 12) as usize;
-    if count > MAX_ENTRIES {
-        count = MAX_ENTRIES as usize;
-    }
+    let count = u32_at(header, 12) as usize;
     let built_unix = u64_at(header, 32);
     let built_at = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(built_unix));
     Some(CacheMeta {
@@ -803,6 +717,92 @@ pub fn load_cache(idx: &SharedIndex) -> bool {
     true
 }
 
+/// 采用提权子进程写好的索引文件：先校验，再原子替换正式缓存。
+///
+/// **必须先丢掉旧映射**：Windows 不允许改名替换一个还有活动映射的文件
+/// （否则 rename 直接失败，等于白扫一遍）。
+fn adopt_staged(idx: &SharedIndex, staging: &Path) -> bool {
+    // 先丢掉旧映射，再改名：Windows 不允许替换还有活动映射的文件。
+    if let Ok(mut w) = idx.write() {
+        w.view = None;
+    }
+    install_staged(staging, &cache_path())
+}
+
+/// 校验一份扫好的缓存文件，原子放到正式位置。
+///
+/// 拆出来是为了能不碰真实缓存做单元测试：`rename` 失败 / 文件不可读这两种
+/// 情况在真机上不好构造，但它们正是「索引一夜之间变空」的来源。
+fn install_staged(staging: &Path, target: &Path) -> bool {
+    let Some(view) = open_view(staging) else {
+        logln!("!! index: staged file is unreadable, ignored");
+        let _ = std::fs::remove_file(staging);
+        return false;
+    };
+    let count = view.count;
+    drop(view);
+    if let Some(dir) = target.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match std::fs::rename(staging, target) {
+        Ok(()) => {
+            logln!("index: installed staged build ({count} entries)");
+            true
+        }
+        Err(e) => {
+            logln!("!! index: cannot move staged file into place: {e}");
+            let _ = std::fs::remove_file(staging);
+            false
+        }
+    }
+}
+
+/// 提权子进程的入口：只建索引、写文件、退出。
+///
+/// 界面、单实例管道、托盘一概不碰（见 `app::run` 里的分叉位置）。只用
+/// 磁盘目录总表，不走目录递归 —— 提权就是为了这一步，退回递归没有意义。
+///
+/// 退出码：0 成功；1 写文件失败；3 一块盘都读不到（没提权 / 不是 NTFS）。
+pub fn build_headless(target: &Path) -> i32 {
+    let _ = std::fs::remove_file(target);
+    let mut builder = match super::index_builder::Builder::create_at(target.to_path_buf()) {
+        Ok(b) => b,
+        Err(e) => {
+            logln!("!! mft-child: cannot create output file: {e}");
+            return 1;
+        }
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let config = crate::config::Config::load();
+    let filter = super::filter::IndexFilter::new(&config.search_excluded_paths);
+    let names = DirNames::from_config();
+    let roots = crate::search::index::list_roots();
+    let uncovered = crate::search::mft::build_via_mft(&mut builder, &stop, &filter, &names);
+    if uncovered.len() == roots.len() && roots.len() > 0 {
+        // 一块盘都用不上这条路（没提权 / 全都不是 NTFS）：别写一个残缺的文件
+        // 让父进程当成成品采用，直接失败、由父进程原位扫描。
+        logln!("mft-child: no volume could be read (needs elevation / NTFS)");
+        builder.abort();
+        return 3;
+    }
+    // 剩下没覆盖的盘（非 NTFS / ReFS 之类）在这里补上：提权子进程能读，
+    // 交给父进程原位再扫一遍反而更慢，还会和这份文件重复。
+    for root in &uncovered {
+        let n = crate::search::index::walk_for_child(&root, &mut builder, &stop, &filter, &names);
+        logln!("mft-child: walk {root:?} -> {n} entries");
+    }
+    match builder.finish() {
+        Ok(written) => {
+            logln!("mft-child: wrote {written} entries -> {target:?}");
+            0
+        }
+        Err(e) => {
+            logln!("!! mft-child: cannot write index: {e}");
+            1
+        }
+    }
+}
+
 /// 已初始化的索引句柄；尚未初始化时返回 `None`（**不会**触发构建）。
 ///
 /// 供 UI 轮询「索引是否就绪」：不能为了显示一个状态提示就把整个
@@ -816,7 +816,10 @@ pub fn try_shared() -> Option<SharedIndex> {
 /// 先停掉当前构建线程并清空内存索引，再拉起新一轮后台构建；旧轮次即使在
 /// 途也会因轮次过期而丢弃结果，不会把半成品写回 `ready`。
 pub fn rebuild() -> SharedIndex {
+    // 见 `SUPPRESS_AUTOSPAWN`：初始化索引对象时别再自己起一轮。
+    SUPPRESS_AUTOSPAWN.store(true, Ordering::SeqCst);
     let idx = shared();
+    SUPPRESS_AUTOSPAWN.store(false, Ordering::SeqCst);
     // 检索范围为空（设置里把所有磁盘都关了）：什么都不做。
     // 以前这里会把内存索引清空、再让构建线程写出一个 40 字节的空缓存 ——
     // 用户只是临时关掉开关点了一次「重新扫描」，之前扫好的索引就被覆盖没了，
@@ -864,114 +867,172 @@ fn spawn_builder(idx: SharedIndex) {
         .name("rove-indexer".into())
         .spawn(move || {
             let _clear_building = ClearBuilding;
-            let mut count = 0usize;
             let roots = list_roots();
             let config = crate::config::Config::load();
             let filter = std::sync::Arc::new(super::filter::IndexFilter::new(&config.search_excluded_paths));
+            let names = DirNames::from_config();
 
-            // 核心隔离：创建临时 staging 索引容器，构建过程完全不抢 live 读写锁
-            let staging_idx: SharedIndex = Arc::new(RwLock::new(GlobalIndex::default()));
-
-            // 任务 3.2：优先用 NTFS $MFT 加速全盘索引；无管理员权限或全盘
-            // 失败时回退到原有 std::fs 递归 walker。
-            // 两种路径都记录条目数与耗时，便于实机对比直读收益。
-            let t0 = std::time::Instant::now();
-            match crate::search::mft::build_via_mft(&staging_idx, &stop_thread, &filter) {
-                Some(_) => {
-                    // MFT 路径：重新统计条目数（build_via_mft 已写入）。
-                    if let Ok(w) = staging_idx.read() {
-                        count = w.entries.len();
+            // 第一步：能不能让一个**提权的短命子进程**去读磁盘目录总表。
+            // 它只写一个文件就退出，主程序全程普通权限 —— 拖放、右键菜单都不受影响。
+            let mut adopted = false;
+            let mut count = 0usize;
+            BUILD_NOTE.store(NOTE_NONE, Ordering::Relaxed);
+            if config.search_mft_elevated && super::elevated::should_try() {
+                let t0 = std::time::Instant::now();
+                if let Some(staging) = super::elevated::build_elevated(&stop_thread) {
+                    if BUILD_EPOCH.load(Ordering::SeqCst) != epoch
+                        || stop_thread.load(Ordering::Relaxed)
+                    {
+                        let _ = std::fs::remove_file(&staging);
+                        logln!("index: build epoch {epoch} superseded, drop elevated result");
+                        return;
                     }
+                    adopted = adopt_staged(&idx, &staging);
                     logln!(
-                        "index: NTFS $MFT direct read -> {} entries in {:.1} ms",
+                        "index: elevated MFT build finished in {:.1}s (adopted={adopted})",
+                        t0.elapsed().as_secs_f64()
+                    );
+                } else {
+                    // 界面上要说一句，否则用户以为「这个开关没生效」。
+                    BUILD_NOTE.store(NOTE_ELEVATION_DECLINED, Ordering::Relaxed);
+                    super::elevated::note_failure();
+                    logln!("index: no elevated build (declined / unavailable), building inside the app");
+                }
+                if !adopted {
+                    // 起来了但结果装不进去（文件被占 / 改名失败）：记一次失败，
+                    // 免得下一轮重建再弹一次 UAC 还是同样的结果。
+                    super::elevated::note_failure();
+                    logln!("index: elevated result not adoptable, building inside the app");
+                }
+            }
+
+            // 第二步：原位扫描（没提权 / 提权被拒 / 提权结果不可用时走这里）。
+            // 流式写入：扫一条写一条，构建期不再把整份索引揣在内存里。
+            let mut saved = adopted;
+            if !adopted {
+                let mut builder = match super::index_builder::Builder::create() {
+                    Ok(b) => b,
+                    Err(e) => {
+                        logln!("!! index: cannot create staging files: {e}");
+                        return;
+                    }
+                };
+
+                // 第一步：能读目录总表的盘先扫掉（需管理员权限）。
+                // 第二步：**没覆盖到的盘**（非 NTFS / 没权限 / 打不开）逐层遍历补上。
+                // 两块盘不会因为一块走不通就整块漏掉 —— 混合盘的机器上这很常见。
+                let t0 = std::time::Instant::now();
+                let uncovered =
+                    crate::search::mft::build_via_mft(&mut builder, &stop_thread, &filter, &names);
+                count = builder.count();
+                if uncovered.len() < roots.len() {
+                    logln!(
+                        "index: NTFS $MFT direct read -> {} entries in {:.1} ms ({} drive(s) covered)",
+                        count,
+                        t0.elapsed().as_secs_f64() * 1000.0,
+                        roots.len() - uncovered.len()
+                    );
+                } else {
+                    logln!(
+                        "index: $MFT unavailable (need admin / non-NTFS) for all drives, fallback to std::fs walk (probe {:.1} ms)",
+                        t0.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                for root in &uncovered {
+                    if stop_thread.load(Ordering::Relaxed) || builder.errored() {
+                        break;
+                    }
+                    let n = walk(root, &mut builder, &stop_thread, &filter, &names);
+                    // 每个根目录单独记一行：某块盘没进索引时能立刻看出来。
+                    logln!("index: walk {root:?} -> {n} entries (total {})", count + n);
+                    count += n;
+                }
+                if !uncovered.is_empty() {
+                    logln!(
+                        "index: std::fs walk filled {} drive(s) -> {} entries in {:.1} ms",
+                        uncovered.len(),
                         count,
                         t0.elapsed().as_secs_f64() * 1000.0
                     );
                 }
-                None => {
-                    logln!(
-                        "index: $MFT unavailable (need admin / non-NTFS), fallback to std::fs walk (probe {:.1} ms)",
-                        t0.elapsed().as_secs_f64() * 1000.0
-                    );
-                    for root in roots {
-                        if count >= MAX_ENTRIES || stop_thread.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let n = walk(&root, &staging_idx, count, &stop_thread, &filter);
-                        // 每个根目录单独记一行：某块盘没进索引时能立刻看出来。
-                        logln!(
-                            "index: walk {root:?} -> {n} entries (total {})",
-                            count + n
-                        );
-                        count += n;
+
+                if builder.errored() {
+                    logln!("!! index: staging write failed (disk full?), keep previous cache");
+                    builder.abort();
+                    return;
+                }
+                if BUILD_EPOCH.load(Ordering::SeqCst) != epoch
+                    || stop_thread.load(Ordering::Relaxed)
+                {
+                    logln!("index: build epoch {epoch} superseded or stopped, discard result");
+                    builder.abort();
+                    return;
+                }
+
+                // 覆盖 index.bin 之前必须先丢掉旧映射：Windows 不允许替换一个还有
+                // 活动映射的文件（改名前一次 rebuild 就白干了）。
+                if let Ok(mut w) = idx.write() {
+                    w.view = None;
+                }
+
+                // 原子落盘：写临时文件 -> 原地 rename 到 index.bin
+                saved = match builder.finish() {
+                    Ok(n) => {
+                        crate::logv!("index: saved {n} entries to disk cache");
+                        true
                     }
-                    logln!(
-                        "index: std::fs walk -> {} entries in {:.1} ms",
-                        count,
-                        t0.elapsed().as_secs_f64() * 1000.0
-                    );
-                }
+                    Err(e) => {
+                        logln!("!! index: save cache failed: {e}");
+                        false
+                    }
+                };
             }
 
-            if BUILD_EPOCH.load(Ordering::SeqCst) != epoch || stop_thread.load(Ordering::Relaxed) {
-                logln!("index: build epoch {epoch} superseded or stopped, discard result");
-                return;
+            // 提交。正常路径：把刚写好的文件映射进来（不读进内存）。
+            // 落盘或映射失败都**不能**提交一个空索引 —— 那会让之后每次搜索都
+            // 返回 0 条，而状态栏还显示「已就绪」。这时退回去映射旧缓存：
+            // 落盘失败时 `index.bin` 根本没被替换，旧内容还在原处。
+            let mut view = if saved { open_view(&cache_path()) } else { None };
+            if saved && view.is_none() {
+                // 刚写完的文件偶尔还被别的句柄占着，等一下就正常了。
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                view = open_view(&cache_path());
             }
-
-            // 提取构建完成的条目
-            let Ok(mut staging_guard) = staging_idx.write() else { return; };
-            let entries = std::mem::take(&mut staging_guard.entries);
-            drop(staging_guard);
-
-            // 覆盖 index.bin 之前必须先丢掉旧映射：Windows 不允许替换一个还有
-            // 活动映射的文件（改名前一次 rebuild 就白干了）。这里有约 0.2 s
-            // 的空窗期，但 `BUILDING` 仍为真，搜索只会看到"构建中"。
-            if let Ok(mut w) = idx.write() {
-                w.view = None;
-                w.entries = Vec::new();
-            }
-
-            // 原子落盘：写 index.bin.tmp -> 原地 rename 到 index.bin
-            let saved = match save_cache(&entries) {
-                Ok(()) => {
-                    crate::logv!("index: saved {} entries to disk cache", entries.len());
-                    true
-                }
-                Err(e) => {
-                    logln!("!! index: save cache failed: {e}");
-                    false
-                }
-            };
-
-            // 提交。正常路径：把刚写好的文件映射进来（不读进内存），构建期的
-            // 条目随即丢掉。落盘或映射任一步失败都**不能**提交一个空索引 ——
-            // 那会让之后每次搜索都返回 0 条，而状态栏还显示「已就绪」。这种
-            // 情况退回构建期条目，代价只是常驻内存。
-            let now = std::time::SystemTime::now();
-            let view = if saved { open_view(&cache_path()) } else { None };
-            if view.is_none() && saved {
-                logln!("!! index: mapping the fresh cache failed, keeping in-memory entries");
+            if !saved {
+                view = open_view(&cache_path());
+                logln!(
+                    "index: keep previous cache ({} entries still usable)",
+                    view.as_ref().map(|v| v.count).unwrap_or(0)
+                );
+            } else if view.is_none() {
+                logln!("!! index: mapping the fresh cache failed, index left unready");
             }
             let mapped = view.as_ref().map(|v| v.bytes().len()).unwrap_or(0);
             let have_view = view.is_some();
+            if let Some(v) = view.as_ref() {
+                count = v.count as usize;
+            }
+            let built = view
+                .as_ref()
+                .and_then(|v| {
+                    std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(v.built_unix))
+                })
+                .or_else(|| None);
             if let Ok(mut w) = idx.write() {
                 w.view = view;
-                if have_view {
-                    w.entries = Vec::new();
-                    w.heap_bytes = mapped;
-                } else {
-                    w.entries = entries;
-                    w.heap_bytes = 0;
-                }
-                w.ready = true;
-                w.built_at = Some(now);
+                w.entries = Vec::new();
+                w.heap_bytes = mapped;
+                w.ready = have_view;
+                w.built_at = built;
+            }
+            if !have_view {
+                return;
             }
             LOADED.store(true, Ordering::Relaxed);
             logln!(
-                "global index built and committed: {} entries ({:.1} MB on disk, mapped={})",
+                "global index built and committed: {} entries ({:.1} MB on disk)",
                 count,
-                mapped as f64 / (1024.0 * 1024.0),
-                have_view
+                mapped as f64 / (1024.0 * 1024.0)
             );
             // 通知 UI 索引就绪。用 Slint 原生跨线程投递，而非定时器轮询：
             // 零空转开销，且就绪与刷新落在同一事件循环 tick（微秒级，无视觉延迟）。
@@ -1022,9 +1083,10 @@ pub(crate) fn list_roots() -> Vec<PathBuf> {
     data.into_iter().chain(system).collect()
 }
 
-/// 跳过的目录名(大小写不敏感比较)。
-/// 系统噪声目录名（小写形式）。命中即整棵剪枝，避免索引被系统文件占满。
-const NOISE_DIR_NAMES: &[&str] = &[
+/// 默认跳过的目录名（小写）。**只是默认值**，用户可以在「搜索与索引 → 目录名排除」
+/// 里增删 —— 写死在内置名单里意味着用户永远搜不到这些目录下的东西，而界面
+/// 上一个字都不提。
+pub const DEFAULT_EXCLUDED_DIR_NAMES: &[&str] = &[
     // 系统目录
     "windows",
     "program files",
@@ -1036,95 +1098,147 @@ const NOISE_DIR_NAMES: &[&str] = &[
     "node_modules",
     "target",
     "my_program",
-    // 注：**以 '.' 开头的目录不用在这里列举** —— `is_skipped` 里有统一规则，
-    // `.git` / `.cargo` / `.rustup` / `.cache` / `.npm` / `.local` 这些一次覆盖。
 ];
 
-/// 是否系统噪声目录（大小写不敏感）。
+/// 默认名单的 `Vec` 形式（配置初始化用）。
+pub fn default_excluded_dir_names() -> Vec<String> {
+    DEFAULT_EXCLUDED_DIR_NAMES.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// 目录名剪枝规则的一次快照。
 ///
-/// 用 `eq_ignore_ascii_case` 原地比较，**不做 `to_lowercase()` 堆分配**：
-/// 索引构建时每个目录条目都会调一次（百万级条目），分配累积起来相当可观。
-/// `eq_ignore_ascii_case` 内部先比长度再逐字节比，多数候选一次长度比较即淘汰。
-///
-/// 语义与旧版 `to_lowercase()` 等价——候选名全是 ASCII，唯一差异是
-/// `"windowſ"`（含长 s U+017F）这类 Unicode 怪字符：旧版会被误判为
-/// `"windows"` 而剪掉，新版不会。而那种名字本就不该被当作系统目录。
-pub(crate) fn is_skipped(name: &str) -> bool {
-    // 以 '.' 开头的目录**一律**当噪声：开发工具缓存（.cargo / .rustup / .npm /
-    // .deno / .cache / .local / .codebuddy…）与版本库元数据（.git/.hg/.svn）全落在
-    // 这一类，逐个维护名单既维护不完，也总会漏。用户真要看这些目录，直接进目录
-    // 看或者用当前目录的筛选就行 —— 受影响的只有「全盘索引搜得到搜不到」。
-    // 点开头的**文件**不受影响（剪枝只看目录名）。
-    if name.starts_with('.') {
-        return true;
+/// 每轮建库取一次配置就定下来了，热路径上只有名字比较 —— 百万级条目上
+/// 不做任何分配、不读配置、不加锁。
+pub(crate) struct DirNames {
+    names: Vec<String>,
+}
+
+impl DirNames {
+    pub(crate) fn from_config() -> Self {
+        let mut names: Vec<String> = crate::config::Config::load()
+            .search_excluded_dir_names
+            .iter()
+            .map(|n| n.trim().trim_matches(['\\', '/']).to_lowercase())
+            .filter(|n| !n.is_empty())
+            .collect();
+        names.sort();
+        names.dedup();
+        Self { names }
     }
-    NOISE_DIR_NAMES.iter().any(|n| name.eq_ignore_ascii_case(n))
+
+    /// 只用来做单元测试与「这条目录名会不会被跳过」的判定。
+    #[cfg(test)]
+    pub(crate) fn from_names(names: &[&str]) -> Self {
+        let mut names: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
+        names.sort();
+        names.dedup();
+        Self { names }
+    }
+
+    /// 这个目录名要不要跳过（大小写不敏感）。
+    ///
+    /// 用 `eq_ignore_ascii_case` 原地比较，**不做 `to_lowercase()` 堆分配**：
+    /// 索引构建时每个目录条目都会调一次（百万级），分配累积起来相当可观。
+    /// `eq_ignore_ascii_case` 内部先比长度再逐字节比，多数候选一次长度比较即淘汰。
+    pub(crate) fn matches(&self, name: &str) -> bool {
+        // 以 '.' 开头的目录**一律**当噪声：开发工具缓存（.cargo / .rustup / .npm /
+        // .deno / .cache / .local / .codebuddy…）与版本库元数据（.git/.hg/.svn）全落在
+        // 这一类，逐个维护名单既维护不完，也总会漏。用户真要看这些目录，直接进目录
+        // 看或者用当前目录的筛选就行 —— 受影响的只有「全盘索引搜得到搜不到」。
+        // 点开头的**文件**不受影响（剪枝只看目录名）。
+        if name.starts_with('.') {
+            return true;
+        }
+        self.names.iter().any(|n| n.eq_ignore_ascii_case(name))
+    }
 }
 
 /// 归一化用户排除路径：去尾部斜杠、统一小写，便于大小写不敏感前缀比对。
 ///
 /// 在构建开始时算一次，后续 `walk` / MFT 每条目只做纯字符串比较，
 /// 避免百万级条目反复 `to_lowercase()` 用户配置。
-/// 递归扫描；返回新增条目数。
+/// 给提权子进程用的一层薄封装：逐层遍历一块盘。
+///
+/// 非 NTFS 的盘（exFAT / ReFS / FAT32…）读不了目录总表，只能走这条路；
+/// 子进程已经提权，在这里补比让父进程再扫一遍更省事。
+#[cfg(windows)]
+pub(crate) fn walk_for_child(
+    root: &Path,
+    builder: &mut super::index_builder::Builder,
+    stop: &Arc<AtomicBool>,
+    filter: &super::filter::IndexFilter,
+    names: &DirNames,
+) -> usize {
+    walk(root, builder, stop, filter, names)
+}
+
+/// 递归扫描一棵子树，条目直接写进流式写入器；返回新增条目数。
 ///
 /// 剪枝：隐藏目录、系统噪声目录（`is_skipped`）与用户/内置过滤规则
 /// （`filter` 已预编译为 GlobSet）命中的子树一律跳过；文件额外按默认
 /// 垃圾后缀与通配符拦截。
+///
+/// **显式栈 + 父下标下行**：每个目录展开时就知道自己在索引里的下标，
+/// 子条目直接引用它 —— 不必先攒齐所有路径再回头查父目录是谁（那正是
+/// 以前要把整份索引放内存里的原因）。
 fn walk(
-    dir: &Path,
-    idx: &SharedIndex,
-    count: usize,
+    root: &Path,
+    builder: &mut super::index_builder::Builder,
     stop: &Arc<AtomicBool>,
     filter: &super::filter::IndexFilter,
+    names: &DirNames,
 ) -> usize {
-    if count >= MAX_ENTRIES || stop.load(Ordering::Relaxed) {
-        return 0;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
+    let vol = drive_letter_of(root);
+    // (目录全路径, 该目录的记录下标)。盘符根自己不进索引，所以顶层条目的
+    // 父下标是 REC_ROOT —— 它们的名字槽里装完整路径，与旧实现一致。
+    let mut stack: Vec<(PathBuf, u32)> = vec![(root.to_path_buf(), REC_ROOT)];
     let mut added = 0usize;
-    let mut subdirs: Vec<PathBuf> = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
+    let mut since_breath = 0usize;
+    while let Some((dir, parent)) = stack.pop() {
+        if stop.load(Ordering::Relaxed) || builder.errored() {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let sub_path = entry.path();
-        if ft.is_dir() {
-            if is_skipped(&name) || filter.is_skipped_dir(&sub_path) {
+        for entry in entries.flatten() {
+            if stop.load(Ordering::Relaxed) || builder.errored() {
+                return added;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            let is_dir = ft.is_dir();
+            if is_dir {
+                if names.matches(&name) || filter.is_skipped_dir(&path) {
+                    continue;
+                }
+            } else if filter.is_skipped_file(&path) {
+                // 文件按默认垃圾后缀 + 用户通配符拦截。
                 continue;
             }
-            subdirs.push(sub_path);
-        } else if filter.is_skipped_file(&sub_path) {
-            // 核心新增：文件按默认垃圾后缀 + 用户通配符拦截。
-            continue;
+            let fields = pinyin_fields(&name);
+            // 父目录在索引里只存名字；顶层（父目录没进索引）存完整路径。
+            let text = if parent == REC_ROOT {
+                path.to_string_lossy()
+            } else {
+                std::borrow::Cow::Borrowed(name.as_str())
+            };
+            let id = builder.push(parent, &text, &fields, is_dir, vol);
+            added += 1;
+            if is_dir {
+                stack.push((path, id));
+            }
+            // 每两千条让一次 CPU：扫描线程不该把界面线程挤掉（真机在机械盘上
+            // 依然要边扫边响应点击）。
+            since_breath += 1;
+            if since_breath >= 2000 {
+                since_breath = 0;
+                std::thread::yield_now();
+            }
         }
-        if count + added >= MAX_ENTRIES {
-            break;
-        }
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        let fields = pinyin_fields(&name);
-        if let Ok(mut w) = idx.write() {
-            w.entries.push(IndexEntry {
-                path: entry.path(),
-                name: name.clone(),
-                fields,
-                is_dir: ft.is_dir(),
-            });
-        }
-        added += 1;
-        if added % 2000 == 0 {
-            std::thread::sleep(std::time::Duration::from_millis(1)); // 让出 CPU
-        }
-    }
-    for sub in subdirs {
-        if count + added >= MAX_ENTRIES || stop.load(Ordering::Relaxed) {
-            break;
-        }
-        added += walk(&sub, idx, count + added, stop, filter);
     }
     added
 }
@@ -1204,12 +1318,15 @@ pub struct DeepScan {
     done: bool,
     matcher: nucleo_matcher::Matcher,
     bufs: (Vec<char>, Vec<char>, Vec<char>),
+    /// 目录名剪枝规则（与全局建库同一份名单，用户改了设置这里立刻跟着变）。
+    names: DirNames,
 }
 
 impl DeepScan {
     /// `root` 的直接子项不返回（它们就在当前视图里，由本地过滤负责），
     /// 只把 root 的子目录排进队列。
     pub fn new(root: &Path, query_lower: &str) -> Self {
+        let names = DirNames::from_config();
         let mut hot = std::collections::VecDeque::new();
         let mut cold = std::collections::VecDeque::new();
         let mut matcher = nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT);
@@ -1217,7 +1334,7 @@ impl DeepScan {
         if let Ok(entries) = std::fs::read_dir(root) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if !is_walkable_dir(&entry, &name) {
+                if !is_walkable_dir(&entry, &name, &names) {
                     continue;
                 }
                 let bucket = if dir_name_matches(&name, query_lower, &mut matcher, &mut bufs) {
@@ -1239,6 +1356,7 @@ impl DeepScan {
             weak: 0,
             matcher,
             bufs,
+            names,
         }
     }
 
@@ -1325,7 +1443,7 @@ impl DeepScan {
                 } else {
                     crate::search::PinyinFields::default()
                 };
-                if ft.is_dir() && is_walkable_dir(&entry, &name) && depth < DEEP_MAX_DEPTH {
+                if ft.is_dir() && is_walkable_dir(&entry, &name, &self.names) && depth < DEEP_MAX_DEPTH {
                     // 目录名本身就命中查询（`紫颜` 之于 `ziyan`）→ 丢进热队列，
                     // 下一个就进它；否则照旧深度优先（插队头，先把子树走完）。
                     let hot = crate::search::matches_query(
@@ -1414,12 +1532,184 @@ fn dir_name_matches(
 }
 
 /// 目录是否值得继续往下走：隐藏目录与系统噪声目录不进入（与全局索引一致）。
-fn is_walkable_dir(entry: &std::fs::DirEntry, name: &str) -> bool {
+fn is_walkable_dir(entry: &std::fs::DirEntry, name: &str, names: &DirNames) -> bool {
     if entry.file_type().map(|t| !t.is_dir()).unwrap_or(true) {
         return false;
     }
-    // 点开头与系统噪声名单都在 `is_skipped` 里，这里不必重复判断。
-    !is_skipped(name)
+    // 点开头与用户名单都在 `DirNames::matches` 里，这里不必重复判断。
+    !names.matches(name)
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    /// 流式写出来的文件必须能被读取端原样读懂：条数、父指针、拼回的路径。
+    ///
+    /// 这是「构建期不再攒内存」之后最要紧的一条 —— 写与读以前在同一个函数里
+    /// 对着同一个结构体干活，现在被拆成两个文件两套代码，不测就会错位。
+    #[test]
+    fn streamed_build_round_trips_through_the_reader() {
+        let dir = std::env::temp_dir().join(format!("rove-idxb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("index.bin");
+
+        let mut b = super::super::index_builder::Builder::create_at(target.clone()).unwrap();
+        // 盘符根不进索引：顶层条目的父下标是 REC_ROOT，名字槽装完整路径。
+        let data = b.push(REC_ROOT, "D:\\data", &pinyin_fields("data"), true, b'D');
+        let alpha = b.push(data, "alpha.mp4", &pinyin_fields("alpha.mp4"), false, b'D');
+        let sub = b.push(data, "sub", &pinyin_fields("sub"), true, b'D');
+        let beta = b.push(sub, "beta.txt", &pinyin_fields("beta.txt"), false, b'D');
+        assert_eq!(b.finish().unwrap(), 4);
+
+        let view = open_view(&target).expect("刚写好的缓存必须能读");
+        assert_eq!(view.count, 4);
+        assert_eq!(view.parts(0), (REC_ROOT, "D:\\data"));
+        assert_eq!(view.parts(1), (data, "alpha.mp4"));
+        assert_eq!(view.path_of(alpha), PathBuf::from("D:\\data\\alpha.mp4"));
+        assert_eq!(view.path_of(beta), PathBuf::from("D:\\data\\sub\\beta.txt"));
+        // 拼音字段也要健在（池子里三个槽各自独立）。
+        assert_eq!(view.slot(u32_at(view.rec(3), 8)), "beta.txt");
+        assert!(!view.parts(3).1.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 写入器中途放弃时不能留下能冒充成品的东西。
+    #[test]
+    fn aborted_build_leaves_no_cache_file() {
+        let dir = std::env::temp_dir().join(format!("rove-idxa-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("index.bin");
+
+        let mut b = super::super::index_builder::Builder::create_at(target.clone()).unwrap();
+        b.push(REC_ROOT, "D:\\x", &pinyin_fields("x"), true, b'D');
+        b.abort();
+        assert!(!target.exists(), "放弃的那一轮不该留下 index.bin");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "临时文件也该清掉");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 一百一十万条（超过旧的「一百万条」名额）必须完整写出去、读得回来。
+    ///
+    /// 这是取消名额之后唯一会真正踩坑的地方：写入器全程追加，条数超过旧上限
+    /// 不该有任何路径静默截断（以前是扫到上限就 `break`）。
+    #[test]
+    fn build_accepts_more_than_the_old_cap() {
+        const N: u32 = 1_100_000;
+        let dir = std::env::temp_dir().join(format!("rove-idxc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("index.bin");
+
+        let fields = pinyin_fields("f");
+        let mut b = super::super::index_builder::Builder::create_at(target.clone()).unwrap();
+        for i in 0..N {
+            b.push(REC_ROOT, &format!("D:\\bulk\\f{i}"), &fields, false, b'D');
+        }
+        assert_eq!(b.finish().unwrap(), N);
+
+        let view = open_view(&target).expect("超过旧上限的缓存也必须能读");
+        assert_eq!(view.count, N);
+        assert_eq!(view.path_of(N - 1), PathBuf::from(format!("D:\\bulk\\f{}", N - 1)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 提权子进程写好的文件被「采用」时：只有校验通过才落到正式位置，
+    /// 不可读的一律丢弃 —— 否则一次坏文件就等于把用户的索引清零。
+    #[test]
+    fn staged_build_is_only_installed_when_readable() {
+        let dir = std::env::temp_dir().join(format!("rove-idxd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let staged = dir.join("index.elevated.bin");
+        let target = dir.join("index.bin");
+
+        // 一、坏文件：不能覆盖已有缓存
+        std::fs::write(&staged, b"not an index").unwrap();
+        std::fs::write(&target, b"existing").unwrap();
+        assert!(!install_staged(&staged, &target), "坏文件不该被采用");
+        assert_eq!(std::fs::read(&target).unwrap(), b"existing");
+        assert!(!staged.exists(), "坏文件该被删掉");
+
+        // 二、好文件：原子替换，条数对得上
+        let mut b = super::super::index_builder::Builder::create_at(staged.clone()).unwrap();
+        b.push(REC_ROOT, "D:\\ok", &pinyin_fields("ok"), true, b'D');
+        b.finish().unwrap();
+        assert!(install_staged(&staged, &target));
+        assert!(!staged.exists());
+        let view = open_view(&target).expect("装好的文件必须能读");
+        assert_eq!(view.count, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 逐层遍历这条兜底路线：父指针要接得上、按名字剪枝要生效、
+    /// 顶层条目要存完整路径（否则读出来的路径是残的）。
+    #[test]
+    fn walk_links_parents_and_prunes_by_name() {
+        let base = std::env::temp_dir().join(format!("rove-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // 索引文件放在被扫描目录**外面**：写入器的临时文件就在它旁边，
+        // 放里面的话它们自己会被当成条目扫进去。
+        let dir = base.join("tree");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        std::fs::write(dir.join("sub/b.txt"), b"b").unwrap();
+        std::fs::write(dir.join("node_modules/c.js"), b"c").unwrap();
+        std::fs::write(dir.join(".git/d"), b"d").unwrap();
+        let target = base.join("index.bin");
+
+        let names = DirNames::from_names(&["node_modules"]);
+        let filter = super::super::filter::IndexFilter::new(&[]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut b = super::super::index_builder::Builder::create_at(target.clone()).unwrap();
+        let n = walk(&dir, &mut b, &stop, &filter, &names);
+        assert_eq!(n, 3, "只应留下 a.txt / sub / sub/b.txt");
+        assert_eq!(b.finish().unwrap(), 3);
+
+        let view = open_view(&target).expect("刚写好的缓存必须能读");
+        let mut paths: Vec<String> = (0..view.count)
+            .map(|i| view.path_of(i).to_string_lossy().into_owned())
+            .collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![
+                dir.join("a.txt").to_string_lossy().into_owned(),
+                dir.join("sub").to_string_lossy().into_owned(),
+                dir.join("sub").join("b.txt").to_string_lossy().into_owned(),
+            ]
+        );
+        // 子条目的父指针必须指回它的目录，而不是「没父目录」。
+        let sub_idx = (0..view.count)
+            .find(|&i| view.path_of(i) == dir.join("sub"))
+            .unwrap();
+        let child_idx = (0..view.count)
+            .find(|&i| view.path_of(i) == dir.join("sub").join("b.txt"))
+            .unwrap();
+        assert_eq!(view.parts(child_idx).0, sub_idx);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 取消一百万条这个名额之后，头里的条数不能再被截断。
+    #[test]
+    fn cache_header_no_longer_clamps_entry_count() {
+        let mut header = [0u8; HEADER_LEN];
+        header[..8].copy_from_slice(&CACHE_MAGIC);
+        header[8..12].copy_from_slice(&CACHE_VERSION.to_le_bytes());
+        header[12..16].copy_from_slice(&3_000_000u32.to_le_bytes());
+        header[16..20].copy_from_slice(&(REC_SIZE as u32).to_le_bytes());
+        let meta = parse_cache_header(&header, 99_999).expect("合法头应当能解析");
+        assert_eq!(meta.count, 3_000_000, "条数不该再被旧上限截断");
+    }
 }
 
 #[cfg(test)]
@@ -1675,6 +1965,11 @@ mod tests {
         assert_eq!(dirs.total, 1, "total 应是过滤后的文件夹总数");
     }
 
+    /// 默认名单（用户可在设置里改）。
+    fn default_names() -> DirNames {
+        DirNames::from_names(DEFAULT_EXCLUDED_DIR_NAMES)
+    }
+
     #[test]
     fn noise_dir_names_match_case_insensitively() {
         // 各种大小写形式都应命中（这是剪枝的前提）。
@@ -1694,7 +1989,7 @@ mod tests {
             "target",
             "my_program",
         ] {
-            assert!(is_skipped(n), "{n} 应被判为噪音目录");
+            assert!(default_names().matches(n), "{n} 应被判为噪音目录");
         }
         // 仅子串相同或前缀相同不应命中（旧版是全等匹配，必须保持）。
         for n in [
@@ -1708,7 +2003,7 @@ mod tests {
             "System",
             "",
         ] {
-            assert!(!is_skipped(n), "{n} 不应被判为噪音目录");
+            assert!(!default_names().matches(n), "{n} 不应被判为噪音目录");
         }
     }
 
@@ -1730,11 +2025,27 @@ mod tests {
             ".vscode",
             ".某个新工具的缓存",
         ] {
-            assert!(is_skipped(n), "{n} 应被判为噪音目录");
+            assert!(default_names().matches(n), "{n} 应被判为噪音目录");
         }
         for n in ["git", "cargo", "rustup", "cache", "vscode"] {
-            assert!(!is_skipped(n), "{n} 不应被判为噪音目录");
+            assert!(!default_names().matches(n), "{n} 不应被判为噪音目录");
         }
+    }
+
+    /// 名单是用户可编辑的：从名单里删掉的名字必须真的不再被剪枝。
+    ///
+    /// 「我把软件和资料都放在 my_program 里，一搜全是空的」就是这么来的 ——
+    /// 以前这份名单写死在代码里，用户在设置里根本看不见、也改不了。
+    #[test]
+    fn user_can_take_a_name_off_the_skip_list() {
+        let names = DirNames::from_names(&["node_modules", "target"]);
+        assert!(names.matches("node_modules"));
+        assert!(!names.matches("my_program"), "从名单里拿掉的目录不该再跳过");
+        assert!(!names.matches("Windows"), "内置名单已经不再是硬编码的");
+        // 空名单 = 只保留「点开头一律跳过」那条铁律。
+        let none = DirNames::from_names(&[]);
+        assert!(!none.matches("appdata"));
+        assert!(none.matches(".git"));
     }
 
     #[test]
@@ -1768,18 +2079,15 @@ mod tests {
     }
 
     #[test]
-    fn filter_builtin_system_dirs() {
-        // 内置系统/缓存目录通配符对任意盘符、任意层级生效。
-        let f = super::super::filter::IndexFilter::new(&[]);
-        assert!(f.is_skipped_dir(Path::new(r"C:\Windows\System32\x.dll")));
-        assert!(f.is_skipped_dir(Path::new(r"c:\windows\winsxs\y.dll")));
-        assert!(f.is_skipped_dir(Path::new(r"D:\$Recycle.Bin\S-1-5-21\z.ini")));
-        assert!(f.is_skipped_dir(Path::new(r"C:\System Volume Information\t.log")));
-        assert!(f.is_skipped_dir(Path::new(r"C:\Users\me\AppData\Local\Temp\s.tmp")));
-        assert!(f.is_skipped_dir(Path::new(r"C:\Program Files\Git\cmd\git.exe")));
-        // 仅子串相同不应命中。
-        assert!(!f.is_skipped_dir(Path::new(r"D:\MyWindows\backup.iso")));
-        assert!(!f.is_skipped_dir(Path::new(r"D:\Projects\rove\src\main.rs")));
+    fn default_names_skip_system_dirs() {
+        // 系统/缓存目录按**名字**跳过，任意盘符、任意层级都成立。
+        let names = default_names();
+        for n in ["Windows", "System32", "AppData", "Local", "Program Files", "Git"] {
+            let want = !matches!(n, "System32" | "Local" | "Git");
+            assert_eq!(names.matches(n), want, "{n} 判定不符预期");
+        }
+        // 默认名单不再滤掉用户自己的目录名字（旧版把这些写死在代码里）。
+        assert!(!names.matches("Projects"));
     }
 
     #[test]

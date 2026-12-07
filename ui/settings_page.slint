@@ -5,6 +5,289 @@ import { I18n } from "i18n.slint";
 import { Theme, SettingsNavItem, SettingsActionGroup, SettingsActionItem, SettingsShortcutGroup, SettingsShortcutItem, SettingsDriveItem, AboutItem, AboutCell, AboutNote, AboutComponent, IconClose, MenuHideBlur } from "common.slint";
 import { SingleLineEdit } from "single_line_edit.slint";
 
+// 忽略与排除：一张卡片 = 标题 + 操作栏（选目录 / 输入 / 添加 / 恢复默认）+ 标签栏
+// + 溢出时的横向滚动条。路径规则与目录名规则各用一张，别复制两份实现。
+component ExclusionCard inherits Rectangle {
+    in property <string> title;
+    in property <string> hint;
+    in property <[string]> items;
+    in-out property <string> input;
+    in property <bool> page-mouse-pressed: false;
+    callback add-clicked();
+    callback remove-clicked(int);
+    callback reset-clicked();
+    callback pick-clicked();
+    callback focus-changed(bool);
+
+    /// 输入框失焦（点页面空白处时由外层调用）：组件里的 id 外面看不见，
+    /// 所以只能开这么一个口子。
+    public function blur-input() {
+        input-ta.blur-input();
+    }
+
+            Rectangle {
+                width: 100%;
+                background: Theme.bg-popup;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Theme.border;
+                // 出现横向滚动条时多留 12(spacing) + 8(滑块命中区)，否则滑块会落到卡片外。
+                height: tags-flick.content-width > tags-flick.width ? 146px : 126px;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 12px;
+
+                    // 标题行
+                    HorizontalLayout {
+                        height: 20px;
+                        spacing: 8px;
+                        Text { text: root.title; font-size: 12px; font-weight: 600; color: Theme.text-secondary; overflow: elide; }
+                    }
+
+                    // 操作栏：选择 + 输入框 + 添加 + 恢复
+                    HorizontalLayout {
+                        height: 28px;
+                        spacing: 8px;
+
+                        // 选择按钮
+                        Rectangle {
+                            width: 52px;
+                            height: 100%;
+                            border-radius: 5px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: pick-ta.has-hover ? Theme.bg-hover : Theme.dark ? Theme.bg-input : Theme.bg-main;
+
+                            Text {
+                                text: I18n.strings[78];
+                                color: Theme.text-primary;
+                                font-size: 11px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                width: 100%;
+                                height: 100%;
+                                overflow: elide;
+                            }
+
+                            pick-ta := TouchArea {
+                                width: 100%;
+                                height: 100%;
+                                clicked => { root.pick-clicked(); }
+                            }
+                        }
+
+                        // 输入框（自适应拉伸）
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: 100%;
+                            border-radius: 5px;
+                            border-width: 1px;
+                            border-color: input-ta.has-focus ? Theme.accent : Theme.border;
+                            background: Theme.dark ? Theme.bg-input : Theme.bg-main;
+
+                            input-ta := SingleLineEdit {
+                                mouse-pressed: root.page-mouse-pressed;
+                                x: 8px;
+                                width: parent.width - 16px;
+                                height: 100%;
+                                text <=> root.input;
+                                text-color: Theme.text-primary;
+                                font-size: 11px;
+
+                                // 与“添加”按钮完全同一个回调：回车即添加。
+                                // 注：这里刻意不做任何「失焦即提交」——文本框失焦时序不可靠
+                                // （focus() 写在自身 init 里时，“获得焦点”不会被 changed 观察到，
+                                //  “失去焦点”却可能假触发），状态变更只挂在可确定的用户动作上。
+                                accepted(_t) => {
+                                    root.add-clicked();
+                                }
+
+                                // 上报聚焦态，供 Rust 放行按键（否则 Enter 被全局 keymap 吃掉）。
+                                focus-changed(has) => {
+                                    root.focus-changed(has);
+                                }
+
+                                // 点击页面空白处 → 释放焦点（见下方背景 TouchArea）。
+                            }
+
+                            // 占位提示：仅当输入为空且未聚焦时显示。
+                            if (root.input == "" && !input-ta.has-focus) : Text {
+                                x: 8px;
+                                width: parent.width - 16px;
+                                height: 100%;
+                                text: root.hint;
+                                color: Theme.text-disabled;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+
+                        // 添加按钮
+                        Rectangle {
+                            width: 52px;
+                            height: 100%;
+                            border-radius: 5px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: add-ex-ta.has-hover ? Theme.bg-hover : Theme.dark ? Theme.bg-input : Theme.bg-main;
+
+                            Text {
+                                text: I18n.strings[63];
+                                color: Theme.accent;
+                                font-size: 11px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                width: 100%;
+                                height: 100%;
+                                overflow: elide;
+                            }
+
+                            add-ex-ta := TouchArea {
+                                width: 100%;
+                                height: 100%;
+                                clicked => { root.add-clicked(); }
+                            }
+                        }
+
+                        // 恢复默认按钮
+                        Rectangle {
+                            width: 52px;
+                            height: 100%;
+                            border-radius: 5px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: reset-ta.has-hover ? Theme.bg-hover : Theme.dark ? Theme.bg-input : Theme.bg-main;
+
+                            Text {
+                                text: I18n.strings[47];
+                                color: Theme.text-secondary;
+                                font-size: 11px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                width: 100%;
+                                height: 100%;
+                                overflow: elide;
+                            }
+
+                            reset-ta := TouchArea {
+                                width: 100%;
+                                height: 100%;
+                                clicked => { root.reset-clicked(); }
+                            }
+                        }
+                    }
+
+                    // 横向流式标签栏
+                    tags-flick := Flickable {
+                        height: 30px;
+                        content-width: max(tags-layout.preferred-width, self.width);
+                        interactive: false;
+
+                        tags-layout := HorizontalLayout {
+                            x: 0px;
+                            y: 2px;
+                            height: 26px;
+                            spacing: 8px;
+
+                            // 核心修复：自定义项排在前面，这样新添加的（insert 0）会直接在最左侧！
+                            for item[i] in root.items : Rectangle {
+                                height: 26px;
+                                // 核心防抖逻辑：用隐藏的 ghost-text 测量真实文本的宽度，防止悬停变成“删除”时宽度缩水闪烁
+                                width: min(max(ghost-text.preferred-width + 24px, 64px), 200px);
+                                border-radius: 5px;
+                                background: c-ta.has-hover ? Theme.close-hover : Theme.dark ? Theme.bg-input : Theme.bg-main;
+                                border-width: 1px;
+                                border-color: c-ta.has-hover ? Theme.close-hover : Theme.border;
+
+                                // 用于测宽度的幽灵元素，不渲染只计算
+                                ghost-text := Text {
+                                    text: item;
+                                    visible: false;
+                                }
+
+                                c-ta := TouchArea {
+                                    width: 100%;
+                                    height: 100%;
+                                    clicked => { root.remove-clicked(i); }
+                                }
+
+                                c-txt := Text {
+                                    text: c-ta.has-hover ? I18n.strings[23] : item;
+                                    color: c-ta.has-hover ? #FFFFFF : Theme.text-primary;
+                                    font-size: 11px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    width: 100%;
+                                    height: 100%;
+                                    overflow: elide;
+                                }
+                            }
+
+                        }
+                    }
+
+                    // 横向滚动条（悬停加粗高亮 + 点击跳转 + 拖动滑块）
+                    if (tags-flick.content-width > tags-flick.width) : Rectangle {
+                        height: 8px;
+                        width: 100%;
+                        background: transparent;
+
+                        property <length> max-scroll: max(1px, tags-flick.content-width - tags-flick.width);
+                        property <length> thumb-w: max(32px, self.width * (tags-flick.width / max(tags-flick.content-width, 1px)));
+                        property <length> max-travel: max(0px, self.width - self.thumb-w);
+                        property <length> thumb-x: self.max-travel * (-tags-flick.content-x / self.max-scroll);
+
+                        // 样式直接复用 file_list 详细视图的横向滚动条：没有轨道，
+                        // 只有一根胶囊滑块（4px，悬停/拖动时 6px 并变亮）。
+                        Rectangle {
+                            x: min(parent.max-travel, max(0px, parent.thumb-x));
+                            y: parent.height - self.height;
+                            width: parent.thumb-w;
+                            height: (h-track-ta.has-hover || h-track-ta.pressed) ? 6px : 4px;
+                            border-radius: self.height / 2;
+                            background: h-track-ta.pressed
+                                ? Theme.text-primary.transparentize(0.35)
+                                : (h-track-ta.has-hover ? Theme.text-primary.transparentize(0.5) : Theme.text-primary.transparentize(0.72));
+
+                            animate height, background { duration: 150ms; easing: ease-out; }
+                        }
+
+                        h-track-ta := TouchArea {
+                            width: 100%;
+                            height: 100%;
+
+                            property <length> drag-start-x: 0px;
+                            property <length> drag-start-scroll: 0px;
+
+                            pointer-event(event) => {
+                                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                                    // 按在滑块上直接拖；按在空白处先跳到该位置。
+                                    let thumb-left = min(parent.max-travel, max(0px, parent.thumb-x));
+                                    if (self.mouse-x < thumb-left || self.mouse-x > thumb-left + parent.thumb-w) {
+                                        let click-ratio = (self.mouse-x - parent.thumb-w / 2) / max(1px, parent.max-travel);
+                                        tags-flick.content-x = -max(0.0, min(1.0, click-ratio)) * parent.max-scroll;
+                                    }
+                                    self.drag-start-scroll = tags-flick.content-x;
+                                    self.drag-start-x = self.mouse-x;
+                                }
+                            }
+
+                            moved => {
+                                if (self.pressed && parent.max-travel > 0px) {
+                                    let delta-x = self.mouse-x - self.drag-start-x;
+                                    let delta-scroll = (delta-x / parent.max-travel) * parent.max-scroll;
+                                    tags-flick.content-x = max(-parent.max-scroll, min(0px, self.drag-start-scroll - delta-scroll));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+}
+
 component Toggle inherits Rectangle {
     /// 只读：由外部状态驱动。内部绝不能写这个属性 —— 一旦写，Slint 会打断
     /// 它和外部的绑定，之后开关就再也跟不上真实状态（表现为「点了设置生效，
@@ -830,8 +1113,11 @@ export component SettingsPage inherits Rectangle {
     in property <int> search-drives-count: 0;
     in property <string> search-last-scan-time: I18n.strings[58];
     in property <[SettingsDriveItem]> search-drives: [];
-    in property <[string]> search-builtin-exclusions: [];
+    /// 建索引时按目录名跳过（可编辑，默认是系统/缓存/软件目录）。
+    /// 自定义排除项：前面是路径/通配符，后面是目录名，两者都在同一张卡片里删。
     in property <[string]> search-custom-exclusions: [];
+    /// 建索引时允许弹一次 UAC，让短暂的管理员子进程去读磁盘目录总表。
+    in-out property <bool> search-mft-elevated: true;
     in-out property <bool> search-idle-enabled: true;
     in-out property <int> search-idle-minutes: 60;
     in-out property <int> search-max-results: 1000;
@@ -839,7 +1125,7 @@ export component SettingsPage inherits Rectangle {
     callback search_rescan_clicked();
     callback search_drive_toggled(string, bool); // letter, enabled
     callback search_add_exclusion_clicked();
-    callback search_remove_exclusion_clicked(string); // path
+    callback search_remove_exclusion_clicked(int); // 合并列表里的下标
     callback search_pick_folder_clicked();
     callback search_reset_exclusions_clicked();
     in-out property <string> exclude-input-text: "";
@@ -853,6 +1139,7 @@ export component SettingsPage inherits Rectangle {
     /// 设置页内有文本输入框持有键盘焦点。
     /// 用回调上报给 MainWindow（嵌套在 if 内的元素 id 不能从外部访问，故用回调）。
     callback text_focus_changed(bool);
+    callback search_mft_toggled(bool);
     callback search_idle_toggled(bool);
     callback search_idle_minutes_changed(int);
     callback search_max_results_changed(int);
@@ -1601,7 +1888,7 @@ export component SettingsPage inherits Rectangle {
                     width: 100%;
                     height: 100%;
                     clicked => {
-                        input-ta.blur-input();
+                        path-excl.blur-input();
                     }
                 }
 
@@ -1615,6 +1902,61 @@ export component SettingsPage inherits Rectangle {
                     spacing: 16px;
                     // 不能写 `alignment: start`：那样子项不再被拉满宽度，卡片按各自
                     // 首选宽度排版，整行会撑出窗口右缘压到滚动条上。
+
+                    // 0. 建索引方式：允许提权读取磁盘目录总表
+                    Rectangle {
+                        width: 100%;
+                        background: (!Theme.dark && mft-ta.has-hover) ? Theme.bg-hover : Theme.bg-popup;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: (Theme.dark && mft-ta.has-hover) ? Theme.accent.transparentize(0.45) : Theme.border;
+                        animate background, border-color { duration: 100ms; easing: ease-out; }
+                        height: 58px;
+
+                        mft-ta := TouchArea {
+                            width: 100%;
+                            height: 100%;
+                            clicked => {
+                                root.search-mft-elevated = !root.search-mft-elevated;
+                                root.search_mft_toggled(root.search-mft-elevated);
+                            }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            spacing: 12px;
+
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 2px;
+                                horizontal-stretch: 1;
+
+                                Text {
+                                    text: I18n.strings[438];
+                                    color: Theme.text-primary;
+                                    font-size: 13px;
+                                    font-weight: 500;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: I18n.strings[439];
+                                    color: Theme.text-secondary;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+
+                            Toggle {
+                                y: (parent.height - self.height) / 2;
+                                checked: root.search-mft-elevated;
+                                toggled => {
+                                    root.search-mft-elevated = !root.search-mft-elevated;
+                                    root.search_mft_toggled(root.search-mft-elevated);
+                                }
+                            }
+                        }
+                    }
 
                     // 1. 顶部指标看板卡片
                     Rectangle {
@@ -1869,287 +2211,18 @@ export component SettingsPage inherits Rectangle {
                         }
                     }
 
-                    // 3. 忽略与排除路径
-                    Rectangle {
-                        width: 100%;
-                        background: Theme.bg-popup;
-                        border-radius: 10px;
-                        border-width: 1px;
-                        border-color: Theme.border;
-                        // 出现横向滚动条时多留 12(spacing) + 8(滑块命中区)，否则滑块会落到卡片外。
-                        height: tags-flick.content-width > tags-flick.width ? 146px : 126px;
-
-                        VerticalLayout {
-                            padding: 12px;
-                            spacing: 12px;
-
-                            // 标题行
-                            HorizontalLayout {
-                                height: 20px;
-                                spacing: 8px;
-                                Text { text: I18n.strings[46]; font-size: 12px; font-weight: 600; color: Theme.text-secondary; overflow: elide; }
-                            }
-
-                            // 操作栏：选择 + 输入框 + 添加 + 恢复
-                            HorizontalLayout {
-                                height: 28px;
-                                spacing: 8px;
-
-                                // 选择按钮
-                                Rectangle {
-                                    width: 52px;
-                                    height: 100%;
-                                    border-radius: 5px;
-                                    border-width: 1px;
-                                    border-color: Theme.border;
-                                    background: pick-ta.has-hover ? Theme.bg-hover : Theme.dark ? Theme.bg-input : Theme.bg-main;
-
-                                    Text {
-                                        text: I18n.strings[78];
-                                        color: Theme.text-primary;
-                                        font-size: 11px;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                        width: 100%;
-                                        height: 100%;
-                                        overflow: elide;
-                                    }
-
-                                    pick-ta := TouchArea {
-                                        width: 100%;
-                                        height: 100%;
-                                        clicked => { root.search_pick_folder_clicked(); }
-                                    }
-                                }
-
-                                // 输入框（自适应拉伸）
-                                Rectangle {
-                                    horizontal-stretch: 1;
-                                    height: 100%;
-                                    border-radius: 5px;
-                                    border-width: 1px;
-                                    border-color: input-ta.has-focus ? Theme.accent : Theme.border;
-                                    background: Theme.dark ? Theme.bg-input : Theme.bg-main;
-
-                                    input-ta := SingleLineEdit {
-                                        mouse-pressed: root.mouse-pressed;
-                                        x: 8px;
-                                        width: parent.width - 16px;
-                                        height: 100%;
-                                        text <=> root.exclude-input-text;
-                                        text-color: Theme.text-primary;
-                                        font-size: 11px;
-
-                                        // 与“添加”按钮完全同一个回调：回车即添加。
-                                        // 注：这里刻意不做任何「失焦即提交」——文本框失焦时序不可靠
-                                        // （focus() 写在自身 init 里时，“获得焦点”不会被 changed 观察到，
-                                        //  “失去焦点”却可能假触发），状态变更只挂在可确定的用户动作上。
-                                        accepted(_t) => {
-                                            root.search_add_exclusion_clicked();
-                                        }
-
-                                        // 上报聚焦态，供 Rust 放行按键（否则 Enter 被全局 keymap 吃掉）。
-                                        focus-changed(has) => {
-                                            root.text_focus_changed(has);
-                                        }
-
-                                        // 点击页面空白处 → 释放焦点（见下方背景 TouchArea）。
-                                    }
-
-                                    // 占位提示：仅当输入为空且未聚焦时显示。
-                                    if (root.exclude-input-text == "" && !input-ta.has-focus) : Text {
-                                        x: 8px;
-                                        width: parent.width - 16px;
-                                        height: 100%;
-                                        text: I18n.strings[48];
-                                        color: Theme.text-disabled;
-                                        font-size: 11px;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                    }
-                                }
-
-                                // 添加按钮
-                                Rectangle {
-                                    width: 52px;
-                                    height: 100%;
-                                    border-radius: 5px;
-                                    border-width: 1px;
-                                    border-color: Theme.border;
-                                    background: add-ex-ta.has-hover ? Theme.bg-hover : Theme.dark ? Theme.bg-input : Theme.bg-main;
-
-                                    Text {
-                                        text: I18n.strings[63];
-                                        color: Theme.accent;
-                                        font-size: 11px;
-                                        font-weight: 600;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                        width: 100%;
-                                        height: 100%;
-                                        overflow: elide;
-                                    }
-
-                                    add-ex-ta := TouchArea {
-                                        width: 100%;
-                                        height: 100%;
-                                        clicked => { root.search_add_exclusion_clicked(); }
-                                    }
-                                }
-
-                                // 恢复默认按钮
-                                Rectangle {
-                                    width: 52px;
-                                    height: 100%;
-                                    border-radius: 5px;
-                                    border-width: 1px;
-                                    border-color: Theme.border;
-                                    background: reset-ta.has-hover ? Theme.bg-hover : Theme.dark ? Theme.bg-input : Theme.bg-main;
-
-                                    Text {
-                                        text: I18n.strings[47];
-                                        color: Theme.text-secondary;
-                                        font-size: 11px;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                        width: 100%;
-                                        height: 100%;
-                                        overflow: elide;
-                                    }
-
-                                    reset-ta := TouchArea {
-                                        width: 100%;
-                                        height: 100%;
-                                        clicked => { root.search_reset_exclusions_clicked(); }
-                                    }
-                                }
-                            }
-
-                            // 横向流式标签栏
-                            tags-flick := Flickable {
-                                height: 30px;
-                                content-width: max(tags-layout.preferred-width, self.width);
-                                interactive: false;
-
-                                tags-layout := HorizontalLayout {
-                                    x: 0px;
-                                    y: 2px;
-                                    height: 26px;
-                                    spacing: 8px;
-
-                                    // 核心修复：自定义项排在前面，这样新添加的（insert 0）会直接在最左侧！
-                                    for item in root.search-custom-exclusions : Rectangle {
-                                        height: 26px;
-                                        // 核心防抖逻辑：用隐藏的 ghost-text 测量真实文本的宽度，防止悬停变成“删除”时宽度缩水闪烁
-                                        width: min(max(ghost-text.preferred-width + 24px, 64px), 200px);
-                                        border-radius: 5px;
-                                        background: c-ta.has-hover ? Theme.close-hover : Theme.dark ? Theme.bg-input : Theme.bg-main;
-                                        border-width: 1px;
-                                        border-color: c-ta.has-hover ? Theme.close-hover : Theme.border;
-
-                                        // 用于测宽度的幽灵元素，不渲染只计算
-                                        ghost-text := Text {
-                                            text: item;
-                                            visible: false;
-                                        }
-
-                                        c-ta := TouchArea {
-                                            width: 100%;
-                                            height: 100%;
-                                            clicked => { root.search_remove_exclusion_clicked(item); }
-                                        }
-
-                                        c-txt := Text {
-                                            text: c-ta.has-hover ? I18n.strings[23] : item;
-                                            color: c-ta.has-hover ? #FFFFFF : Theme.text-primary;
-                                            font-size: 11px;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
-                                            width: 100%;
-                                            height: 100%;
-                                            overflow: elide;
-                                        }
-                                    }
-
-                                    // 内置系统排除项排在后面（灰显，不可删除）
-                                    for item in root.search-builtin-exclusions : Rectangle {
-                                        height: 26px;
-                                        width: bi-txt.preferred-width + 16px;
-                                        border-radius: 5px;
-                                        background: Theme.bg-badge;
-                                        border-width: 1px;
-                                        border-color: Theme.border.transparentize(0.5);
-
-                                        bi-txt := Text {
-                                            text: item;
-                                            color: Theme.text-disabled;
-                                            font-size: 11px;
-                                            font-family: Theme.mono-font-family;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
-                                            width: 100%;
-                                            height: 100%;
-                                        }
-                                    }
-                                }
-                            }
-
-                            // 横向滚动条（悬停加粗高亮 + 点击跳转 + 拖动滑块）
-                            if (tags-flick.content-width > tags-flick.width) : Rectangle {
-                                height: 8px;
-                                width: 100%;
-                                background: transparent;
-
-                                property <length> max-scroll: max(1px, tags-flick.content-width - tags-flick.width);
-                                property <length> thumb-w: max(32px, self.width * (tags-flick.width / max(tags-flick.content-width, 1px)));
-                                property <length> max-travel: max(0px, self.width - self.thumb-w);
-                                property <length> thumb-x: self.max-travel * (-tags-flick.content-x / self.max-scroll);
-
-                                // 样式直接复用 file_list 详细视图的横向滚动条：没有轨道，
-                                // 只有一根胶囊滑块（4px，悬停/拖动时 6px 并变亮）。
-                                Rectangle {
-                                    x: min(parent.max-travel, max(0px, parent.thumb-x));
-                                    y: parent.height - self.height;
-                                    width: parent.thumb-w;
-                                    height: (h-track-ta.has-hover || h-track-ta.pressed) ? 6px : 4px;
-                                    border-radius: self.height / 2;
-                                    background: h-track-ta.pressed
-                                        ? Theme.text-primary.transparentize(0.35)
-                                        : (h-track-ta.has-hover ? Theme.text-primary.transparentize(0.5) : Theme.text-primary.transparentize(0.72));
-
-                                    animate height, background { duration: 150ms; easing: ease-out; }
-                                }
-
-                                h-track-ta := TouchArea {
-                                    width: 100%;
-                                    height: 100%;
-
-                                    property <length> drag-start-x: 0px;
-                                    property <length> drag-start-scroll: 0px;
-
-                                    pointer-event(event) => {
-                                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
-                                            // 按在滑块上直接拖；按在空白处先跳到该位置。
-                                            let thumb-left = min(parent.max-travel, max(0px, parent.thumb-x));
-                                            if (self.mouse-x < thumb-left || self.mouse-x > thumb-left + parent.thumb-w) {
-                                                let click-ratio = (self.mouse-x - parent.thumb-w / 2) / max(1px, parent.max-travel);
-                                                tags-flick.content-x = -max(0.0, min(1.0, click-ratio)) * parent.max-scroll;
-                                            }
-                                            self.drag-start-scroll = tags-flick.content-x;
-                                            self.drag-start-x = self.mouse-x;
-                                        }
-                                    }
-
-                                    moved => {
-                                        if (self.pressed && parent.max-travel > 0px) {
-                                            let delta-x = self.mouse-x - self.drag-start-x;
-                                            let delta-scroll = (delta-x / parent.max-travel) * parent.max-scroll;
-                                            tags-flick.content-x = max(-parent.max-scroll, min(0px, self.drag-start-scroll - delta-scroll));
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    // 3. 排除：路径 / 通配符 / 目录名，同一条列表，点一下即删除
+                    path-excl := ExclusionCard {
+                        title: I18n.strings[46];
+                        hint: I18n.strings[48];
+                        items: root.search-custom-exclusions;
+                        input <=> root.exclude-input-text;
+                        page-mouse-pressed: root.mouse-pressed;
+                        add-clicked => { root.search_add_exclusion_clicked(); }
+                        remove-clicked(i) => { root.search_remove_exclusion_clicked(i); }
+                        reset-clicked => { root.search_reset_exclusions_clicked(); }
+                        pick-clicked => { root.search_pick_folder_clicked(); }
+                        focus-changed(has) => { root.text_focus_changed(has); }
                     }
 
                     // 4. 自动化与结果策略卡片

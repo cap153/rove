@@ -193,23 +193,24 @@ export component MainWindow inherits Window {
     in-out property <int> search-drives-count: 0;
     in-out property <string> search-last-scan-time: I18n.strings[58];
     in-out property <[SettingsDriveItem]> search-drives: [];
-    in-out property <[string]> search-builtin-exclusions: [];
     in-out property <[string]> search-custom-exclusions: [];
     in-out property <[string]> menu-hide-keywords: [];
     in-out property <string> menu-hide-input: "";
     in-out property <string> search-exclude-input: "";
+    in-out property <bool> search-mft-elevated: true;
     in-out property <bool> search-idle-enabled: true;
     in-out property <int> search-idle-minutes: 60;
     in-out property <int> search-max-results: 1000;
     callback search_rescan_clicked();
     callback search_drive_toggled(string, bool); // letter, enabled
     callback search_add_exclusion_clicked();
-    callback search_remove_exclusion_clicked(string); // path
+    callback search_remove_exclusion_clicked(int); // 合并列表里的下标
     callback search_pick_folder_clicked();
     callback search_reset_exclusions_clicked();
     callback menu_hide_add_clicked();
     callback menu_hide_remove_clicked(string);
     callback menu_hide_restore_clicked();
+    callback search_mft_toggled(bool);
     callback search_idle_toggled(bool);
     callback search_idle_minutes_changed(int);
     callback search_max_results_changed(int);
@@ -2188,7 +2189,6 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     search-drives-count: root.search-drives-count;
                     search-last-scan-time: root.search-last-scan-time;
                     search-drives: root.search-drives;
-                    search-builtin-exclusions: root.search-builtin-exclusions;
                     search-custom-exclusions: root.search-custom-exclusions;
                     exclude-input-text <=> root.search-exclude-input; // 核心修复：改为双向绑定
                     menu-hide-keywords: root.menu-hide-keywords;
@@ -2197,15 +2197,17 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     menu_hide_remove_clicked(k) => { root.menu_hide_remove_clicked(k); }
                     menu_hide_restore_clicked() => { root.menu_hide_restore_clicked(); }
                     text_focus_changed(v) => { root.settings-text-focus = v; }
+                    search-mft-elevated: root.search-mft-elevated;
                     search-idle-enabled: root.search-idle-enabled;
                     search-idle-minutes: root.search-idle-minutes;
                     search-max-results: root.search-max-results;
                     search_rescan_clicked() => { root.search_rescan_clicked(); }
                     search_drive_toggled(letter, indexed) => { root.search_drive_toggled(letter, indexed); }
                     search_add_exclusion_clicked() => { root.search_add_exclusion_clicked(); }
-                    search_remove_exclusion_clicked(path) => { root.search_remove_exclusion_clicked(path); }
+                    search_remove_exclusion_clicked(i) => { root.search_remove_exclusion_clicked(i); }
                     search_pick_folder_clicked() => { root.search_pick_folder_clicked(); }
                     search_reset_exclusions_clicked() => { root.search_reset_exclusions_clicked(); }
+                    search_mft_toggled(enabled) => { root.search_mft_toggled(enabled); }
                     search_idle_toggled(enabled) => { root.search_idle_toggled(enabled); }
                     search_idle_minutes_changed(mins) => { root.search_idle_minutes_changed(mins); }
                     search_max_results_changed(res) => { root.search_max_results_changed(res); }
@@ -2339,10 +2341,12 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
             }
         }
 
-        // ---- 状态栏（设置页不显示：计数对设置无意义）----
+        // ---- 状态栏 ----
+        // 设置页也留着：索引重建、提权被拒、任务进度这类反馈都只写在这一行，
+        // 设置页里藏起来等于「用户在设置页做的事，反馈永远看不到」。
         status-bar := Rectangle {
-            visible: !root.settings-open;
-            height: root.settings-open ? 0px : root.statusbar-h;
+            visible: true;
+            height: root.statusbar-h;
             background: Theme.bg-statusbar;
 
             Rectangle {
@@ -2361,8 +2365,11 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                 padding-left: 12px;
                 padding-right: 12px;
 
+                // 左段是「N 个项目（x 个文件夹，y 个文件）」：设置页里那是
+                // 后台标签页的计数，跟用户在设置页做的事没关系，留空位不显示
+                // （元素本身要留着，它撑开中间的空白，否则右侧文字会贴到左边）。
                 Text {
-                    text: root.status-left;
+                    text: root.settings-open ? "" : root.status-left;
                     color: Theme.text-secondary;
                     font-size: 11.5px;
                     vertical-alignment: center;

@@ -54,7 +54,7 @@ pub const ZH: &[&str] = &[
     "快捷键",
     "忽略与剪枝路径 (支持通配符)",
     "恢复",
-    "手动输入路径或通配符 (如 **/*.log)",
+    "输入路径、通配符或目录名 (如 **/*.log 或 my_program)",
     "执行路径",
     "搜索与索引",
     "搜索当前文件夹",
@@ -453,6 +453,12 @@ pub const ZH: &[&str] = &[
     "禁止操作自己",
     "整块磁盘、回收站条目和 Rove 自己不能加入暂存盘",
     "这些条目已经暂存过，或在其中某个文件夹里",
+    "建索引时读 NTFS 目录总表（MFT）",
+    "比逐层翻目录快得多；只在这一步申请权限，Rove 本身仍是普通权限，拖文件、右键菜单都不受影响",
+    "按目录名排除",
+    "这类目录（任意层级）整棵都不会进索引；名字不区分大小写",
+    "输入目录名（如 my_program），回车添加",
+    "索引重建完成：{} 项（未获管理员授权，本次为普通扫描）",
 ];
 
 pub const EN: &[&str] = &[
@@ -504,7 +510,7 @@ pub const EN: &[&str] = &[
     "Shortcuts",
     "Ignore & prune paths (wildcards supported)",
     "Restore",
-    "Enter a path or wildcard (e.g. **/*.log)",
+    "Path, wildcard or folder name (e.g. **/*.log, my_program)",
     "Executable",
     "Search & Indexing",
     "Search current folder",
@@ -896,6 +902,12 @@ pub const EN: &[&str] = &[
     "Rove can't operate on itself",
     "A whole drive, Recycle Bin items and Rove itself can't be added to the staging tray",
     "Those items are already staged, or inside one of the staged folders",
+    "Read the NTFS file table (MFT) when building the index",
+    "Much faster than walking folders; only this step asks for elevation, Rove itself stays unelevated, so drag-and-drop and context menus keep working",
+    "Skip by folder name",
+    "These folder names are skipped at any depth; matching is case-insensitive",
+    "Folder name (e.g. my_program), Enter to add",
+    "Index rebuilt: {} entries (no administrator approval, ordinary scan used)",
 ];
 
 /// 把设置里的语言选项解析成实际使用的字典。

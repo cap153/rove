@@ -161,8 +161,10 @@ fn reindex_if_active(force: bool) {
 
 /// 主轮询定期调用：合并窗口结束则真正触发重建。
 /// 重建本身是异步的（spawn_builder 另开线程），不会阻塞 UI。
-fn maybe_run_pending_reindex() {
-    let Some(slot) = REINDEX_DEADLINE.get() else { return };
+fn maybe_run_pending_reindex() -> bool {
+    let Some(slot) = REINDEX_DEADLINE.get() else {
+        return false;
+    };
     let due = match slot.lock() {
         Ok(mut g) => match *g {
             Some(deadline) if std::time::Instant::now() >= deadline => {
@@ -178,6 +180,9 @@ fn maybe_run_pending_reindex() {
         // 重新扫一遍；检索范围为空时它会直接跳过、保留既有缓存。
         crate::logln!("index: rebuild (debounced {REINDEX_DEBOUNCE_MS}ms)");
         crate::search::index::rebuild();
+        true
+    } else {
+        false
     }
 }
 
@@ -1691,6 +1696,15 @@ pub struct App {
     /// 状态栏那条「发现新版本…」的原文。点状态栏时拿它判断该跳关于页
     /// 还是复制文本：其它任务反馈一律复制，只有这一条是导航。
     update_notice: String,
+    /// 搜索页三个列表模型上一次下发的内容。
+    ///
+    /// `sync_settings` 会被很频繁地调用（切换子页、索引就绪、拨开关…）。每次都
+    /// `set_*(ModelRc::new(...))` 等于把模型整体换掉：卡片高度按条目数重算、布局
+    /// 重排。页面刚建出来那一帧被这么一撞，上面几张卡片就会排到视口外面（真机
+    /// 复现过：顶部「建 NTFS 目录总表」和「索引状态」两张卡不见了）。内容没变就
+    /// 不要动模型。
+    last_search_drives: std::cell::RefCell<Vec<String>>,
+    last_search_custom: std::cell::RefCell<Vec<String>>,
     /// actions.toml 驱动的右键动作（内置动作开关 + 自定义）。
     actions: Vec<crate::ops::actions::ActionEntry>,
     /// 缩略图 LRU 缓存（Key 包含 mtime/size，防止旧图）。
@@ -2026,6 +2040,8 @@ impl App {
             list_geom: (-1.0, 0, -1.0, false, -1.0, -1.0, 0, -1.0),
             update_items: Vec::new(),
             update_notice: String::new(),
+            last_search_drives: std::cell::RefCell::new(Vec::new()),
+            last_search_custom: std::cell::RefCell::new(Vec::new()),
             menu_depth: 0,
             recording_shortcut: None,
             path_probe_tx,
@@ -6165,6 +6181,22 @@ pub(crate) fn on_index_ready() {
         app.sync_status();
         // 设置页「重新扫描驱动器」留下的「正在重新扫描…」在此换成完成信息。
         app.finish_index_rescan();
+        // 不是「重新扫描」触发的建库（首次全盘搜索 / 空闲重扫）：状态栏空着时
+        // 也要把「提权被拒」补一句，否则用户只看到「索引挺慢」。
+        // 先取走：留着的话下一轮重建会被误认成本轮的说明。
+        let build_note = crate::search::index::take_build_note();
+        if build_note == crate::search::index::NOTE_ELEVATION_DECLINED
+            && app.ui.get_status_job().is_empty()
+        {
+            let count = crate::search::index::try_shared()
+                .and_then(|i| i.try_read().ok().map(|g| g.len()))
+                .unwrap_or(0)
+                .to_string();
+            app.set_status_job(app.trf(
+                "索引重建完成：{} 项（未获管理员授权，本次为普通扫描）",
+                &[count],
+            ));
+        }
         // 设置页「搜索与索引」正在前台：立即刷新看板，无需等下一次轮询。
         let on_search_settings = app.state.settings_open
             && app.state.settings_subpage == crate::state::SettingsSubpage::SearchAndIndex;
@@ -7103,9 +7135,16 @@ impl App {
     /// 只在状态栏仍然挂着那句提示时才覆盖：扫描期间用户可能已做过别的操作，
     /// 那些结果比这条通知更该留在右下角。
     fn finish_index_rescan(&mut self) {
-        if !std::mem::take(&mut self.index_rescan_status) {
+        if !self.index_rescan_status {
             return;
         }
+        // 还在扫：`rebuild()` 已经把映射拆了、计数是 0，这时候替换文案会写成
+        // 「索引重建完成：0 项」，然后再也不会更新（标志被消费掉了）。
+        // 等真正扫完那一拍（`on_index_ready` 会再进来一次）再说。
+        if crate::search::index::is_building() {
+            return;
+        }
+        self.index_rescan_status = false;
         let scanning = self.tr("正在重新扫描驱动器并构建索引...");
         if self.ui.get_status_job() != scanning {
             return;
@@ -7113,8 +7152,17 @@ impl App {
         let count = crate::search::index::try_shared()
             .and_then(|i| i.try_read().ok().map(|g| g.len()))
             .unwrap_or(0);
-        logln!("index: manual rescan finished, {count} entries");
-        self.set_status_job(self.trf("索引重建完成：{} 项", &[count.to_string()]));
+        let note = crate::search::index::take_build_note();
+        logln!("index: manual rescan finished, {count} entries (note={note})");
+        if note == crate::search::index::NOTE_ELEVATION_DECLINED {
+            // 提权被拒：这轮是普通权限扫的，用户会奇怪「开关开着怎么还这么慢」。
+            self.set_status_job(self.trf(
+                "索引重建完成：{} 项（未获管理员授权，本次为普通扫描）",
+                &[count.to_string()],
+            ));
+        } else {
+            self.set_status_job(self.trf("索引重建完成：{} 项", &[count.to_string()]));
+        }
     }
 
     fn sync_status(&self) {
@@ -13555,36 +13603,36 @@ impl App {
         }
         SEARCH_NO_DRIVES.store(enabled_count == 0, std::sync::atomic::Ordering::Relaxed);
         self.ui.set_search_drives_count(enabled_count);
-        self.ui.set_search_drives(ModelRc::new(VecModel::from(drive_items)));
+        let drive_sig: Vec<String> = drive_items
+            .iter()
+            .map(|d| format!("{}|{}|{}", d.letter, d.indexed, d.is_ssd))
+            .collect();
+        if *self.last_search_drives.borrow() != drive_sig {
+            *self.last_search_drives.borrow_mut() = drive_sig;
+            self.ui
+                .set_search_drives(ModelRc::new(VecModel::from(drive_items)));
+        }
 
-        // 内置系统忽略目录（与索引器的 NOISE_DIR_NAMES 保持一致）。
-        let builtin: Vec<SharedString> = vec![
-            "Windows".into(),
-            "Program Files".into(),
-            "AppData".into(),
-            "$Recycle.Bin".into(),
-            "System Volume Information".into(),
-            "node_modules".into(),
-            "target".into(),
-            "my_program".into(),
-            // 点开头目录不是逐个列举，而是「一律忽略」这条规则：用 `.*` 表示，
-            // 免得列表看起来像个需要用户自己维护的名单。
-            ".*".into(),
-        ];
-        self.ui
-            .set_search_builtin_exclusions(ModelRc::new(VecModel::from(builtin)));
-
-        // 用户自定义忽略目录。
+        // 排除列表：先是用户自定义的路径 / 通配符，后面是目录名（默认是系统 /
+        // 缓存 / 软件目录）。两者在同一张卡片里，点一下都能删掉，所以界面上是
+        // 一条列表；删除按条目落在哪一段来分流。
         let custom: Vec<SharedString> = self
             .config
             .search_excluded_paths
             .iter()
-            .map(|p| p.clone().into())
+            .chain(self.config.search_excluded_dir_names.iter())
+            .map(|p| p.as_str().into())
             .collect();
-        self.ui
-            .set_search_custom_exclusions(ModelRc::new(VecModel::from(custom)));
+        let custom_sig: Vec<String> = custom.iter().map(|s| s.to_string()).collect();
+        if *self.last_search_custom.borrow() != custom_sig {
+            *self.last_search_custom.borrow_mut() = custom_sig;
+            self.ui
+                .set_search_custom_exclusions(ModelRc::new(VecModel::from(custom)));
+        }
 
         // 自动化策略。
+        self.ui
+            .set_search_mft_elevated(self.config.search_mft_elevated);
         self.ui
             .set_search_idle_enabled(self.config.search_idle_rescan_minutes > 0);
         self.ui.set_search_idle_minutes(if self.config.search_idle_rescan_minutes > 0 {
@@ -20202,7 +20250,21 @@ fn setup_timers(app: &Rc<RefCell<App>>) {
     };
 
     // 合并窗口到点则触发索引重建（设置页连续改多项只重建一次）。
-    maybe_run_pending_reindex();
+    // 触发了就先把话写进状态栏：设置页里改开关 / 改排除也会重建，用户得看得见
+    // 进度（完成时由 `finish_index_rescan` 换成结果）。
+    if maybe_run_pending_reindex() {
+        if let Some(app) = SESSION.with(|slot| slot.borrow().clone()) {
+            if let Ok(mut app) = app.try_borrow_mut() {
+                // 真的起了线程才挂这句话：检索范围为空（或建库当场失败）时
+                // 不会有任何「完成」回调，挂了就是永远停在「正在重新扫描」。
+                if crate::search::index::is_building() {
+                    app.index_rescan_status = true;
+                    let msg = app.tr("正在重新扫描驱动器并构建索引...");
+                    app.set_status_job(msg);
+                }
+            }
+        }
+    }
     if let Some(app) = SESSION.with(|slot| slot.borrow().clone()) {
         if let Ok(mut app) = app.try_borrow_mut() {
             app.run_pending_global_search();
@@ -22443,10 +22505,15 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
             let Some(app) = app.upgrade() else { return };
             crate::search::index::rebuild();
             let Ok(mut app) = app.try_borrow_mut() else { return; };
-            // 登记一次：扫完由 finish_index_rescan 把这句话换成完成信息。
-            app.index_rescan_status = true;
             app.sync_settings();
-            app.set_status_job(app.tr("正在重新扫描驱动器并构建索引..."));
+            if crate::search::index::is_building() {
+                // 登记一次：扫完由 finish_index_rescan 把这句话换成完成信息。
+                app.index_rescan_status = true;
+                app.set_status_job(app.tr("正在重新扫描驱动器并构建索引..."));
+            } else {
+                // 没有盘在检索范围内：不会有人来收尾，直接说结果。
+                app.set_status_job(app.tr("未选择任何磁盘（索引为空）"));
+            }
         });
     }
     {
@@ -22492,18 +22559,41 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         upgrade().on_search_add_exclusion_clicked(move || {
             let Some(app) = app.upgrade() else { return };
             let Ok(mut app) = app.try_borrow_mut() else { return; };
-            let text = app.ui.get_search_exclude_input().trim().to_string();
-
-            if text.is_empty() {
+            let raw = app.ui.get_search_exclude_input().trim().to_string();
+            if raw.is_empty() {
                 return;
             }
-
-            if !app.config.search_excluded_paths.contains(&text) {
-                // 头插：新加的排在最左侧
-                app.config.search_excluded_paths.insert(0, text);
-                app.config.save();
-                reindex_if_active(false);
-                app.sync_settings();
+            // 一条输入框收两种规则，按样子分流：带分隔符或通配符的是路径规则，
+            // 只写一个名字（如 my_program）的是「任意层级的同名目录」。
+            // 去掉尾部斜杠再判断：`my_program\` 显然是想排除那个目录名，
+            // 不能因为多敲了一个反斜杠就变成一条匹配不上任何绝对路径的死规则。
+            let core = raw.trim_end_matches(['\\', '/']);
+            let likes_path =
+                core.contains(['\\', '/', '*', '?']) || core.ends_with(':');
+            if likes_path {
+                let text = core.to_string();
+                let text = if text.is_empty() { raw.clone() } else { text };
+                if !app.config.search_excluded_paths.contains(&text) {
+                    // 头插：新加的排在最左侧
+                    app.config.search_excluded_paths.insert(0, text);
+                    app.config.save();
+                    reindex_if_active(false);
+                    app.sync_settings();
+                }
+            } else {
+                let name = raw.to_lowercase();
+                if !app
+                    .config
+                    .search_excluded_dir_names
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(&name))
+                {
+                    // 目录名排在后半段的最前面
+                    app.config.search_excluded_dir_names.insert(0, name);
+                    app.config.save();
+                    reindex_if_active(false);
+                    app.sync_settings();
+                }
             }
             // 添加后清空输入框。
             app.ui.set_search_exclude_input(SharedString::default());
@@ -22514,9 +22604,13 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         upgrade().on_search_reset_exclusions_clicked(move || {
             let Some(app) = app.upgrade() else { return };
             let Ok(mut app) = app.try_borrow_mut() else { return; };
-            // 一键清空自定义规则（恢复至仅有硬保护内置项的状态）。
-            if !app.config.search_excluded_paths.is_empty() {
+            // 一键恢复默认：自定义路径规则清空，目录名回到内置那几项。
+            let defaults = crate::search::index::default_excluded_dir_names();
+            if !app.config.search_excluded_paths.is_empty()
+                || app.config.search_excluded_dir_names != defaults
+            {
                 app.config.search_excluded_paths.clear();
+                app.config.search_excluded_dir_names = defaults;
                 app.config.save();
                 reindex_if_active(false);
                 app.sync_settings();
@@ -22525,14 +22619,29 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
     }
     {
         let app = Rc::downgrade(app);
-        upgrade().on_search_remove_exclusion_clicked(move |path| {
+        upgrade().on_search_remove_exclusion_clicked(move |idx| {
             let Some(app) = app.upgrade() else { return };
             let Ok(mut app) = app.try_borrow_mut() else { return; };
-            let p_str = path.to_string();
-            app.config.search_excluded_paths.retain(|p| p != &p_str);
-            app.config.save();
-            reindex_if_active(false);
-            app.sync_settings();
+            // 列表前半段是自定义路径，后半段是目录名，按下标决定删哪一边。
+            let idx = idx.max(0) as usize;
+            let paths_len = app.config.search_excluded_paths.len();
+            let removed = if idx < paths_len {
+                app.config.search_excluded_paths.remove(idx);
+                true
+            } else {
+                let ni = idx - paths_len;
+                if ni < app.config.search_excluded_dir_names.len() {
+                    app.config.search_excluded_dir_names.remove(ni);
+                    true
+                } else {
+                    false
+                }
+            };
+            if removed {
+                app.config.save();
+                reindex_if_active(false);
+                app.sync_settings();
+            }
         });
     }
     {
@@ -22580,6 +22689,27 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
                 app.config.save();
                 app.sync_settings();
             }
+        });
+    }
+    {
+        let app = Rc::downgrade(app);
+        upgrade().on_search_mft_toggled(move |enabled| {
+            let Some(app) = app.upgrade() else { return };
+            let Ok(mut app) = app.try_borrow_mut() else { return; };
+            let was = app.config.search_mft_elevated;
+            app.config.search_mft_elevated = enabled;
+            app.config.save();
+            if enabled {
+                // 重新勾上就允许再问一次（本次运行里之前被拒过的话）。
+                crate::search::elevated::allow_again();
+                // 打开 = 「我要用这条路建库」的明确意图：直接重建。
+                // 反复拨动不会连着扫好几遍：`reindex_if_active` 只是个防抖
+                // 截止时间，窗口内再点一次只是把时间往后推。
+                if !was {
+                    reindex_if_active(true);
+                }
+            }
+            app.sync_settings();
         });
     }
     {
@@ -25713,6 +25843,29 @@ pub fn run() {
     #[cfg(windows)]
     if std::env::args().any(|a| a == "--menu-host") {
         crate::sys::menu::run_host_child();
+    }
+
+    // 提权建索引子进程：只读磁盘目录总表、只写一个文件，写完就退出。
+    //
+    // 同样必须在**任何**初始化之前分叉：它由主进程用 `runas` 拉起（用户会
+    // 看到一次 UAC），如果照常走下去就会去抢单实例管道、起托盘、建事件循环。
+    #[cfg(windows)]
+    if let Some(at) = std::env::args().position(|a| a == "--mft-index-build") {
+        let target = std::env::args().nth(at + 1).unwrap_or_default();
+        // 父进程把自己那份配置的路径一并交过来（见 `Config::set_path_override`）。
+        if let Some(ci) = std::env::args().position(|a| a == "--config") {
+            if let Some(path) = std::env::args().nth(ci + 1) {
+                crate::logln!("mft-child: using config {path}");
+                crate::config::Config::set_path_override(std::path::PathBuf::from(path));
+            }
+        }
+        let code = if target.is_empty() {
+            log_write("!! mft-child: no output path given");
+            2
+        } else {
+            crate::search::index::build_headless(std::path::Path::new(&target))
+        };
+        std::process::exit(code);
     }
 
     // 守护模式启动：拉起 Windows 文件对话框监听器（非 Windows 平台为空实现）。

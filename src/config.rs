@@ -181,10 +181,20 @@ pub struct Config {
     pub search_excluded_drives: Vec<String>,
     /// 用户自定义排除的路径/通配符列表（如 `**/*.log`, `C:/Cache`）。
     pub search_excluded_paths: Vec<String>,
+    /// 建索引时按**目录名**跳过（任意层级、大小写不敏感）。
+    ///
+    /// 默认填的是系统 / 缓存 / 软件安装目录。用户把资料放在这类名字的目录里
+    /// （比如自己建了个 `my_program` 存软件，顺手也存了别的东西），整棵子树就
+    /// 一条都搜不到 —— 所以这份名单必须是可编辑的，不能写死在代码里。
+    pub search_excluded_dir_names: Vec<String>,
     /// 要隐藏的系统右键菜单项关键词（包含即隐藏；`!` 开头表示精确匹配）。
     pub context_menu_hide: Vec<String>,
     /// 空闲重新索引间隔（分钟，0 表示关闭）。
     pub search_idle_rescan_minutes: u32,
+    /// 建索引时是否允许弹一次 UAC、让短暂的管理员子进程去读磁盘目录总表。
+    /// 默认开启：这是把十分钟的扫描压到十几秒的唯一办法，而主程序本身
+    /// **始终**是普通权限（拖放、右键菜单不受影响）。
+    pub search_mft_elevated: bool,
     /// 搜索最大展示结果数。
     pub search_max_results: usize,
     /// 是否首次启动（用于触发 SSD 检测与初始自动化配置）。
@@ -439,8 +449,10 @@ impl Default for Config {
             shortcuts: std::collections::HashMap::new(),
             search_excluded_drives: Vec::new(),
             search_excluded_paths: Vec::new(),
+            search_excluded_dir_names: crate::search::index::default_excluded_dir_names(),
             context_menu_hide: default_context_menu_hide(),
             search_idle_rescan_minutes: 60,
+            search_mft_elevated: true,
             search_max_results: 1000,
             is_first_run: true,
             network_locations: Vec::new(),
@@ -490,10 +502,26 @@ pub fn network_label_from_path(path: &str) -> String {
         .to_string()
 }
 
+/// 见 [`Config::set_path_override`]：只在「被父进程指定」时才有值。
+static PATH_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 impl Config {
     pub fn config_path() -> Option<PathBuf> {
+        if let Some(path) = PATH_OVERRIDE.get() {
+            return Some(path.clone());
+        }
         let appdata = std::env::var_os("APPDATA").map(PathBuf::from)?;
         Some(appdata.join("Rove").join("config.json"))
+    }
+
+    /// 指定这一进程该读哪份配置，覆盖按 `APPDATA` 推出来的位置。
+    ///
+    /// 提权子进程用得上：`runas` 拉起的那一份**不保证**继承父进程的环境变量，
+    /// 拿到的 `APPDATA` 可能属于别的账户，于是它读到的是另一份（或干脆不存在
+    /// 的）配置 —— 用户排除掉的盘、排除掉的目录名就全都失效了。所以父进程把
+    /// 自己的配置路径当参数交给它。
+    pub fn set_path_override(path: PathBuf) {
+        let _ = PATH_OVERRIDE.set(path);
     }
 
     pub fn load() -> Self {
@@ -729,6 +757,15 @@ impl Config {
                 .iter()
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect();
+        }
+        if let Some(arr) = json.get("search_excluded_dir_names").and_then(|v| v.as_array()) {
+            config.search_excluded_dir_names = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+        }
+        if let Some(v) = json.get("search_mft_elevated").and_then(|v| v.as_bool()) {
+            config.search_mft_elevated = v;
         }
         if let Some(m) = json.get("search_idle_rescan_minutes").and_then(|v| v.as_u64()) {
             config.search_idle_rescan_minutes = m as u32;
@@ -966,8 +1003,10 @@ impl Config {
             "shortcuts": self.shortcuts,
             "search_excluded_drives": self.search_excluded_drives,
             "search_excluded_paths": self.search_excluded_paths,
+            "search_excluded_dir_names": self.search_excluded_dir_names,
             "context_menu_hide": self.context_menu_hide,
             "search_idle_rescan_minutes": self.search_idle_rescan_minutes,
+            "search_mft_elevated": self.search_mft_elevated,
             "search_max_results": self.search_max_results,
             "is_first_run": self.is_first_run,
             "network_locations": self

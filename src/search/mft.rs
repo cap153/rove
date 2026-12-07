@@ -20,61 +20,60 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::sync::atomic::Ordering;
 
-use super::index::SharedIndex;
 #[cfg(windows)]
-use super::index::{is_skipped, IndexEntry, MAX_ENTRIES};
+use super::index::{DirNames, REC_ROOT};
+#[cfg(windows)]
+use super::index_builder::Builder;
 #[cfg(windows)]
 use super::pinyin_fields;
 #[cfg(windows)]
 use crate::logln;
 
-/// 尝试用 USN/MFT 构建全盘索引；成功索引到条目返回 `Some(条目数)`，
-/// 失败（无权限 / 非 NTFS）返回 `None`（回退 walker）。
+/// 尽可能用目录总表建索引，返回**这条路没覆盖到的盘**。
 ///
-/// `exclusions` 为用户自定义排除路径（已小写、无尾部分隔符），解析出
-/// 绝对路径后整棵子树剪枝。
+/// 每块盘单独判定：NTFS 且能打开卷 → 用目录总表；**非 NTFS / 没有权限 /
+/// 打不开** → 放进返回的列表，由调用方用逐层遍历补上。所以混合盘的机器
+/// （NTFS + exFAT / ReFS）不会因为一块盘走不通就整盘漏掉。
+///
+/// `filter` 为用户自定义的排除路径/通配符。
 #[cfg(windows)]
 pub fn build_via_mft(
-    idx: &SharedIndex,
+    builder: &mut Builder,
     stop: &AtomicBool,
     filter: &super::filter::IndexFilter,
-) -> Option<usize> {
-    let mut total = 0usize;
-    let mut any_drive = false;
+    names: &DirNames,
+) -> Vec<PathBuf> {
+    let mut uncovered: Vec<PathBuf> = Vec::new();
     for drive in super::index::list_roots() {
-        if stop.load(Ordering::Relaxed) || total >= MAX_ENTRIES {
+        if stop.load(Ordering::Relaxed) || builder.errored() {
             break;
         }
-        if let Some(n) = scan_drive_mft(&drive, idx, stop, total, filter) {
-            any_drive = true;
-            total += n;
+        if scan_drive_mft(&drive, builder, stop, filter, names).is_none() {
+            uncovered.push(drive);
         }
     }
-    if any_drive {
-        Some(total)
-    } else {
-        None
-    }
+    uncovered
 }
 
-/// 非 Windows 平台无 MFT，直接回退 walker。
+/// 非 Windows 平台无 MFT：所有盘都算「没覆盖」，由调用方逐层遍历。
 #[cfg(not(windows))]
 pub fn build_via_mft(
-    _idx: &SharedIndex,
+    _builder: &mut Builder,
     _stop: &AtomicBool,
     _filter: &super::filter::IndexFilter,
-) -> Option<usize> {
-    None
+    _names: &DirNames,
+) -> Vec<PathBuf> {
+    super::index::list_roots()
 }
 
 /// 解析单个盘的 MFT/USN 并写入索引；该盘不可用时返回 `None`。
 #[cfg(windows)]
 fn scan_drive_mft(
     drive: &Path,
-    idx: &SharedIndex,
+    builder: &mut Builder,
     stop: &AtomicBool,
-    start_total: usize,
     filter: &super::filter::IndexFilter,
+    names: &DirNames,
 ) -> Option<usize> {
     let letter = drive
         .to_string_lossy()
@@ -107,6 +106,10 @@ fn scan_drive_mft(
     // 父目录必先于子孙出现，因此记下一次就能让整棵子树后续零成本剪枝。
     // 这是 C 盘耗时的大头：WinSxS/System32 等近百万文件根本不该走到路径解析。
     let mut noise_fids: HashSet<u64> = HashSet::new();
+    // 已入索引的目录 fid → 记录下标。条目几百字节的东西一概不留，这里只有
+    // 「目录 8 字节 + 下标 4 字节」，几十万个目录也就几 MB。
+    let mut dir_ids: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    let vol = drive_char.to_ascii_uppercase() as u8;
     let mut count = 0usize;
     // 统计漏斗：内核吐出多少条、被哪一步丢掉多少。
     // 索引「条目少得不正常」时，只有这三组数字能区分「枚举本身就没吐出来」
@@ -115,11 +118,12 @@ fn scan_drive_mft(
     let mut drop_noise = 0usize;
     let mut drop_filter = 0usize;
     let mut drop_meta = 0usize;
+    let mut drop_orphan = 0usize;
     let mut resolve_fail = 0usize;
 
     // 2. 流式遍历内核吐出的 MFT 记录（内部按 64KB 缓冲批量读取）。
     for entry_res in mft.iter() {
-        if stop.load(Ordering::Relaxed) || start_total + count >= MAX_ENTRIES {
+        if stop.load(Ordering::Relaxed) || builder.errored() {
             break;
         }
         let entry = match entry_res {
@@ -155,7 +159,7 @@ fn scan_drive_mft(
         let is_dir = entry.is_dir();
         // 剪枝前置（二）：目录名命中噪音表 → 记下 fid 后跳过，
         // 其整棵子树都会被上面（一）拦下，无需再解析任何一个子孙。
-        if is_dir && is_skipped(&file_name) {
+        if is_dir && names.matches(&file_name) {
             noise_fids.insert(entry.fid);
             drop_noise += 1;
             continue;
@@ -184,14 +188,29 @@ fn scan_drive_mft(
             continue;
         }
 
+        // 父目录不在已收录集合里 = 父链断了：父目录的记录已被删除 / 记录号被
+        // 回收，它的子项还留在 MFT 里。这时按 fid 传播的剪枝**看不见祖先**，
+        // 整棵子树会以「孤儿」身份进索引（真机上光 `C:\Windows\...\LCU`
+        // 就漏进 38 万条，占整个索引的 86%）。只能拿解析出的路径逐段过名单。
+        let parent = dir_ids.get(&entry.parent_fid).copied().unwrap_or(REC_ROOT);
+        if parent == REC_ROOT && path_has_skipped_segment(&path, names) {
+            if is_dir {
+                noise_fids.insert(entry.fid);
+            }
+            drop_orphan += 1;
+            continue;
+        }
+
         let fields = pinyin_fields(&file_name);
-        if let Ok(mut w) = idx.write() {
-            w.entries.push(IndexEntry {
-                path,
-                name: file_name.into_owned(),
-                fields,
-                is_dir,
-            });
+        // 父目录已经在索引里就只存名字；否则（被剪掉 / 没解析出父目录）
+        // 整条存完整路径 —— 与旧的「先攒后压」做法等价。
+        let id = if parent == REC_ROOT {
+            builder.push(parent, &path.to_string_lossy(), &fields, is_dir, vol)
+        } else {
+            builder.push(parent, &file_name, &fields, is_dir, vol)
+        };
+        if is_dir {
+            dir_ids.insert(entry.fid, id);
         }
         count += 1;
     }
@@ -199,37 +218,82 @@ fn scan_drive_mft(
     // level 1：建索引是低频、用户可感知的事件，且这几行是「条目为什么这么少」
     // 的唯一现场证据（不依赖 ROVE_LOG）。
     logln!(
-        "mft: {letter}: kept={count} seen={seen} in {:.1}s drop(noise={drop_noise} filter={drop_filter} meta={drop_meta}) resolve_fail={resolve_fail} stop={}",
+        "mft: {letter}: kept={count} seen={seen} in {:.1}s drop(noise={drop_noise} orphan={drop_orphan} filter={drop_filter} meta={drop_meta}) resolve_fail={resolve_fail} stop={}",
         t0.elapsed().as_secs_f64(),
         stop.load(Ordering::Relaxed)
     );
     if count == 0 {
-        logln!("mft: {letter}: 0 usable entries -> treated as unavailable");
+        // 一条都收不到 = 这盘用不了这条路（非 NTFS / 刚格式化 / 权限不足），
+        // 交给调用方用逐层遍历补上 —— **不能**因此就把整盘丢下不管。
+        logln!("mft: {letter}: 0 usable entries -> falls back to the folder walk");
         None
     } else {
         Some(count)
     }
 }
 
+/// 路径里有没有任何一段命中目录名名单（父链断掉时的兜底判定）。
+#[cfg(windows)]
+fn path_has_skipped_segment(path: &Path, names: &DirNames) -> bool {
+    path.components().any(|c| match c {
+        std::path::Component::Normal(part) => part
+            .to_str()
+            .map(|s| names.matches(s))
+            .unwrap_or(false),
+        _ => false,
+    })
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
+    /// 父链断掉时（父目录记录已被删除/回收），只能按路径段兜底：
+    /// 只要任何一层命中名单就整棵剪掉。
+    #[test]
+    fn skipped_segment_anywhere_in_the_path() {
+        let names = DirNames::from_names(super::super::index::DEFAULT_EXCLUDED_DIR_NAMES);
+        assert!(path_has_skipped_segment(
+            Path::new(r"C:\Windows\servicing\LCU\Package_for_RollupFix~x\abc.dll"),
+            &names
+        ));
+        assert!(path_has_skipped_segment(
+            Path::new(r"C:\Users\me\AppData\Local\Temp\a.bin"),
+            &names
+        ));
+        assert!(path_has_skipped_segment(
+            Path::new(r"D:\my_program\tool\a.exe"),
+            &names
+        ));
+        assert!(!path_has_skipped_segment(
+            Path::new(r"D:\Video\麻豆\a.mp4"),
+            &names
+        ));
+        assert!(!path_has_skipped_segment(Path::new(r"D:\MyWindows\a.iso"), &names));
+    }
+
     #[test]
     fn noise_paths_are_filtered() {
-        // 内置系统/缓存目录通配符对 Windows 核心系统目录（任意盘符、任意大小写）生效。
-        let f = super::super::filter::IndexFilter::new(&[]);
-        assert!(f.is_skipped_dir(Path::new(r"C:\Windows\System32\drivers\etc\hosts")));
-        assert!(f.is_skipped_dir(Path::new(r"c:\windows\winsxs\amd64_x.dll")));
-        assert!(f.is_skipped_dir(Path::new(r"D:\$Recycle.Bin\S-1-5-21\desktop.ini")));
-        assert!(f.is_skipped_dir(Path::new(r"C:\System Volume Information\tracking.log")));
-        assert!(f.is_skipped_dir(Path::new(r"C:\Users\me\AppData\Local\Temp\scratch.tmp")));
-        assert!(f.is_skipped_dir(Path::new(r"C:\Program Files\Git\cmd\git.exe")));
+        // 系统/缓存目录按名字跳过（名单用户可改，默认里有这几项）。
+        let names = DirNames::from_names(super::super::index::DEFAULT_EXCLUDED_DIR_NAMES);
+        for n in [
+            "Windows",
+            "WINDOWS",
+            "winsxs",
+            "AppData",
+            "Program Files",
+            "$Recycle.Bin",
+            "System Volume Information",
+        ] {
+            let want = !matches!(n, "winsxs");
+            assert_eq!(names.matches(n), want, "{n} 判定不符预期");
+        }
         // 用户数据不应被误伤。
-        assert!(!f.is_skipped_dir(Path::new(r"D:\Projects\rove\src\main.rs")));
-        assert!(!f.is_skipped_dir(Path::new(r"D:\文档\报告.docx")));
-        assert!(!f.is_skipped_dir(Path::new(r"D:\MyWindows\backup.iso")));
+        assert!(!names.matches("Projects"));
+        assert!(!names.matches("MyWindows"));
+        assert!(!names.matches("文档"));
         // 默认垃圾后缀：.log/.tmp 等文件被 is_skipped_file 拦截。
+        let f = super::super::filter::IndexFilter::new(&[]);
         assert!(f.is_skipped_file(Path::new(r"C:\Users\me\AppData\Local\Temp\scratch.tmp")));
         assert!(!f.is_skipped_file(Path::new(r"D:\Projects\rove\src\main.rs")));
         // 用户自定义排除路径：整棵子树剪枝，且按分隔符对齐（

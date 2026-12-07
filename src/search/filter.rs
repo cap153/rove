@@ -14,28 +14,16 @@ const NOISE_FILE_EXTS: &[&str] = &[
     "log", "tmp", "temp", "bak", "dmp", "cache", "swp", "swo", "part", "crdownload",
 ];
 
-/// 内置系统/缓存目录的剪枝通配符（任意盘符、任意大小写、任意层级）。
-///
-/// 旧版 MFT 的 `path_is_noise` 用 `\windows\` 这类子串匹配覆盖整棵子树；这里
-/// 等价地表达为 `{?}:/**/<dir>/**`，让 GlobSet 一次性判定。顺序与旧版注释对应：
-/// `\program files\` 已覆盖 `(x86)`/`ARM64` 等变体，故只列主名。
-const NOISE_DIR_GLOBS: &[&str] = &[
-    "{?}:/**/windows/**",
-    "{?}:/**/$recycle.bin/**",
-    "{?}:/**/system volume information/**",
-    "{?}:/**/appdata/**",
-    "{?}:/**/program files/**",
-    "{?}:/**/node_modules/**",
-    "{?}:/**/.git/**",
-    "{?}:/**/target/**",
-];
-
 pub struct IndexFilter {
     globset: GlobSet,
 }
 
 impl IndexFilter {
-    /// 构造过滤器：编译内置系统/缓存目录通配符 + 用户自定义规则。
+    /// 构造过滤器：只编译用户自定义规则。
+    ///
+    /// 「按目录名跳过」那套（Windows / AppData / node_modules…）不在通配符里了：
+    /// 它改成用户可编辑的名单（见 `index::DirNames`），按名字比较，比在每个
+    /// 路径上跑一次 GlobSet 便宜得多。
     ///
     /// 用户规则若不含通配符（`*`/`?`），默认当作目录前缀并自动追加 `/**`
     /// 以匹配整棵子树（与旧版「子树剪枝」语义一致）；含通配符则原样使用。
@@ -43,12 +31,6 @@ impl IndexFilter {
         // Windows 路径大小写不敏感，且旧版剪枝统一做了 to_lowercase；这里把所有
         // 通配符编译为大小写不敏感，保证 `C:/Windows` 与 `c:/windows` 同等拦截。
         let mut builder = GlobSetBuilder::new();
-
-        for pat in NOISE_DIR_GLOBS {
-            if let Ok(glob) = GlobBuilder::new(pat).case_insensitive(true).build() {
-                builder.add(glob);
-            }
-        }
 
         for pat in user_patterns {
             let p = pat.trim().replace('\\', "/");
@@ -77,7 +59,7 @@ impl IndexFilter {
         Self { globset }
     }
 
-    /// 针对目录的拦截判定（内置系统/缓存目录 + 用户自定义）。
+    /// 针对目录的拦截判定（只看用户自定义的路径/通配符规则）。
     pub fn is_skipped_dir(&self, path: &Path) -> bool {
         let p = path.to_string_lossy().replace('\\', "/");
         self.globset.is_match(&p)
