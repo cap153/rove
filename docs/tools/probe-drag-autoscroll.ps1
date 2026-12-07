@@ -328,6 +328,14 @@ foreach ($i in 40..399) {
 Start-Rove
 Reset-View
 $bRight = Count-Scroll 'files' 'right'
+# Horizontal scroll position as the UI reported it (`column-window-changed`). Used to
+# assert the *distance* travelled, not just how many steps were taken.
+function Last-ScrollX {
+  $v = @(Get-Content $logPath -Encoding UTF8 -ErrorAction SilentlyContinue |
+    Where-Object { $_ -match '\[scrollx\] event pane=0 x=([-0-9.]+)' } |
+    ForEach-Object { [double]$matches[1] })
+  if ($v.Count -eq 0) { return 0.0 } else { return $v[-1] }
+}
 # In columns view the row under a press depends on the column layout: try a few source
 # points and keep whatever actually starts a drag (a miss only selects something).
 # The wobble is vertical here, at mid-column height so it never enters the top/bottom
@@ -353,6 +361,9 @@ foreach ($src in @(250, 300, 360)) {
     P 880 340
     Start-Sleep -Milliseconds 300
     if ((Count-Scroll 'files' 'right') -gt $bRight) { $started = $true }
+    # Baseline right before the wobble: an earlier attempt may have scrolled for a
+    # moment (a press that missed still selects), and that distance is not ours to count.
+    $script:xBefore = Last-ScrollX
     WobbleY 880 340 60
     P 880 340
     Up
@@ -360,7 +371,14 @@ foreach ($src in @(250, 300, 360)) {
   }
 }
 $dRight = (Count-Scroll 'files' 'right') - $bRight
-Check 'columns view keeps scrolling right while the pointer wobbles' ($dRight -ge 15) ("$dRight log line(s) of files right")
+# Step *count* is only a smoke test now: one step can cover several old steps' worth of
+# distance (the step is sized by elapsed time), so the pixel check below is the real one.
+Check 'columns view keeps scrolling right while the pointer wobbles' ($dRight -ge 6) ("$dRight log line(s) of files right")
+# Distance, not step count: the step is sized by elapsed time (a slow frame moves
+# further), so only the pixels tell you whether the horizontal scroll is actually fast
+# enough to feel like the vertical one.
+$dPx = (Last-ScrollX) - $script:xBefore
+Check 'the sideways scroll really travels' ($dPx -ge 250) ("{0:N0}px of horizontal scroll" -f $dPx)
 Stop-Rove
 
 # -------------------------------------------- run 3: jittery hand (details view)

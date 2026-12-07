@@ -144,6 +144,12 @@ debug = 0
 # Windows GUI exe 不靠符号表运行，panic 的 `文件:行:列` 也不受影响。
 strip = "symbols"
 
+# 调试构建里把**依赖**编成优化过的（自己这半边仍然不做优化，编译还是快）。
+# 界面的大头在界面框架自己的代码里：不优化时一帧要多花十倍时间 —— 多列视图
+# 一屏要画一百多个格子，未优化时实测每秒只能推进两格，滚起来一格一卡。
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 opt-level = "z"
 lto = "fat"

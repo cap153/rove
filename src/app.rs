@@ -1065,8 +1065,6 @@ const COL_TEXT_PAD: f32 = 8.0;
 /// 一个左右各内缩 4px 的容器里，所以 = 4 + 26 + 4 = 34。Rust 切高亮分段、
 /// 判截断都必须用这一份预算，否则会比真正画得下的宽度多算 8px。
 const COL_NAME_LEFT: f32 = 34.0;
-/// 虚拟化时左右各多渲染的像素，避免快速横向拖动时看到空白列。
-const COL_OVERSCAN_PX: f32 = 320.0;
 
 /// 暂存盘里这些条目能不能整批搬动：不能的话给出要显示的理由。
 ///
@@ -8777,8 +8775,8 @@ impl App {
             return window;
         }
         let (pane_w, scroll_x) = self.columns_viewport(pane_index);
-        let left = scroll_x.max(0.0) - COL_OVERSCAN_PX;
-        let right = scroll_x.max(0.0) + pane_w.max(1.0) + COL_OVERSCAN_PX;
+        let left = scroll_x.max(0.0);
+        let right = scroll_x.max(0.0) + pane_w.max(1.0);
         // 列宽不等，所以「哪几列可见」只能按各自的 x 区间查，不能整除。
         let first_col = xs
             .iter()
@@ -8789,6 +8787,10 @@ impl App {
         while last_col + 1 < xs.len() && xs[last_col + 1] < right {
             last_col += 1;
         }
+        // 各向外扩**一列**（列宽不等，不能按固定像素留边）：滚到下一列时那列
+        // 的数据已经在模型里，不会闪白；再多就是白画 —— 多一列就是多一屏格子。
+        let first_col = first_col.saturating_sub(1);
+        let last_col = (last_col + 1).min(xs.len().saturating_sub(1));
         let first = (first_col * rows).min(total.saturating_sub(1));
         let count = ((last_col + 1 - first_col) * rows)
             .min(total.saturating_sub(first))
@@ -19463,9 +19465,7 @@ impl App {
     fn process_external_drop(&mut self) {
         // 放下了：心跳立刻停，免得后续处理期间光标一动列表又自己滚。
         #[cfg(windows)]
-        if let Some(hwnd) = get_window_hwnd(&self.ui) {
-            drag_hittest::stop_edge_timer(hwnd);
-        }
+        drag_hittest::stop_edge_clock();
         let paths = std::mem::take(&mut self.drop_buffer);
         self.process_dropped_paths(paths);
     }
@@ -20887,18 +20887,14 @@ fn setup_keyboard(app: &Rc<RefCell<App>>) {
         if let WindowEvent::HoveredFile(_) = event {
             if let Some(hov_app) = key_app.upgrade() {
                 if let Some(hwnd) = get_window_hwnd(&hov_app.borrow().ui) {
-                    drag_hittest::start_edge_timer(hwnd);
+                    drag_hittest::start_edge_clock(hwnd);
                 }
             }
             return EventResult::Propagate;
         }
         // 拖进窗口又离开（没放下）：心跳必须停，否则光标一动列表就自己滚。
         if let WindowEvent::HoveredFileCancelled = event {
-            if let Some(can_app) = key_app.upgrade() {
-                if let Some(hwnd) = get_window_hwnd(&can_app.borrow().ui) {
-                    drag_hittest::stop_edge_timer(hwnd);
-                }
-            }
+            drag_hittest::stop_edge_clock();
             return EventResult::Propagate;
         }
 
@@ -23448,24 +23444,62 @@ fn edge_scroll_tick() {
 /// 时刻做节流，合起来仍是最多 16ms 一步。
 static EDGE_STEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// 上一次「真的滚了一格」的时刻（毫秒）。拖动反馈据此决定要不要等同步重绘，
+/// 见 `drag_repaint`。
+#[cfg(windows)]
+static EDGE_STEP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 拖动反馈里的「立刻重画一帧」。
+///
+/// `UpdateWindow` 是**同步**的：它要等整帧画完才返回。多列视图一帧实测 85ms
+/// （列表 23ms），每次反馈都同步等一帧，就把一格滚动的节奏绑死在帧率上 ——
+/// 帧越慢滚得越慢，横向比纵向慢好几倍。所以：正在自动滚动的那几帧只丢弃效、
+/// 不等待（滚动那条路已经 `request_redraw`，OLE 的模态循环会把这一帧合并掉）；
+/// 其余时候照旧同步刷，悬停高亮与落点卡片一帧都不晚。
+#[cfg(windows)]
+fn drag_repaint(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    unsafe {
+        use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
+        InvalidateRect(hwnd as _, std::ptr::null(), 0);
+        if now_ms().saturating_sub(EDGE_STEP_AT.load(Relaxed)) < 250 {
+            return;
+        }
+        UpdateWindow(hwnd as _);
+    }
+}
+
 /// 走一格，但 16ms 内只走一次：心跳和「指针动了」两条驱动共用这份预算，
 /// 否则手抖得越快滚得越快（两条路各自按满速走）。
 #[cfg(windows)]
 fn edge_scroll_step_throttled(ui: &MainWindow, x: f32, y: f32) {
     let now = now_ms();
     let last = EDGE_STEP_MS.load(std::sync::atomic::Ordering::Relaxed);
-    if now.saturating_sub(last) < 16 {
+    let gap = now.saturating_sub(last);
+    if gap < 16 {
         return;
     }
     EDGE_STEP_MS.store(now, std::sync::atomic::Ordering::Relaxed);
-    edge_scroll_step(ui, x, y);
+    // 一格的基准是「16ms 走一格」。界面画得慢时两条驱动源都会变稀（拖动期间
+    // 每次反馈都要同步重绘一帧，多列视图一帧 85ms、列表一帧 23ms），按帧走就等于
+    // 「视图越重滚得越慢」—— 横向比纵向慢好几倍就是这么来的。改成按时间补：这一格
+    // 晚到头几毫秒，就一次走几个格的量，滚过的距离与帧率无关。
+    //
+    // 上限 8 格：真的卡住一下（目录重列、磁盘抖动）之后不该一次蹿出去老远。
+    let boost = (gap as f32 / 16.0).clamp(1.0, 8.0);
+    edge_scroll_step(ui, x, y, boost);
 }
 
 /// 真正走一格：交给界面判定滚哪个区域、滚多少。
 #[cfg(windows)]
-fn edge_scroll_step(ui: &MainWindow, x: f32, y: f32) {
+fn edge_scroll_step(ui: &MainWindow, x: f32, y: f32, boost: f32) {
+    ui.set_edge_step_boost(boost);
     let code = ui.invoke_edge_scroll_tick(x.into(), y.into());
     if code != 0 {
+        EDGE_STEP_AT.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
         ui.window().request_redraw();
         // 1/2 = 文件区上/下，3/4 = 多列左右，5/6 = 侧栏上/下，7/8 = 暂存盘上/下，
         // 9 = 顶部工具条（滚文件区向上），10 = 底部状态栏（滚文件区向下）。
@@ -23498,7 +23532,7 @@ fn run_pending_drag() {
         return;
     };
     // 拖拽期间的心跳：系统模态循环里界面定时器不转，只能靠窗口定时器。
-    drag_hittest::start_edge_timer(pending.hwnd);
+    drag_hittest::start_edge_clock(pending.hwnd);
     logv!(
         "[drag] 窗口过程里开始拖拽 n={} hwnd={} 落点快照={}",
         pending.paths.len(),
@@ -23587,13 +23621,7 @@ fn run_pending_drag() {
                 last_hover.set(-1);
                 *last_target.borrow_mut() = None;
                 *last_launch.borrow_mut() = None;
-                if hwnd != 0 {
-                    unsafe {
-                        use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
-                        InvalidateRect(hwnd as _, std::ptr::null(), 0);
-                        UpdateWindow(hwnd as _);
-                    }
-                }
+                drag_repaint(hwnd);
                 return;
             }
 
@@ -23623,13 +23651,7 @@ fn run_pending_drag() {
                 ui.set_drop_card_x(lx - 40.0);
                 ui.set_drop_card_y(ly + 24.0);
                 ui.set_drop_card_visible(true);
-                if hwnd != 0 {
-                    unsafe {
-                        use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
-                        InvalidateRect(hwnd as _, std::ptr::null(), 0);
-                        UpdateWindow(hwnd as _);
-                    }
-                }
+                drag_repaint(hwnd);
                 return;
             }
             tray_hover.set(false);
@@ -23974,17 +23996,11 @@ fn run_pending_drag() {
 
             // OLE 模态循环不跑 winit 的事件循环，只有 WM_PAINT 会被派发：
             // 显式失效 + 立即重绘，Slint 才会用新属性重画一帧（Skia 同理）。
-            if hwnd != 0 {
-                unsafe {
-                    use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
-                    InvalidateRect(hwnd as _, std::ptr::null(), 0);
-                    UpdateWindow(hwnd as _);
-                }
-            }
+            drag_repaint(hwnd);
         })
     };
 
-    drag_hittest::stop_edge_timer(pending.hwnd);
+    drag_hittest::stop_edge_clock();
     logv!(
         "[drag] 拖拽循环结束，反馈回调 {} 次；最后一次 crumb={} hover={} target={:?} 程序={:?}",
         fb_count.get(),
@@ -24205,52 +24221,99 @@ mod drag_hittest {
     /// 拖出请求的窗口消息（`WM_APP` 段，不会被别的程序占用）。
     pub const WM_APP_DRAG_START: u32 = 0x8000 + 0x7D0;
 
-    /// 拖拽自动滚动的窗口定时器 id（`SetTimer` 用，窗口内唯一即可）。
-    pub const EDGE_TIMER: usize = 0x7E1;
+    /// 拖拽自动滚动的一拍（`WM_APP` 段）。
+    ///
+    /// 为什么不能只靠 `SetTimer`：OLE 的模态拖拽循环里 `WM_TIMER` 基本不派发
+    /// （实测指针一动不动时也只有 1.6 拍/秒）。为什么不能只靠 OLE 的回调：
+    /// `QueryContinueDrag` / `GiveFeedback` 只在落点或效果变化时才叫我们 ——
+    /// 纵向滚动会让指针底下的行不断换人，横向滚动不会，于是横向只剩 2.7 次/秒。
+    /// 两条路都靠不住，横向就比纵向慢好几倍。投递消息则一定会被派发（拖拽本身
+    /// 就是靠它启动的），所以这里自己带一条时钟。
+    ///
+    /// 消息号是本文件里手工分配的：0x7D0 = 拖出、0x7D1 = 驱动器/介质变化、
+    /// 0x7D2 = 这一拍。**加新消息前先看这三个**，撞号会让窗口过程认错消息。
+    pub const WM_APP_EDGE_TICK: u32 = 0x8000 + 0x7D2;
 
     /// 心跳是否在跑。
     static EDGE_DRIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-    /// 启动拖拽自动滚动的心跳（16ms 一拍）。
+    /// 投出去的节拍还没被窗口过程处理完。
     ///
-    /// 为什么是窗口定时器而不是「界面自己的定时器 / 后台线程投闭包」：拖动文件时
-    /// 系统跑的是它自己的模态循环，界面事件循环被挡住，界面定时器一帧都不转，
-    /// 投给界面的闭包也要等拖拽结束才跑 —— 都会表现为「按住拖的时候纹丝不动」。
+    /// **单飞**：上一条没处理完就不投下一条。界面一帧要 85ms 时，队列里若堆着
+    /// 几十条节拍，拖拽本身就会被压得发卡（这也是之前「后台线程投消息」失败的原因）。
+    static EDGE_TICK_PENDING: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// 节拍线程要投给哪个窗口。
+    static EDGE_TICK_HWND: AtomicI64 = AtomicI64::new(0);
+
+    /// 起一条 16ms 的节拍线程（只起一次，进程内常驻，靠 `EDGE_DRIVE` 决定要不要干活）。
+    fn ensure_edge_ticker() {
+        use std::sync::Once;
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            std::thread::Builder::new()
+                .name("rove-edge-tick".into())
+                .spawn(|| loop {
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                    if !EDGE_DRIVE.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    if EDGE_TICK_PENDING.swap(true, Ordering::Relaxed) {
+                        continue;
+                    }
+                    let hwnd = EDGE_TICK_HWND.load(Ordering::Relaxed);
+                    if hwnd == 0 {
+                        EDGE_TICK_PENDING.store(false, Ordering::Relaxed);
+                        continue;
+                    }
+                    let ok = unsafe {
+                        use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+                        PostMessageW(hwnd as _, WM_APP_EDGE_TICK, 0, 0)
+                    } != 0;
+                    if !ok {
+                        EDGE_TICK_PENDING.store(false, Ordering::Relaxed);
+                    }
+                })
+                .ok();
+        });
+    }
+
+    /// 心跳是不是还在跑（拖拽结束后线程会自己安静下来）。
+    pub fn edge_drive_on() -> bool {
+        EDGE_DRIVE.load(Ordering::Relaxed)
+    }
+
+    /// 窗口过程取走一条节拍：清掉「在飞」标记，下一次线程才会再投。
+    pub fn edge_tick_taken() {
+        EDGE_TICK_PENDING.store(false, Ordering::Relaxed);
+    }
+
+    /// 开表：拖拽期间按 16ms 一拍喂光标位置（见 `ensure_edge_ticker`）。
     ///
-    /// 也试过「后台线程按 16ms 往窗口投一条消息」，实测更差：投递版每秒能推进的
-    /// 步数不比这里多，反而因为每拍都强制跑一遍滚动而拖慢了拖拽本身（落点开始错乱）。
-    /// 窗口定时器只在队列空时派发，正好避开和鼠标消息抢时间；指针一直在动的时候
-    /// 由「指针动了也走一格」那条路接管（见 `edge_scroll_step_throttled`）。
-    pub fn start_edge_timer(hwnd: isize) {
-        use windows_sys::Win32::UI::WindowsAndMessaging::SetTimer;
+    /// 以前这里是 `SetTimer` + 窗口定时器。窗口定时器在 OLE 的模态循环里几乎
+    /// 不派发（实测指针一动不动也只有 1.6 拍/秒），所以换成投递消息的时钟；
+    /// 两者本来并存过一阵，但定时器那一路既慢又只会在本该滚动时多插一脚，
+    /// 留着只是两套时钟讲同一个故事，故删除。
+    pub fn start_edge_clock(hwnd: isize) {
         if hwnd == 0 {
             return;
         }
         EDGE_DRIVE.store(true, Ordering::Relaxed);
-        unsafe {
-            let ok = SetTimer(hwnd as _, EDGE_TIMER, 16, None);
-            if crate::app::log_enabled(2) {
-                crate::app::log_write_lvl(
-                    "L2",
-                    &format!("[drag] 拖动心跳启动 hwnd={} timer={}", hwnd, ok),
-                );
-            }
+        EDGE_TICK_HWND.store(hwnd as i64, Ordering::Relaxed);
+        ensure_edge_ticker();
+        if crate::app::log_enabled(2) {
+            crate::app::log_write_lvl("L2", &format!("[drag] 拖动心跳启动 hwnd={hwnd}"));
         }
     }
 
-    /// 停掉心跳（拖拽结束后必须调用，否则光标一动列表就会自己滚）。
-    pub fn stop_edge_timer(hwnd: isize) {
+    /// 停表（拖拽结束后必须调用，否则光标停在边缘时列表会自己滚）。
+    pub fn stop_edge_clock() {
         if !EDGE_DRIVE.swap(false, Ordering::Relaxed) {
             return;
         }
-        // 定时器必须在这里真的杀掉：只把标志置false 的话，16ms 的拍子会一直跑下去，
-        // 之后**没在拖东西**时指针停在边缘也会滚动（这就是漏掉这行时的表现）。
-        if hwnd != 0 {
-            use windows_sys::Win32::UI::WindowsAndMessaging::KillTimer;
-            unsafe {
-                KillTimer(hwnd as _, EDGE_TIMER);
-            }
-        }
+        // 线程那边还挂着「在飞」的话，下一次拖拽的第一拍会被它永久吞掉。
+        EDGE_TICK_PENDING.store(false, Ordering::Relaxed);
         if crate::app::log_enabled(2) {
             crate::app::log_write_lvl("L2", "[drag] 拖动心跳停止");
         }
@@ -24321,7 +24384,7 @@ mod drag_hittest {
             CallWindowProcW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT,
             HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, SC_MOVE, WNDPROC, WM_GETMINMAXINFO,
             WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-            WM_NCRBUTTONDOWN, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_TIMER,
+            WM_NCRBUTTONDOWN, WM_SETTINGCHANGE, WM_SYSCOMMAND,
         };
 
         // 非客户区点击 / 系统发起的移动：编辑态与重命名必须先退出。
@@ -24358,11 +24421,10 @@ mod drag_hittest {
             return 0;
         }
 
-        // 拖拽自动滚动的心跳：拖文件期间靠它把光标位置喂给界面。
-        // 没有拖拽在跑时一律不滚 —— 定时器要是漏杀了，也只是空转，不会让
-        // 「指针停在边缘就自己滚」这种毛病漏到用户手里。
-        if msg == WM_TIMER && wparam == EDGE_TIMER {
-            if EDGE_DRIVE.load(Ordering::Relaxed) {
+        // 自动滚动的一拍（16ms 的线程投递，见 `drag_hittest::ensure_edge_ticker`）。
+        if msg == super::drag_hittest::WM_APP_EDGE_TICK {
+            super::drag_hittest::edge_tick_taken();
+            if super::drag_hittest::edge_drive_on() {
                 super::edge_scroll_tick();
             }
             return 0;
@@ -27063,11 +27125,9 @@ pub fn destroy_session() {
         return;
     };
     logln!("destroy_session running");
-    // 拖拽中途关窗：自动滚动的心跳要停（定时器属于这个窗口，窗口没了就该收掉）。
+    // 拖拽中途关窗：自动滚动的心跳要停（节拍线程投给的就是这个窗口）。
     #[cfg(windows)]
-    if let Some(hwnd) = get_window_hwnd(&app.borrow().ui) {
-        drag_hittest::stop_edge_timer(hwnd);
-    }
+    drag_hittest::stop_edge_clock();
     SESSION_ALIVE.store(false, std::sync::atomic::Ordering::Release);
     // 销毁本该在一瞬间做完。卡住时进程既没有窗口、事件循环也不再转，托盘点了
     // 没反应，用户只能去任务管理器杀 —— 记下开始时刻，看门狗超时后自己换进程。

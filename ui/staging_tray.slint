@@ -36,6 +36,9 @@ export component StagingTray inherits Rectangle {
         triggered => { root.scroll-end-pending = false; }
     }
 
+    /// 一格走多远的时间倍率（见 FileList 的同名属性）。
+    in property <float> step-boost: 1.0;
+
     /// 拖拽文件时：指针（窗口坐标）落在暂存盘列表里就按边缘滚一格。
     /// 返回 0 = 没动，7 = 向上滚了一格，8 = 向下滚了一格。
     public function drag-scroll-tick(wx: length, wy: length) -> int {
@@ -50,7 +53,7 @@ export component StagingTray inherits Rectangle {
             return 0;
         }
         let band = Theme.edge-band;
-        let step = Theme.edge-step;
+        let step = Theme.edge-step * root.step-boost;
         let min-y = min(0px, staging-flick.height - staging-flick.content-height);
         let from-top = wy - vp.y;
         let from-bottom = vp.y + staging-flick.height - wy;

@@ -108,13 +108,16 @@ export component Sidebar inherits Rectangle {
         root.hover-name = "";
     }
 
+    /// 一格走多远的时间倍率（见 FileList 的同名属性）。
+    in property <float> step-boost: 1.0;
+
     /// 指针不在本栏里也要滚一格（拖到顶部工具条 / 状态栏的左侧段时用）：
     /// dir = 1 向下、-1 向上。返回 0 = 没动，5 = 向上，6 = 向下。
     public function nudge(dir: int) -> int {
         if (dir == 0) {
             return 0;
         }
-        let want = flick.content-y - dir * Theme.edge-step;
+        let want = flick.content-y - dir * Theme.edge-step * root.step-boost;
         let next = max(min(0px, flick.height - flick.content-height), min(0px, want));
         if (next == flick.content-y) {
             return 0;
@@ -149,7 +152,7 @@ export component Sidebar inherits Rectangle {
             return 0;
         }
         let band = Theme.edge-band;
-        let step = Theme.edge-step;
+        let step = Theme.edge-step * root.step-boost;
         // content-y 向下滚为负：上边缘加、下边缘减。
         let min-y = min(0px, flick.height - flick.content-height);
         let from-top = wy - vp.y;
@@ -1265,6 +1268,7 @@ export component Sidebar inherits Rectangle {
 
     tray := StagingTray {
         visible: root.staging-visible && !root.collapsed;
+        step-boost: root.step-boost;
         x: 0px;
         y: parent.height - self.height;
         width: parent.width;

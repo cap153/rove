@@ -106,6 +106,12 @@ export component FileList inherits Rectangle {
         }
     }
 
+    /// 一格走多远的时间倍率（Rust 按「离上一格过了多久」写入，快的时候恒为 1）。
+    ///
+    /// 界面一帧画得慢时（多列视图每帧要画四倍多的格子），一格就该多走一点，
+    /// 否则「视图画得越慢滚得越慢」，横向会比纵向慢一大截。
+    in property <float> step-boost: 1.0;
+
     /// 拖拽文件时：指针（窗口坐标）落在本栏可视区里,就按边缘把列表滚一格。
     /// 返回 true = 真的滚了（调用方据此请求重绘）。
     ///
@@ -122,7 +128,7 @@ export component FileList inherits Rectangle {
             return 0;
         }
         let band = Theme.edge-band;
-        let step = Theme.edge-step;
+        let step = Theme.edge-step * root.step-boost;
         let from-top = wy - vp.y;
         let from-bottom = vp.y + flick.height - wy;
         // 越靠里越慢：贴着边缘满速，到触发带内侧降为零（资源管理器 / Arke 同款手感）。
@@ -163,7 +169,7 @@ export component FileList inherits Rectangle {
     /// dir = 1 向下滚、-1 向上滚。返回是否真的动了。
     public function drag-scroll-nudge(dir: int) -> bool {
         if (dir == 0) { return false; }
-        let want = flick.content-y - dir * Theme.edge-step;
+        let want = flick.content-y - dir * Theme.edge-step * root.step-boost;
         let next = min(root.max-content-y, max(root.min-content-y, want));
         if (next == flick.content-y) {
             return false;

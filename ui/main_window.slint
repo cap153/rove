@@ -310,6 +310,12 @@ export component MainWindow inherits Window {
     in-out property <bool> staging-expanded: true;
     /// 拖动中的指针压在暂存盘上（Rust 每帧写，托盘据此描边高亮）。
     in-out property <bool> staging-drop-hover: false;
+    /// 拖拽自动滚动的一格走多远的时间倍率（Rust 按「离上一格过了多久」写入）。
+    ///
+    /// 一格的基准是「16ms 走 `Theme.edge-step`」。界面一帧画得慢时（多列视图每帧
+    /// 要画四倍多的格子，实测一帧 85ms 对 23ms），按帧走就变成「多列滚得比列表慢
+    /// 好几倍」。改成按时间算：慢一帧就多走几步的路，滚过的距离与帧率无关。
+    in-out property <float> edge-step-boost: 1.0;
     /// 面包屑那一块在窗口里的左边界与宽度。
     ///
     /// 拖动经过顶部工具条时，这一块必须让开：它是真正的落点（拖文件到面包屑上
@@ -1690,6 +1696,7 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                 // 用 visible 而不是 if：下面的自动滚动调度要调它的函数，
                 // 而 if 子树里的 id 在外面看不见（设置页是覆盖式页面，占不占位无所谓）。
                 sidebar := Sidebar {
+                    step-boost: root.edge-step-boost;
                     visible: !root.settings-open;
                     // 设置页是右侧的覆盖式页面：侧栏同时收成 0 宽，否则会留一条空白。
                     width: root.settings-open ? 0px : root.sidebar-w;
@@ -1798,6 +1805,7 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     background: Theme.bg-list;
 
                     file-list := FileList {
+                        step-boost: root.edge-step-boost;
                         width: 100%;
                         height: 100%;
                         // 分屏时左栅右边是分隔线（不是缩放热区）。
@@ -1975,6 +1983,7 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     background: Theme.bg-list;
 
                     file-list-right := FileList {
+                        step-boost: root.edge-step-boost;
                         right-side: true;
                         width: 100%;
                         height: 100%;
