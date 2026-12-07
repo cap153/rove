@@ -1,0 +1,14 @@
+# `just notes` 用的小工具：只把「当前版本」的更新日志写成 markdown。
+#
+# 故意是**独立的包**（`[workspace]` 让它不并入主工程）：主工程的构建脚本要编
+# Slint、要嵌 exe 资源，为了写一个 markdown 把那些都编一遍要好几分钟。这里
+# 一个依赖都没有，编一次一秒。
+[package]
+name = "rove-notes"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]

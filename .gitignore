@@ -21,3 +21,6 @@ desktop.ini
 
 # release 产物（just all 的输出）
 /dist
+
+# `just notes` 用的小工具的独立构建目录（见 tools/notes/Cargo.toml）
+/tools/notes/target

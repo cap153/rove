@@ -15,11 +15,11 @@ cargo xwin build --target x86_64-pc-windows-msvc --features skia
 cargo build --target x86_64-pc-windows-gnu
 ```
 
-Release artifacts go through the `justfile`: `just rel` (femtovg → `dist/rove_.exe`),
-`just skia` (Skia → `dist/rove.exe`), `just all` (both).
+**Debug only during development**: only the two targets above. Leave `--release` and
+the release-time `just` recipes (`rel` / `skia` / `all` / `notes`) to the user, who runs
+them when publishing.
 
-**Hard requirement**: builds must be **0 errors and 0 warnings**. Clear warnings in
-the same round; don't leave them for later.
+**Hard requirement**: builds must be **0 errors and 0 warnings** in the same round.
 
 **Tests**: `cargo test --target x86_64-pc-windows-gnu` takes ~35 s. **Do not run it
 every round** — run it only when the user explicitly asks for a code check / test run,
@@ -46,8 +46,8 @@ Don't touch the README unless the user asks.
 - **Slint traps** (all of these have burned us):
   - `Rectangle` has no `has-hover`; wrap it in a `TouchArea` for hover;
   - children inside a layout cannot set `x` / `y`; leave the layout for absolute positioning;
-  - `HorizontalLayout { alignment: center }` re-centers when one child hides — that is why
-    the rename icon jumped sideways; we use absolute positioning instead;
+  - `HorizontalLayout { alignment: center }` re-centers when one child hides — use
+    absolute positioning instead;
   - a fixed-`width` layout inside a free-position parent gets centered unless `x: 0px`;
   - `wrap: word-wrap` does **not** break CJK text;
   - `in-out property … : other.thing` in both directions creates a binding loop — use an

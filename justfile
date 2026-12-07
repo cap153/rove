@@ -32,5 +32,5 @@ all: rel skia
 notes ver="":
     ver="{{ver}}"; \
     if [ -z "$ver" ]; then ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1); fi; \
-    ROVE_NOTES_VERSION=$ver ROVE_NOTES_OUT=docs/releases/$ver.md cargo build --target x86_64-pc-windows-gnu --quiet; \
+    cargo run --quiet --manifest-path tools/notes/Cargo.toml -- "$ver" "docs/releases/$ver.md"; \
     echo "写入 docs/releases/$ver.md（$(grep -c '^- ' docs/releases/$ver.md) 条）"
