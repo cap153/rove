@@ -4794,7 +4794,17 @@ fn spawn_dir_size_worker(rx: Receiver<DirSizeRequest>, tx: Sender<DirSizeResult>
                     if req.stop.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
+                    let started = std::time::Instant::now();
                     let (sz, partial) = crate::fs::dir::calculate_dir_size(&dir, &req.stop);
+                    // 每个目录一行（只在 ROVE_LOG=2 时打）：机械盘上「统计体积」慢
+                    // 起来是分钟级，得能看出钱花在哪个目录上。与之配套的诊断。
+                    dirsize_trace(format!(
+                        "{} {:.0}ms partial={} size={}",
+                        dir.display(),
+                        started.elapsed().as_secs_f64() * 1000.0,
+                        partial,
+                        sz
+                    ));
                     if req.stop.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }

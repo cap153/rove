@@ -467,16 +467,223 @@ pub fn test_entry(name: &str, is_dir: bool, size: u64) -> FileEntry {
     }
 }
 
-/// 递归计算文件夹总大小（跳过 symlink/Junction 重解析点，支持外部协作式中断）。
-/// 递归计算文件夹总大小（跳过 symlink/Junction 重解析点/云占位，支持外部中断）。
-/// 返回 (总字节数, 是否为不完全统计下界)。
-pub fn calculate_dir_size(dir: &Path, stop: &AtomicBool) -> (u64, bool) {
-    // Windows 云按需文件/占位目录属性（OneDrive / iCloud / Dropbox 等）
-    // 0x00040000: FILE_ATTRIBUTE_RECALL_ON_OPEN
-    // 0x00400000: FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
-    #[cfg(windows)]
-    const FILE_ATTRIBUTE_RECALL: u32 = 0x00040000 | 0x00400000;
+/// Windows 云按需文件/占位目录属性（OneDrive / iCloud / Dropbox 等）。
+///
+/// 0x00040000: FILE_ATTRIBUTE_RECALL_ON_OPEN
+/// 0x00400000: FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+#[cfg(windows)]
+const FILE_ATTRIBUTE_RECALL: u32 = 0x00040000 | 0x00400000;
 
+/// 计算文件夹总大小（跳过 symlink/Junction 重解析点/云占位，支持外部中断）。
+/// 返回 (总字节数, 是否为不完全统计下界)。
+///
+/// 走 [`dir_size_bulk`]：一次系统调用取回一整页目录项。拿不到（非 Windows、
+/// 卷不支持这个信息类）才退回 [`calculate_dir_size_walk`] 的逐条递归。
+pub fn calculate_dir_size(dir: &Path, stop: &AtomicBool) -> (u64, bool) {
+    #[cfg(windows)]
+    {
+        if let Some(res) = dir_size_bulk(dir, stop) {
+            return res;
+        }
+    }
+    calculate_dir_size_walk(dir, stop)
+}
+
+/// 一次 `GetFileInformationByHandleEx` 取回一整批目录项的目录遍历。
+///
+/// 旧实现每个条目两次系统调用（`read_dir` 枚举 + `symlink_metadata`），几块
+/// 24 TB 的机械盘上磁头要响好几分钟；这里每 64 KiB 缓冲才发一次调用，名字、
+/// 属性、大小都在同一条记录里，不再逐条 stat。做法与 Pulse 的
+/// `folder_size_scanner.cpp` 一致（`FileFullDirectoryInfo` + 一次性缓冲）。
+///
+/// 返回 `None` = 这套接口在这个路径上用不了，调用方退回递归版。
+#[cfg(windows)]
+fn dir_size_bulk(root: &Path, stop: &AtomicBool) -> Option<(u64, bool)> {
+    use std::path::PathBuf;
+
+    const BUF_BYTES: usize = 64 * 1024;
+    /// 目录层数上限：重解析点已经跳过（不会自环），这里只是防御异常深的树。
+    const MAX_DEPTH: usize = 64;
+
+    let mut buf = vec![0u8; BUF_BYTES];
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut total: u64 = 0;
+    let mut partial = false;
+    // 第一个目录就打不开（没权限 / 已删除 / 设备忙）：按「下界 0」处理，
+    // 与递归版的 `read_dir` 失败一致。
+    let mut opened_any = false;
+
+    while let Some((dir, depth)) = stack.pop() {
+        if stop.load(Ordering::Relaxed) {
+            return Some((total, true));
+        }
+        let Some((children, bytes, skipped)) = read_dir_bulk(&dir, &mut buf, stop) else {
+            partial = true;
+            continue;
+        };
+        opened_any = true;
+        total = total.saturating_add(bytes);
+        partial |= skipped;
+        if depth >= MAX_DEPTH {
+            if !children.is_empty() {
+                partial = true;
+            }
+            continue;
+        }
+        for name in children {
+            stack.push((dir.join(name), depth + 1));
+        }
+    }
+    if !opened_any {
+        // 一个目录都没读成：让调用方去走递归版，它会给出同样的「下界 0」，
+        // 但至少路径行为一致（例如根目录是文件、或需要别的打开方式）。
+        return None;
+    }
+    Some((total, partial))
+}
+
+/// 打开目录句柄（只读列表，不允许写）。
+///
+/// 先按普通路径试一次；失败再试 `\\?\` 前缀（超长路径的唯一写法）。
+/// **不能只写普通路径**：`std::fs::read_dir` 自己会处理超长路径，退回递归版
+/// 之前这里要是先失败，长路径的子树就会被当成「统计不到」，与以前不一致。
+#[cfg(windows)]
+fn open_dir(dir: &Path) -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    let try_open = |wide: &[u16]| -> Option<windows_sys::Win32::Foundation::HANDLE> {
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        (h != INVALID_HANDLE_VALUE).then_some(h)
+    };
+
+    let plain: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    if let Some(h) = try_open(&plain) {
+        return Some(h);
+    }
+    // 超长路径 / 含尾点尾空格的写法：UNC 要 `\\?\UNC\server\...`。
+    let units: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    let mut verbatim: Vec<u16> = Vec::with_capacity(units.len() + 8);
+    if units.len() > 2 && units[0] == b'\\' as u16 && units[1] == b'\\' as u16 {
+        verbatim.extend("\\\\?\\UNC\\".encode_utf16());
+        verbatim.extend_from_slice(&units[2..]);
+    } else {
+        verbatim.extend("\\\\?\\".encode_utf16());
+        verbatim.extend_from_slice(&units);
+    }
+    verbatim.push(0);
+    try_open(&verbatim)
+}
+
+/// 读完**一个**目录：返回 (要进去的子目录名, 本目录文件的字节合计, 是否有跳过)。
+#[cfg(windows)]
+fn read_dir_bulk(
+    dir: &Path,
+    buf: &mut [u8],
+    stop: &AtomicBool,
+) -> Option<(Vec<std::ffi::OsString>, u64, bool)> {
+    use std::os::windows::ffi::OsStringExt as _;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_NO_MORE_FILES};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandleEx, FileFullDirectoryInfo, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FULL_DIR_INFO,
+    };
+
+    let Some(handle) = open_dir(dir) else {
+        return None;
+    };
+
+    let mut children: Vec<std::ffi::OsString> = Vec::new();
+    let mut bytes: u64 = 0;
+    let mut partial = false;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            partial = true;
+            break;
+        }
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileFullDirectoryInfo,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+            )
+        };
+        if ok == 0 {
+            // `ERROR_NO_MORE_FILES` = 正常读完；别的错误说明这份列表不完整。
+            if unsafe { GetLastError() } != ERROR_NO_MORE_FILES {
+                partial = true;
+            }
+            break;
+        }
+        let mut off = 0usize;
+        loop {
+            let info = unsafe { &*(buf.as_ptr().add(off) as *const FILE_FULL_DIR_INFO) };
+            let name_len = (info.FileNameLength / 2) as usize;
+            // 记录自带的长度**不能全信**：`from_raw_parts` 不做任何边界检查，
+            // 一旦越界就是读一段别人的内存。宁可把这份列表当成不完整。
+            //
+            // `size_of::<FILE_FULL_DIR_INFO>()` 里已经含了 `FileName[1]` 那 2 字节，
+            // 所以记录头 = 它减去 2。
+            let header = std::mem::size_of::<FILE_FULL_DIR_INFO>() - 2;
+            if name_len == 0 || off + header + name_len * 2 > buf.len() {
+                partial = true;
+                break;
+            }
+            let name = unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), name_len) };
+            let dots = name == [b'.' as u16] || name == [b'.' as u16, b'.' as u16];
+            if !dots {
+                let attrs = info.FileAttributes;
+                if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                    // 子目录：重解析点（Junction / 挂载点 / 符号链接）与云占位
+                    // 一律不进去 —— 与递归版一致，前者会自环、后者会把文件从
+                    // 云端拉下来。
+                    if attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_RECALL) != 0 {
+                        partial = true;
+                    } else {
+                        children.push(std::ffi::OsString::from_wide(name));
+                    }
+                } else {
+                    // 文件：`EndOfFile` 就是大小（递归版用的是 `meta.len()`）。
+                    bytes = bytes.saturating_add(info.EndOfFile.max(0) as u64);
+                }
+            }
+            if info.NextEntryOffset == 0 {
+                break;
+            }
+            off += info.NextEntryOffset as usize;
+            if off + std::mem::size_of::<FILE_FULL_DIR_INFO>() - 2 > buf.len() {
+                partial = true;
+                break;
+            }
+        }
+    }
+    unsafe { CloseHandle(handle) };
+    Some((children, bytes, partial))
+}
+
+/// 递归计算文件夹总大小（逐条 `read_dir` + `symlink_metadata`）。
+///
+/// 只在 [`dir_size_bulk`] 用不了时兜底（非 Windows 目标 / 卷不认那个信息类）。
+fn calculate_dir_size_walk(dir: &Path, stop: &AtomicBool) -> (u64, bool) {
     if stop.load(Ordering::Relaxed) {
         return (0, true);
     }
@@ -533,7 +740,7 @@ pub fn calculate_dir_size(dir: &Path, stop: &AtomicBool) -> (u64, bool) {
                     continue;
                 }
             }
-            let (child_sz, child_partial) = calculate_dir_size(&entry.path(), stop);
+            let (child_sz, child_partial) = calculate_dir_size_walk(&entry.path(), stop);
             total = total.saturating_add(child_sz);
             if child_partial {
                 is_partial = true;

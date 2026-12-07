@@ -36,6 +36,11 @@ instance is alive, the new process hands off and exits by itself
 `commit` / `stash` / `checkout` on your own. Write commit messages only when asked.
 Don't touch the README unless the user asks.
 
+**Commit messages**: first line = what the user can notice; body grouped by feature;
+no internal names (types, paths, library terms), no jargon. Never mention a defect
+that this same change introduced and then fixed — "I nearly broke X, then fixed it"
+is noise to the reader. Describe the result, not the road there.
+
 ## Code conventions
 
 - **No filesystem work on the UI thread**: directory listing, thumbnails, folder sizes
