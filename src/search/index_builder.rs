@@ -25,7 +25,7 @@ use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::PathBuf;
 
-use super::index::{cache_path, CACHE_MAGIC, CACHE_VERSION, HEADER_LEN, REC_SIZE};
+use super::index::{CACHE_MAGIC, CACHE_VERSION, HEADER_LEN, REC_SIZE};
 use super::PinyinFields;
 
 /// 写盘缓冲：64 KiB 与磁盘簇/系统预读匹配，连续扫描时一页一次系统调用。
@@ -59,11 +59,6 @@ pub(crate) struct Builder {
 }
 
 impl Builder {
-    /// 新建写入器（写到 `index.bin`）。
-    pub(crate) fn create() -> std::io::Result<Self> {
-        Self::create_at(cache_path())
-    }
-
     /// 写到指定路径（测试用：不能拿真缓存文件做实验）。
     pub(crate) fn create_at(target: PathBuf) -> std::io::Result<Self> {
         let dir = target.parent().map(|p| p.to_path_buf()).unwrap_or_default();
@@ -90,11 +85,6 @@ impl Builder {
             err: None,
             finished: false,
         })
-    }
-
-    /// 已写入的条数（多处扫描往同一个写入器里追加时要用它报进度）。
-    pub(crate) fn count(&self) -> usize {
-        self.count as usize
     }
 
     /// 写失败过（磁盘满 / 被占用）。调用方看到它变真就应停止扫描。

@@ -21,6 +21,16 @@
 
 <p align="center"><img src="preview.png" alt="preview" /></p>
 
+## 反馈与贡献
+
+Rove 由我一个人维护，精力有限，**只接受 Pull Request**：issue 仅对协作者开放，想要的改动请直接提 PR。
+
+**用 AI 写的代码一样欢迎。** 不论 Claude Code、Copilot 还是别的工具，只要求一条：你能看懂这段改动在做什么、出了问题愿意负责。提交前请自己跑一遍 `cargo build`，确认能编过。
+
+构建方式、提交信息风格与代码约定见 [AGENTS.md](AGENTS.md)。
+
+---
+
 ## 赞助
 
 如果你觉得这个项目对你有帮助，可以请作者喝杯咖啡 ☕️

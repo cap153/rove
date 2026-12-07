@@ -179,7 +179,8 @@ fn maybe_run_pending_reindex() -> bool {
         // `rebuild()` 会自己创建索引对象（需要时读 mmap），随后按当前检索范围
         // 重新扫一遍；检索范围为空时它会直接跳过、保留既有缓存。
         crate::logln!("index: rebuild (debounced {REINDEX_DEBOUNCE_MS}ms)");
-        crate::search::index::rebuild();
+        // 改了排除规则 / 检索范围：每块盘都得重扫，不能沿用十分钟内的旧结果。
+        crate::search::index::rebuild_full();
         true
     } else {
         false
@@ -6987,6 +6988,9 @@ impl App {
         }
         self.pending_global_search = None;
         crate::search::index::touch();
+        // 「用到才刷」：顺手看一眼索引有多旧，过期就在后台补一轮。没人搜就
+        // 不碰硬盘 —— 大盘上整盘扫描是实打实的噪音，按时间硬扫不合适。
+        crate::search::index::refresh_if_stale(self.config.search_idle_rescan_minutes);
         let index = shared();
         let Ok(guard) = index.read() else {
             // 降级：索引锁被写线程占着（极少见，读锁几乎不会抢不到）。这一轮就别
@@ -7003,6 +7007,9 @@ impl App {
             .map(|h| FileEntry::from_path(&h.path, h.is_dir, 0, None, false))
             .collect();
         let shown = entries.len();
+        // 「搜索少了几条」这类反馈没有现场只能猜：把每次查询的命中数记一行，
+        // 出问题时能直接看出是「索引里没有」还是「匹配没做对」。
+        logv!("[search] global {query:?} -> {shown}/{total} hits");
         let tab = self.state.active_mut();
         // 在途的「列举此电脑」结果必须先作废：它一到就会命中 `apply_list_result` 里
         // 「path.is_none() → filter.clear()」那一段，把刚搜出来的结果连同搜索词一起冲掉
@@ -7138,9 +7145,8 @@ impl App {
         if !self.index_rescan_status {
             return;
         }
-        // 还在扫：`rebuild()` 已经把映射拆了、计数是 0，这时候替换文案会写成
-        // 「索引重建完成：0 项」，然后再也不会更新（标志被消费掉了）。
-        // 等真正扫完那一拍（`on_index_ready` 会再进来一次）再说。
+        // 还在扫：这时候计数还是半截，替换文案会写成「索引重建完成：0 项」，
+        // 然后再也不会更新（标志被消费掉了）。等真正扫完那一拍再说。
         if crate::search::index::is_building() {
             return;
         }
@@ -7149,8 +7155,11 @@ impl App {
         if self.ui.get_status_job() != scanning {
             return;
         }
+        // 条数：先试内存里的（不许阻塞界面），拿不到写锁就退回读缓存文件头
+        // ——监视器正在应用变更时写锁可能刚好被占着，那几微秒不该报成 0 项。
         let count = crate::search::index::try_shared()
             .and_then(|i| i.try_read().ok().map(|g| g.len()))
+            .or_else(|| crate::search::index::cache_meta().map(|m| m.count))
             .unwrap_or(0);
         let note = crate::search::index::take_build_note();
         logln!("index: manual rescan finished, {count} entries (note={note})");
@@ -13607,7 +13616,10 @@ impl App {
             .iter()
             .map(|d| format!("{}|{}|{}", d.letter, d.indexed, d.is_ssd))
             .collect();
-        if *self.last_search_drives.borrow() != drive_sig {
+        // 判定值先落到局部变量：条件里借用、块内再借可变引用，真机会撞
+        // 「RefCell already borrowed」。
+        let drives_changed = *self.last_search_drives.borrow() != drive_sig;
+        if drives_changed {
             *self.last_search_drives.borrow_mut() = drive_sig;
             self.ui
                 .set_search_drives(ModelRc::new(VecModel::from(drive_items)));
@@ -13624,7 +13636,8 @@ impl App {
             .map(|p| p.as_str().into())
             .collect();
         let custom_sig: Vec<String> = custom.iter().map(|s| s.to_string()).collect();
-        if *self.last_search_custom.borrow() != custom_sig {
+        let custom_changed = *self.last_search_custom.borrow() != custom_sig;
+        if custom_changed {
             *self.last_search_custom.borrow_mut() = custom_sig;
             self.ui
                 .set_search_custom_exclusions(ModelRc::new(VecModel::from(custom)));
@@ -13642,31 +13655,6 @@ impl App {
         });
         self.ui
             .set_search_max_results(self.config.search_max_results as i32);
-    }
-
-    /// 空闲自动同步：索引已就绪、无文件操作任务、且距上次构建超过配置间隔时
-    /// 在后台静默重建。由 15s 周期定时器驱动，开销仅是一次 `try_read`。
-    fn maybe_idle_rescan(&mut self) {
-        let minutes = self.config.search_idle_rescan_minutes;
-        if minutes == 0 || self.jobs.is_running() {
-            return;
-        }
-        let Some(idx) = crate::search::index::try_shared() else {
-            return; // 索引未被使用过：不因一个配置项就无端扫盘。
-        };
-        let Ok(guard) = idx.try_read() else {
-            return; // 正在构建：本轮到点跳过。
-        };
-        let due = guard.ready
-            && guard
-                .built_at
-                .and_then(|t| SystemTime::now().duration_since(t).ok())
-                .is_some_and(|elapsed| elapsed >= Duration::from_secs(minutes as u64 * 60));
-        drop(guard);
-        if due {
-            logln!("idle rescan: rebuild index after {minutes} min");
-            crate::search::index::rebuild();
-        }
     }
 
     /// 后台查一次 GitHub 上有没有新版本（`manual` = 用户点了「检查更新」）。
@@ -20805,7 +20793,8 @@ fn setup_timers(app: &Rc<RefCell<App>>) {
                     let mut app = app.borrow_mut();
                     // 探测在线程里跑：有变化才会经 40ms 轮询重绘侧栏。
                     app.request_sidebar_probe();
-                    app.maybe_idle_rescan();
+                    // 索引过期不再按时间硬扫：由 `run_global_search` 在真正
+                    // 搜索时按需补一轮（见 `refresh_if_stale`）。
                     app.maybe_unload_index();
                     app.log_memory_snapshot();
                 }
@@ -22503,7 +22492,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_search_rescan_clicked(move || {
             let Some(app) = app.upgrade() else { return };
-            crate::search::index::rebuild();
+            crate::search::index::rebuild_full();
             let Ok(mut app) = app.try_borrow_mut() else { return; };
             app.sync_settings();
             if crate::search::index::is_building() {
@@ -25850,8 +25839,7 @@ pub fn run() {
     // 同样必须在**任何**初始化之前分叉：它由主进程用 `runas` 拉起（用户会
     // 看到一次 UAC），如果照常走下去就会去抢单实例管道、起托盘、建事件循环。
     #[cfg(windows)]
-    if let Some(at) = std::env::args().position(|a| a == "--mft-index-build") {
-        let target = std::env::args().nth(at + 1).unwrap_or_default();
+    if std::env::args().any(|a| a == "--mft-index-build") {
         // 父进程把自己那份配置的路径一并交过来（见 `Config::set_path_override`）。
         if let Some(ci) = std::env::args().position(|a| a == "--config") {
             if let Some(path) = std::env::args().nth(ci + 1) {
@@ -25859,12 +25847,14 @@ pub fn run() {
                 crate::config::Config::set_path_override(std::path::PathBuf::from(path));
             }
         }
-        let code = if target.is_empty() {
-            log_write("!! mft-child: no output path given");
-            2
-        } else {
-            crate::search::index::build_headless(std::path::Path::new(&target))
-        };
+        if let Some(ci) = std::env::args().position(|a| a == "--cache") {
+            if let Some(dir) = std::env::args().nth(ci + 1) {
+                crate::logln!("mft-child: using cache dir {dir}");
+                crate::search::index::set_cache_dir_override(std::path::PathBuf::from(dir));
+            }
+        }
+        let full = std::env::args().any(|a| a == "--full");
+        let code = crate::search::index::build_headless(full);
         std::process::exit(code);
     }
 
@@ -26059,6 +26049,10 @@ pub fn run() {
     logln!("running persistent event loop");
     let result = slint::run_event_loop_until_quit();
     logln!("event loop exited: {result:?}");
+
+    // 把这一轮运行期间的索引增量落盘，并记下关闭时刻：下次启动才能知道
+    // 「关着的那段时间」有没有未知变化（见 `index::on_app_exit`）。
+    crate::search::index::on_app_exit();
 
     // 管道服务线程阻塞在 ConnectNamedPipe 上，直接结束进程。
     std::process::exit(0);

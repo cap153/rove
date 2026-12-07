@@ -8,15 +8,7 @@
 //! 子进程扫完把索引写成指定文件就退出，父进程校验通过后原子替换正式缓存。
 //! 用户在 UAC 对话框点「否」= 子进程根本没起来，父进程退回普通方式扫描。
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-/// 输出文件：与正式缓存同目录（改名要在同一个卷上）。
-pub fn staging_path() -> PathBuf {
-    let mut path = crate::search::index::cache_path();
-    path.set_file_name("index.elevated.bin");
-    path
-}
 
 /// 本轮运行期间用户是否拒绝过（或提权一直失败）。
 ///
@@ -97,12 +89,16 @@ pub fn mark_declined() {
     DECLINED.store(true, Ordering::Relaxed);
 }
 
-/// 拉起提权子进程建索引，成功返回它写出的文件路径。
+/// 拉起提权子进程建索引。
 ///
-/// 返回 `None` 的三种情况都说清楚：用户点了「否」、子进程没起来、子进程
-/// 中途失败或被取消 —— 调用方一律退回普通权限的原位扫描。
+/// 子进程**一块盘写一个文件**（`index.C.next.bin`），父进程就是靠 `on_tick`
+/// 在等待期间把这些文件一份份装上去 —— 于是它在后台扫 D 盘的时候，C 盘已经
+/// 能搜到了。`on_tick` 每 250ms 调一次，必须很快返回。
+///
+/// 返回 `Some(true)` 表示子进程正常退出（至少写成了一块盘）；`None` 表示根本
+/// 没起来或中间失败 —— 调用方一律退回普通权限的原位扫描。
 #[cfg(windows)]
-pub fn build_elevated(stop: &AtomicBool) -> Option<PathBuf> {
+pub fn build_elevated(stop: &AtomicBool, full: bool, mut on_tick: impl FnMut()) -> Option<bool> {
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_CANCELLED, GetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
@@ -113,11 +109,6 @@ pub fn build_elevated(stop: &AtomicBool) -> Option<PathBuf> {
         SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
     };
 
-    let out = staging_path();
-    let _ = std::fs::remove_file(&out);
-    if let Some(dir) = out.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -132,7 +123,15 @@ pub fn build_elevated(stop: &AtomicBool) -> Option<PathBuf> {
     let cfg = crate::config::Config::config_path()
         .map(|p| format!(" --config \"{}\"", p.display()))
         .unwrap_or_default();
-    let mut params: Vec<u16> = format!("--mft-index-build \"{}\"{}", out.display(), cfg)
+    // 缓存目录同样得交代：子进程按自己的 `LOCALAPPDATA` 推会写到别处去。
+    let cache = crate::search::index::cache_path()
+        .parent()
+        .map(|d| format!(" --cache \"{}\"", d.display()))
+        .unwrap_or_default();
+    // 「全量」还是「只补缺的盘」：手动重扫 / 改了排除规则是全量，否则最近十分钟
+    // 内建过的盘跳过（删了一块盘的缓存不该让整机重扫一遍）。
+    let full = if full { " --full" } else { "" };
+    let mut params: Vec<u16> = format!("--mft-index-build{cfg}{cache}{full}")
         .encode_utf16()
         .chain([0])
         .collect();
@@ -181,36 +180,30 @@ pub fn build_elevated(stop: &AtomicBool) -> Option<PathBuf> {
             break;
         }
         if stop.load(Ordering::Relaxed) {
-            // 取消：直接结束子进程。它只写一个临时文件，半成品会在下次建库时
-            // 被清掉，正式缓存一个字节都没被动过。
+            // 取消：直接结束子进程。它只写临时文件，半成品会被下次建库清掉，
+            // 正式缓存一个字节都没被动过。
             unsafe { TerminateProcess(handle, 1) };
             let _ = unsafe { WaitForSingleObject(handle, 2000) };
             cancelled = true;
             break;
         }
+        // 子进程每写完一块盘就落一个文件，这里趁等待把它装上去。
+        on_tick();
     }
     unsafe { CloseHandle(handle) };
 
     if cancelled {
-        let _ = std::fs::remove_file(&out);
         crate::logln!("index: elevated build cancelled");
         return None;
     }
     if exit_code != 0 {
         crate::logln!("index: elevated build exited with code {exit_code}");
-        let _ = std::fs::remove_file(&out);
         return None;
     }
-    if std::fs::metadata(&out).map(|m| m.len() > 64).unwrap_or(false) {
-        Some(out)
-    } else {
-        crate::logln!("index: elevated build produced no output file");
-        let _ = std::fs::remove_file(&out);
-        None
-    }
+    Some(true)
 }
 
 #[cfg(not(windows))]
-pub fn build_elevated(_stop: &AtomicBool) -> Option<PathBuf> {
+pub fn build_elevated(_stop: &AtomicBool, _full: bool, _on_tick: impl FnMut()) -> Option<bool> {
     None
 }

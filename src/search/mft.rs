@@ -29,46 +29,9 @@ use super::pinyin_fields;
 #[cfg(windows)]
 use crate::logln;
 
-/// 尽可能用目录总表建索引，返回**这条路没覆盖到的盘**。
-///
-/// 每块盘单独判定：NTFS 且能打开卷 → 用目录总表；**非 NTFS / 没有权限 /
-/// 打不开** → 放进返回的列表，由调用方用逐层遍历补上。所以混合盘的机器
-/// （NTFS + exFAT / ReFS）不会因为一块盘走不通就整盘漏掉。
-///
-/// `filter` 为用户自定义的排除路径/通配符。
-#[cfg(windows)]
-pub fn build_via_mft(
-    builder: &mut Builder,
-    stop: &AtomicBool,
-    filter: &super::filter::IndexFilter,
-    names: &DirNames,
-) -> Vec<PathBuf> {
-    let mut uncovered: Vec<PathBuf> = Vec::new();
-    for drive in super::index::list_roots() {
-        if stop.load(Ordering::Relaxed) || builder.errored() {
-            break;
-        }
-        if scan_drive_mft(&drive, builder, stop, filter, names).is_none() {
-            uncovered.push(drive);
-        }
-    }
-    uncovered
-}
-
-/// 非 Windows 平台无 MFT：所有盘都算「没覆盖」，由调用方逐层遍历。
-#[cfg(not(windows))]
-pub fn build_via_mft(
-    _builder: &mut Builder,
-    _stop: &AtomicBool,
-    _filter: &super::filter::IndexFilter,
-    _names: &DirNames,
-) -> Vec<PathBuf> {
-    super::index::list_roots()
-}
-
 /// 解析单个盘的 MFT/USN 并写入索引；该盘不可用时返回 `None`。
 #[cfg(windows)]
-fn scan_drive_mft(
+pub(crate) fn scan_drive_mft(
     drive: &Path,
     builder: &mut Builder,
     stop: &AtomicBool,

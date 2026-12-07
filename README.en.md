@@ -21,6 +21,16 @@ A Windows file manager.
 
 <p align="center"><img src="preview.png" alt="preview" /></p>
 
+## Contributing
+
+Rove is maintained by one person in their spare time, so **only pull requests are accepted**: issues are limited to collaborators. If you want something changed, send a PR.
+
+**AI-assisted code is welcome.** Whatever you use — Claude Code, Copilot, anything else — the only requirement is that you understand what the patch does and are willing to stand behind it. Please make sure `cargo build` passes locally before opening the PR.
+
+Build steps, commit-message style and code conventions are in [AGENTS.md](AGENTS.md).
+
+---
+
 ## Sponsor
 
 If this project has been useful to you, you can buy the author a coffee ☕️

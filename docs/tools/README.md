@@ -42,6 +42,10 @@ shell 扩展（`RarExtPackage.msix` 里的 `desktop5:Verb Clsid="b41db860-64e4-1
 
 ## 脚本说明
 
+`probe-index-refresh.ps1` 验证两条索引行为，只读日志、不截图：索引过期后「搜索时才补一轮」，
+以及重建期间照常能搜（旧索引一直服务到新索引换上去）。
+它自己起隔离的 `APPDATA` / `LOCALAPPDATA`，跑一次约 90 秒（要等索引过一分钟）。
+
 `capture-winrar-context-menu.ps1` 是纯 ASCII 的：Windows PowerShell 5.1 读无 BOM 的
 `.ps1` 时按 ANSI 解码，文件里带中文会把字符串字面量截断，直接报
 `The string is missing the terminator`。
