@@ -1034,6 +1034,10 @@ export component SettingsPage inherits Rectangle {
     /// 更新检查状态文案（空 = 还没查过）+ 是否发现新版本。
     in property <string> update-status: "";
     in property <bool> update-available: false;
+    /// 新版已经下载好：按钮文案变成「立即重启」。
+    in property <bool> update-ready: false;
+    /// 下载进度那行（「正在下载 42%」/「已经下载 v0.1.6」；空 = 不占位）。
+    in property <string> download-status: "";
     in property <[AboutItem]> update-notes: [];
     /// 关于页里点到的链接。
     callback about_open_link(string);
@@ -2950,12 +2954,17 @@ export component SettingsPage inherits Rectangle {
                             height: 26px;
                             border-radius: 6px;
                             border-width: 1px;
-                            border-color: Theme.border;
-                            background: upd-ta.has-hover ? Theme.bg-hover : Theme.bg-input;
+                            // 新版下好了：按钮变成主题色的「立即重启」，跟普通描边按钮
+                            // 区分开 —— 这一步会关掉并重开程序，得让人看出它是主操作。
+                            border-color: root.update-ready ? Theme.accent : Theme.border;
+                            background: root.update-ready
+                                ? (upd-ta.has-hover ? Theme.accent-hover : Theme.accent)
+                                : (upd-ta.has-hover ? Theme.bg-hover : Theme.bg-input);
+                            animate background, border-color { duration: 120ms; easing: ease-out; }
 
                             upd-txt := Text {
-                                text: I18n.strings[413];
-                                color: Theme.text-primary;
+                                text: root.update-ready ? I18n.strings[453] : I18n.strings[413];
+                                color: root.update-ready ? Theme.accent-text : Theme.text-primary;
                                 font-size: 12px;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
@@ -2995,6 +3004,18 @@ export component SettingsPage inherits Rectangle {
                                 clicked => { root.about_copy_clicked(); }
                             }
                         }
+                    }
+
+                    // 自动更新的下载进度：「正在下载 42%」，下完变成
+                    // 「已经下载 v0.1.6」，上面那个按钮这时是「立即重启」。
+                    if (root.download-status != "") : Text {
+                        text: root.download-status;
+                        // 下载中=次要文字色；下好了走主题色（暗紫 / 亮绿），
+                        // 和按钮一起成为「可以动手了」的信号。
+                        color: root.update-ready ? Theme.accent : Theme.text-secondary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        width: 100%;
                     }
 
                     // 更新状态（查到新版本 / 已是最新 / 检查中）。

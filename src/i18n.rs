@@ -433,8 +433,8 @@ pub const ZH: &[&str] = &[
     "已是最新版本",       // 415
     "发现新版本 {}",      // 416
     "打开发布页",         // 417
-    "自动检查更新",       // 418
-    "启动后查一次 GitHub 上的正式版；失败不重试，也可以手动检查", // 419
+    "自动更新",           // 418
+    "启动后查一次 GitHub 上的正式版，有新版自动下载，点「立即重启」换新", // 419
     "新版本更新内容",     // 420
     "压缩到zip",          // 421
     "发现新版本 {}，点击查看更新", // 422
@@ -468,6 +468,14 @@ pub const ZH: &[&str] = &[
     "索引服务已卸载",
     "索引服务没能卸载，稍后可以再试一次",
     "索引服务的程序还是旧版，请在设置里把「读 NTFS 目录总表」关掉再打开一次",
+    "立即重启",
+    "正在下载 {}%",
+    "已经下载 {}",
+    "替换程序失败，请手动下载新版本",
+    "正在重启以使用新版",
+    "新版已就位，重新打开 Rove 即可",
+    "发现新版本 {}，正在下载 {}%",
+    "已经下载 {}，点击立即重启",
 ];
 
 pub const EN: &[&str] = &[
@@ -890,8 +898,8 @@ pub const EN: &[&str] = &[
     "You're up to date",  // 415
     "Version {} is available", // 416
     "Open release page",  // 417
-    "Check for updates automatically", // 418
-    "Checks GitHub once per launch; no retry on failure, and you can always check manually", // 419
+    "Update automatically", // 418
+    "Checks GitHub once per launch and downloads a new version; use Restart now to switch", // 419
     "What's new",         // 420
     "Compress to zip",    // 421
     "Version {} is available, click for details", // 422
@@ -926,6 +934,14 @@ pub const EN: &[&str] = &[
     "Index service removed",
     "The index service could not be removed; try again later",
     "The index service is running an older build; turn 「Read the NTFS file table」 off and on again in Settings",
+    "Restart now",
+    "Downloading {}%",
+    "Downloaded {}",
+    "Couldn't replace the program; download the new version manually",
+    "Restarting to use the new version",
+    "The new version is in place; open Rove again to use it",
+    "Version {} is available, downloading {}%",
+    "Downloaded {}; click to restart now",
 ];
 
 /// 把设置里的语言选项解析成实际使用的字典。
@@ -1044,6 +1060,15 @@ mod tests {
     #[test]
     fn dictionaries_are_aligned() {
         assert_eq!(ZH.len(), EN.len());
+        // 更新下载相关的四句（追加在末尾，453–456）。
+        assert_eq!(ZH[418], "自动更新");
+        assert_eq!(EN[418], "Update automatically");
+        assert_eq!(ZH[453], "立即重启");
+        assert_eq!(EN[453], "Restart now");
+        assert_eq!(ZH[454], "正在下载 {}%");
+        assert_eq!(EN[455], "Downloaded {}");
+        assert_eq!(EN[456], "Couldn't replace the program; download the new version manually");
+        assert_eq!(ZH[457], "正在重启以使用新版");
         assert_eq!(ZH[79], "通用");
         assert_eq!(EN[79], "General");
         assert_eq!(ZH[85], "显示语言");

@@ -6250,11 +6250,8 @@ impl App {
 
     /// 带 `{}` 占位符的文案：按顺序替换（中英共用同一模板）。
     fn trf(&self, zh: &str, args: &[String]) -> String {
-        let mut s = self.tr(zh).to_string();
-        for a in args {
-            s = s.replace("{}", a);
-        }
-        s
+        let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+        fill_template(&self.tr(zh), &refs)
     }
 
     /// 类型徽标文案：字典没有的「XXX 文件」兜底成英文 "XXX file"。
@@ -13787,6 +13784,8 @@ impl App {
         }
         let ui = self.ui.as_weak();
         let lang = self.config.language.clone();
+        // 「自动更新」开着才有资格自己下载；关着时仍然只是提示一下。
+        let auto_download = self.config.check_updates;
         let tr = |key: &str| self.tr(key).to_string();
         let checking = tr("检查中…");
         let up_to_date = tr("已是最新版本");
@@ -13824,7 +13823,7 @@ impl App {
                         SESSION.with(|slot| {
                             if let Some(app) = slot.borrow().as_ref() {
                                 if let Ok(mut app) = app.try_borrow_mut() {
-                                    app.update_items = release.items;
+                                    app.update_items = release.items.clone();
                                     app.update_notice = notice;
                                 }
                             }
@@ -13833,6 +13832,10 @@ impl App {
                         // 关于页那句自己就是打开发布页的入口（发布页按钮没了）。
                         let msg: SharedString = found_page.replace("{}", &release.version).into();
                         ui.set_update_status(msg.clone());
+                        // 开着「自动更新」就直接下，下完按钮会变成「立即重启」。
+                        if auto_download {
+                            start_update_download(release.clone());
+                        }
                         // 状态栏也要说一声：自动检查是后台触发的，用户不会主动去
                         // 「设置 → 关于」看，只在那一页写状态等于没提示。
                         //
@@ -13840,7 +13843,10 @@ impl App {
                         // 就撤掉，用户大概率没看见。这条就一直挂在状态栏，直到被
                         // 别的消息顶掉；`--background`（静默自启动）时窗口是隐藏的，
                         // 状态栏根本看不到，留到托盘打开时再补（见 push_update_notice）。
-                        if ui.window().is_visible() {
+                        // 自动更新已经在跑（从缓存恢复时下载会早于这次查询开始）：
+                        // 状态栏那时挂着「正在下载 42%」，再写回这句会让进度消失，
+                        // 直到下一个 5% 台阶才回来。
+                        if ui.window().is_visible() && !update_download_active() {
                             ui.set_status_danger(false);
                             ui.set_status_job(toast.clone());
                         }
@@ -13895,7 +13901,7 @@ impl App {
         logln!("[update] 缓存里还有新版本 {}", release.version);
         self.update_items = release.items.clone();
         let avail = self.about_avail();
-        let notes = Self::about_items_model(release.items, &self.config.language, avail);
+        let notes = Self::about_items_model(release.items.clone(), &self.config.language, avail);
         self.ui.set_update_url(release.url.clone().into());
         self.ui.set_update_notes(notes);
         self.ui.set_update_available(true);
@@ -13906,6 +13912,10 @@ impl App {
         self.update_notice = self
             .tr("发现新版本 {}，点击查看更新")
             .replace("{}", &release.version);
+        // 上次查到之后没下完（或者根本没下）：这次接着下。
+        if self.config.check_updates {
+            start_update_download(release);
+        }
     }
 
     /// 把「发现新版本…」重新摆到状态栏。
@@ -13919,6 +13929,207 @@ impl App {
         }
         self.ui
             .set_status_job(self.update_notice.clone().into());
+    }
+
+    /// 新版是不是已经下好在本地（关于页按钮该显示「立即重启」）。
+    fn update_ready(&self) -> bool {
+        UPDATE_DL
+            .lock()
+            .map(|state| state.state == UPDATE_DL_READY)
+            .unwrap_or(false)
+    }
+
+    /// 把下载状态推到关于页：下载中是百分比，下完了是「已经下载 vX」，
+    /// 同时按钮文案从「检查更新」换成「立即重启」。
+    ///
+    /// 每 40 毫秒被叫一次，所以值没变就直接返回，不碰 slint 的属性。
+    fn poll_update_download(&mut self) {
+        let (state, pct, version) = match UPDATE_DL.lock() {
+            Ok(state) => (state.state, state.pct, state.version.clone()),
+            Err(_) => return,
+        };
+        let changed = match update_dl_shown().lock() {
+            Ok(mut shown) => {
+                let key = (state, pct, version.clone());
+                if *shown == key {
+                    false
+                } else {
+                    let previous = shown.0;
+                    *shown = key;
+                    // 状态换了（开始下 / 下完了 / 这一轮没成）就把状态栏那一档
+                    // 从头算：上一轮留下的「已经写到第几档」不能继续用，否则新一轮
+                    // 从 0% 起步时那句「正在下载」根本推不出去。
+                    if previous != state {
+                        UPDATE_DL_BAR.with(|bar| {
+                            *bar.borrow_mut() = (false, 255, String::new());
+                        });
+                    }
+                    true
+                }
+            }
+            Err(_) => false,
+        };
+        if !changed {
+            return;
+        }
+        match state {
+            UPDATE_DL_RUNNING => {
+                self.ui.set_update_ready(false);
+                let text = self.tr("正在下载 {}%").replace("{}", &pct.to_string());
+                self.ui.set_download_status(text.into());
+                // 状态栏那条按 5% 一档改：百分比每跳一下就重排一次状态栏没必要，
+                // 而且跳得太快看起来像在抖。
+                self.push_download_progress(&version, pct, false);
+            }
+            UPDATE_DL_READY => {
+                self.ui.set_update_ready(true);
+                let text = self.tr("已经下载 {}").replace("{}", &version);
+                self.ui.set_download_status(text.into());
+                self.push_download_progress(&version, 100, true);
+            }
+            _ => {
+                self.ui.set_update_ready(false);
+                self.ui.set_download_status(SharedString::default());
+                // 这一轮没下成：状态栏那句「正在下载 42%」不能一直挂着，退回
+                // 「发现新版本…」——不然它永远停在某个百分比上。
+                if !version.is_empty() {
+                    self.reset_download_notice(&version);
+                }
+            }
+        }
+    }
+
+    /// 忘掉「上次推给界面的是哪一档」，让下一次轮询无条件重写一遍。
+    ///
+    /// 会话（窗口）销毁重建后必须调：界面是新的、去重状态是旧的。
+    fn forget_update_push_state(&self) {
+        if let Ok(mut shown) = update_dl_shown().lock() {
+            *shown = (UPDATE_DL_IDLE, 255, String::new());
+        }
+        UPDATE_DL_BAR.with(|bar| {
+            *bar.borrow_mut() = (false, 255, String::new());
+        });
+    }
+
+    /// 下载没成 / 状态回退时，把状态栏那句恢复成「发现新版本 {}，点击查看更新」。
+    fn reset_download_notice(&mut self, version: &str) {
+        let text: SharedString =
+            fill_template(&self.tr("发现新版本 {}，点击查看更新"), &[version]).into();
+        if text.to_string() != self.update_notice {
+            let ours = self.ui.get_status_job().to_string();
+            if ours == self.update_notice || ours.is_empty() {
+                self.ui.set_status_job(text.clone());
+            }
+            self.update_notice = text.to_string();
+        }
+    }
+
+    /// 状态栏那条「发现新版本…」随下载进度改口。
+    ///
+    /// 下载中是「发现新版本 {}，正在下载 42%」（5% 一档），下完是「已经下载 {}，
+    /// 点击立即重启」——点它就直接换新版重启（见 `on_status_job_clicked`）。
+    /// 记进 `update_notice`：窗口重开时由 `push_update_notice` 补回最新那一句。
+    fn push_download_progress(&mut self, version: &str, pct: u8, ready: bool) {
+        let bucket = if ready { 20 } else { pct / 5 };
+        let unchanged = UPDATE_DL_BAR.with(|shown| {
+            let mut shown = shown.borrow_mut();
+            let key = (ready, bucket, version.to_string());
+            if *shown == key {
+                false
+            } else {
+                *shown = key;
+                true
+            }
+        });
+        if !unchanged {
+            return;
+        }
+        let pct_text = pct.to_string();
+        let text: SharedString = if ready {
+            fill_template(&self.tr("已经下载 {}，点击立即重启"), &[version]).into()
+        } else {
+            fill_template(&self.tr("发现新版本 {}，正在下载 {}%"), &[version, &pct_text]).into()
+        };
+        // 只在状态栏还挂着我们上一句、或者本来就是空的时才动它：
+        // 用户正在看「复制了 3 个文件」之类的反馈时不该被下载进度顶掉。
+        // 下载完成是终态，值得打断一次。
+        let ours = self.ui.get_status_job().to_string();
+        if ready || ours.is_empty() || ours == self.update_notice {
+            self.ui.set_status_danger(false);
+            self.ui.set_status_job(text.clone());
+        }
+        self.update_notice = text.to_string();
+    }
+
+    /// 换成新版并重启（用户点了「立即重启」）。
+    ///
+    /// 换文件本身很快（改名 + 放入），但「等新进程走到交接点」要几秒，这一步
+    /// 放到后台线程里做 —— 在界面线程上等会让窗口卡住，看起来像死掉。
+    fn restart_into_update(&mut self) {
+        let ready = match UPDATE_DL.lock() {
+            Ok(state) if state.state == UPDATE_DL_READY => state.path.clone(),
+            _ => None,
+        };
+        let Some(path) = ready else { return };
+        // 状态栏那句和关于页的按钮是两个入口，手快点两下会同时走到这里：
+        // 第二次时文件已经被搬走了，会报一句「替换程序失败」把好局搅黄。
+        if UPDATE_RESTARTING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        // 界面先给一句话，真正的活全在后台线程：这里要改名 + 可能复制几十 MB
+        // 的 exe（下载目录和程序不在一个盘时），放界面线程上会白卡一下。
+        self.ui.set_status_danger(false);
+        let msg = self.tr("正在重启以使用新版");
+        self.set_status_job(msg);
+        let ui = self.ui.as_weak();
+        let failed_replace = self.tr("替换程序失败，请手动下载新版本").to_string();
+        let failed_start = self.tr("新版已就位，重新打开 Rove 即可").to_string();
+        spawn_detached(move || {
+            if !path.is_file() {
+                logal!("[update] 下载好的文件不在了：{}", path.display());
+                fail_install(&ui, &failed_replace, "文件不在了");
+                return;
+            }
+            match install_update_exe(&path) {
+                Ok(old) => logln!("[update] 新版已就位，旧程序留档 {}", old.display()),
+                Err(err) => {
+                    logal!("!! [update] 换新失败：{err}");
+                    fail_install(&ui, &failed_replace, &err);
+                    return;
+                }
+            }
+            // 新进程带界面起来：用户点的是「立即重启」，不该只留个托盘图标。
+            let marker = restart_marker_path();
+            let Some(mut child) = spawn_handoff_child(false) else {
+                logal!("[update] 新版已就位，但新进程没起来");
+                let text = failed_start.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui.upgrade() {
+                        ui.set_status_danger(true);
+                        ui.set_status_job(text.as_str().into());
+                    }
+                });
+                return;
+            };
+            for _ in 0..80 {
+                std::thread::sleep(Duration::from_millis(100));
+                if marker.exists() {
+                    logln!("[update] 新进程已就位，退出旧进程");
+                    hard_exit();
+                }
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+            }
+            logal!("[update] 新进程没走到交接点；新版已在盘上，下次启动生效");
+            let text = failed_start.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = ui.upgrade() {
+                    ui.set_status_danger(true);
+                    ui.set_status_job(text.as_str().into());
+                }
+            });
+        });
     }
 
     /// 窗口尺寸变化后重排关于页（防抖 200ms：拖拽缩放会连发一串事件）。
@@ -20515,6 +20726,13 @@ fn setup_timers(app: &Rc<RefCell<App>>) {
         }
     }
 
+    // 自动更新的下载进度：百分比 / 「已经下载 vX」/ 按钮换成「立即重启」。
+    if let Some(app) = SESSION.with(|slot| slot.borrow().clone()) {
+        if let Ok(mut app) = app.try_borrow_mut() {
+            app.poll_update_download();
+        }
+    }
+
     // 合并窗口到点则触发索引重建（设置页连续改多项只重建一次）。
     // 触发了就先把话写进状态栏：设置页里改开关 / 改排除也会重建，用户得看得见
     // 进度（完成时由 `finish_index_rescan` 换成结果）。
@@ -22664,12 +22882,18 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         });
     }
 
-    // 「检查更新」按钮：手动查一次（后台线程，UI 不等）。
+    // 关于页那个按钮：没下好时是「检查更新」（手动查一次，后台线程，UI 不等），
+    // 下好了就变成「立即重启」——点它直接换成新版并重启。
     {
         let app = Rc::downgrade(app);
         upgrade().on_check_update_clicked(move || {
             let Some(app) = app.upgrade() else { return };
-            app.borrow_mut().spawn_update_check(true);
+            let Ok(mut app) = app.try_borrow_mut() else { return };
+            if app.update_ready() {
+                app.restart_into_update();
+                return;
+            }
+            app.spawn_update_check(true);
         });
     }
 
@@ -22712,8 +22936,17 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
                 !app.update_notice.is_empty() && app.update_notice == text
             };
             if is_update_notice {
-                // 不清 `update_notice`：这条还挂在状态栏上，再点就还是「去关于页」。
-                // 只有检查结果变了（已是最新）或者显示被别的消息顶掉才算结束。
+                // 新版已经下好在本地：点这一句就是「立即重启」，不用再跑去关于页。
+                let ready = app.try_borrow().map(|app| app.update_ready()).unwrap_or(false);
+                if ready {
+                    if let Ok(mut app) = app.try_borrow_mut() {
+                        app.restart_into_update();
+                    }
+                    return;
+                }
+                // 还没下好：不清 `update_notice`，这条还挂在状态栏上，再点就还是
+                // 「去关于页」。只有检查结果变了（已是最新）或者显示被别的消息
+                // 顶掉才算结束。
                 app.borrow_mut().open_settings_page(crate::state::SettingsSubpage::About, true);
                 return;
             }
@@ -25059,6 +25292,84 @@ fn wait_for_pid_exit(_pid: u32, _timeout: Duration) -> bool {
     true
 }
 
+/// 清掉上一次更新留下的 `<exe>.old`。
+///
+/// 更新时正在运行的映像不能覆盖、只能改名，于是旧程序被留在旁边当 `.old`。
+/// 换好之后它就没用了，但**不能在主路径上删**：
+/// - 换代重启时，新进程起来的那一刻旧进程还活着（我们正是等旧进程放开单实例
+///   管道才退出的），那个文件的映像还挂着，当场删会被系统拒绝；
+/// - 所以放后台线程重试几秒 —— 旧进程一退出就删掉。
+fn spawn_stale_exe_cleanup() {
+    #[cfg(windows)]
+    {
+        let Ok(exe) = std::env::current_exe() else { return };
+        let stale = exe.with_extension("exe.old");
+        let downloads = rove_data_dir().join("update");
+        // 存在性检查也放线程里：启动路径上不碰文件系统（外接盘 / 网络配置
+        // 目录上的一次 metadata 就能把窗口拖慢半秒）。
+        spawn_detached(move || {
+            if stale.is_file() {
+                remove_stale_exe(&stale);
+            }
+            if downloads.is_dir() {
+                prune_update_dir(&downloads);
+            }
+        });
+    }
+}
+
+/// 删除 `update\` 里再也不会用到的东西：所有 `.part`（下到一半的）和所有
+/// 不高于当前版本的 `rove-<版本>.exe`（已经装上、或者被新版本顶掉的）。
+///
+/// 只认这两种名字，别的东西一律不动 —— 万一下载目录里放了别的文件，不该被
+/// 我们顺手删掉。
+fn prune_update_dir(dir: &std::path::Path) {
+    let mut removed = 0usize;
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        if !stale_download(name, crate::about::VERSION) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        logln!("[update] 清掉 {} 个用不到的下载文件（{}）", removed, dir.display());
+    }
+}
+
+/// 下载目录里的这个文件名还有用吗？没用 = 可以删。
+fn stale_download(name: &str, current: &str) -> bool {
+    if name.ends_with(".part") {
+        return true;
+    }
+    // 比当前版本新的那份要留着：那是「已下载、等重启」的。
+    match name.strip_prefix("rove-").and_then(|n| n.strip_suffix(".exe")) {
+        Some(version) => !crate::update::is_newer(version, current),
+        None => false,
+    }
+}
+
+/// 删掉上一次更新留下的 `<exe>.old`，删不掉就等着（旧进程可能还在退出）。
+fn remove_stale_exe(stale: &std::path::Path) {
+    for attempt in 1..=20 {
+        match std::fs::remove_file(stale) {
+            Ok(()) => {
+                logln!("[update] 清掉旧程序 {}", stale.display());
+                return;
+            }
+            Err(err) if attempt == 20 => {
+                logal!("[update] 旧程序删不掉（{err}）：{}", stale.display());
+            }
+            // 旧进程还在退出：等它把映像放开。
+            Err(_) => std::thread::sleep(Duration::from_millis(250)),
+        }
+    }
+}
+
 /// 静默重启的交接标记文件（`%LOCALAPPDATA%\Rove\restart.ok`）。
 fn restart_marker_path() -> PathBuf {
     rove_data_dir().join("restart.ok")
@@ -25190,7 +25501,7 @@ fn spawn_destroy_guard(job_running: bool) {
             logal!("[close] 销毁会话 8 秒没完成，硬终止本进程（免得霸占 IPC 和托盘图标）");
             if !QUITTING.load(std::sync::atomic::Ordering::Acquire) {
                 let marker = restart_marker_path();
-                if spawn_handoff_child().is_some() {
+                if spawn_handoff_child(true).is_some() {
                     // 给接班进程两秒走到交接点，之后再硬退出（退出本身可能卡死）。
                     for _ in 0..20 {
                         std::thread::sleep(Duration::from_millis(100));
@@ -25205,15 +25516,21 @@ fn spawn_destroy_guard(job_running: bool) {
 }
 
 /// 只负责拉起接班进程并等它就位（不等本进程退出）。返回子进程句柄。
-fn spawn_handoff_child() -> Option<std::process::Child> {
+///
+/// `background` = 新进程不带界面起来（用户没在等窗口，比如关窗口时换进程清干净）。
+/// 换成新版之后重启时**不能**带它：用户点了「立即重启」，就是要看到窗口回来。
+fn spawn_handoff_child(background: bool) -> Option<std::process::Child> {
     let Ok(exe) = std::env::current_exe() else {
         logal!("[restart] 拿不到自身路径，放弃重启");
         return None;
     };
     let marker = restart_marker_path();
     let _ = std::fs::remove_file(&marker);
-    let child = std::process::Command::new(&exe)
-        .arg("--background")
+    let mut cmd = std::process::Command::new(&exe);
+    if background {
+        cmd.arg("--background");
+    }
+    let child = cmd
         .arg("--await-pipe")
         .arg("--await-pid")
         .arg(std::process::id().to_string())
@@ -25224,7 +25541,7 @@ fn spawn_handoff_child() -> Option<std::process::Child> {
 
 fn restart_handoff() {
     let marker = restart_marker_path();
-    let Some(mut child) = spawn_handoff_child() else {
+    let Some(mut child) = spawn_handoff_child(true) else {
         logal!("[restart] 子进程启动失败，继续用旧进程");
         return;
     };
@@ -25262,6 +25579,214 @@ thread_local! {
 /// 更新」再也点不动。原子量没有这个问题。
 static UPDATE_CHECKING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// 自动更新的下载进度。
+///
+/// 关于页那行文字和「检查更新 / 立即重启」按钮都看它：下载中显示百分比，
+/// 下完就把按钮换成「立即重启」。`IDLE` 时界面什么都不显示。
+const UPDATE_DL_IDLE: u8 = 0;
+const UPDATE_DL_RUNNING: u8 = 1;
+const UPDATE_DL_READY: u8 = 2;
+
+struct UpdateDownload {
+    state: u8,
+    /// 0–100；`READY` 时是 100。
+    pct: u8,
+    version: String,
+    /// 下好的文件（`READY` 时才有）。
+    path: Option<PathBuf>,
+}
+
+static UPDATE_DL: std::sync::Mutex<UpdateDownload> = std::sync::Mutex::new(UpdateDownload {
+    state: UPDATE_DL_IDLE,
+    pct: 0,
+    version: String::new(),
+    path: None,
+});
+
+thread_local! {
+    /// 状态栏那条已经写到第几档（`(下好了, 5% 一档, 版本)`）。
+    static UPDATE_DL_BAR: std::cell::RefCell<(bool, u8, String)> =
+        const { std::cell::RefCell::new((false, 255, String::new())) };
+}
+
+/// 上一次推给界面的下载状态（值没变就不写 slint，免得每 40 毫秒重排一次关于页）。
+fn update_dl_shown() -> &'static std::sync::Mutex<(u8, u8, String)> {
+    static SHOWN: std::sync::Mutex<(u8, u8, String)> =
+        std::sync::Mutex::new((UPDATE_DL_IDLE, 0, String::new()));
+    &SHOWN
+}
+
+/// 按顺序填文案里的 `{}`：一次只填一个占位符。
+///
+/// 不能用 `str::replace`：它会把**所有** `{}` 都换成同一个值，于是
+/// 「发现新版本 {}，正在下载 {}%」会变成「正在下载 0.1.9%」。
+fn fill_template(template: &str, args: &[&str]) -> String {
+    let mut text = template.to_string();
+    for arg in args {
+        text = text.replacen("{}", arg, 1);
+    }
+    text
+}
+
+/// 已经点过「立即重启」，替换/重启只做一次。
+static UPDATE_RESTARTING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 是不是正处在「自动更新」的某个阶段（下载中 / 已下好）。
+fn update_download_active() -> bool {
+    UPDATE_DL
+        .lock()
+        .map(|state| state.state != UPDATE_DL_IDLE)
+        .unwrap_or(false)
+}
+
+/// 下好的新版放这里：`%LOCALAPPDATA%\Rove\update\rove-<版本>.exe`。
+fn update_download_path(version: &str) -> Option<PathBuf> {
+    Some(rove_data_dir().join("update").join(format!("rove-{version}.exe")))
+}
+
+/// 把新版 exe 下到本地（后台线程）。
+///
+/// 下载地址和期望字节数都来自同一次 Release 查询，长度对不上就丢掉 —— 这是
+/// 唯一能做的一致性检查（发布物没有签名可验，见 `crate::update` 模块头）。
+fn start_update_download(release: crate::update::Release) {
+    if release.asset_url.is_empty() {
+        logln!("[update] {} 没有可下载的 exe 资产，只能去发布页手动下", release.version);
+        return;
+    }
+    let Some(dest) = update_download_path(&release.version) else { return };
+    let Ok(mut state) = UPDATE_DL.lock() else { return };
+    // 已经在下的那一版不再开一个；下好的那一版也不再重复下。
+    if state.state == UPDATE_DL_RUNNING || (state.state == UPDATE_DL_READY && state.version == release.version) {
+        return;
+    }
+    state.state = UPDATE_DL_RUNNING;
+    state.pct = 0;
+    state.version = release.version.clone();
+    state.path = None;
+    drop(state);
+
+    let version = release.version.clone();
+    let size = release.asset_size;
+    spawn_detached(move || {
+        // 「上次下完没来得及重启」的检查放这里：`metadata` 是系统调用，
+        // 不放界面线程。文件在、长度也对就直接认，不重下。
+        let already = std::fs::metadata(&dest).map(|m| m.len()).ok();
+        if size > 0 && already == Some(size) {
+            logln!("[update] 新版 {} 已经在本地，不用重下", version);
+            if let Ok(mut state) = UPDATE_DL.lock() {
+                state.state = UPDATE_DL_READY;
+                state.pct = 100;
+                state.path = Some(dest);
+            }
+            return;
+        }
+        logln!("[update] 开始下载 {} → {}", version, dest.display());
+        // 下载这条链路偶尔会当场失败（解析、连上但收不到响应都见过）：重试两次，
+        // 间隔几秒。失败是静默的，没有重试就等于这一轮永远等不到新版。
+        let mut attempt = 0;
+        let result = loop {
+            attempt += 1;
+            let got = crate::update::download(&release.asset_url, &dest, &|done, total| {
+                let pct = if total > 0 {
+                    ((done * 100) / total).min(99) as u8
+                } else {
+                    0
+                };
+                if let Ok(mut state) = UPDATE_DL.lock() {
+                    state.pct = pct;
+                }
+            });
+            match got {
+                Ok(()) => break Ok(()),
+                Err(err) if attempt < 3 => {
+                    logal!("[update] 第 {attempt} 次下载失败（{err}），3 秒后重试");
+                    std::thread::sleep(Duration::from_secs(3));
+                    if let Ok(mut state) = UPDATE_DL.lock() {
+                        state.pct = 0;
+                    }
+                }
+                Err(err) => break Err(err),
+            }
+        };
+        let Ok(mut state) = UPDATE_DL.lock() else { return };
+        let got = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+        match result {
+            Ok(()) if size == 0 || got == size => {
+                logln!("[update] 新版 {} 已下载（{got} 字节），等用户点「立即重启」", version);
+                state.state = UPDATE_DL_READY;
+                state.pct = 100;
+                state.path = Some(dest);
+            }
+            Ok(()) => {
+                logal!("[update] 下载长度不符（{got}/{size} 字节），丢掉");
+                let _ = std::fs::remove_file(&dest);
+                state.state = UPDATE_DL_IDLE;
+                state.pct = 0;
+                state.path = None;
+            }
+            Err(err) => {
+                logal!("[update] 下载失败：{err}");
+                let _ = std::fs::remove_file(&dest);
+                state.state = UPDATE_DL_IDLE;
+                state.pct = 0;
+                state.path = None;
+            }
+        }
+    });
+}
+
+/// 换版失败后的收尾：状态退回「没下载」，状态栏说清原因。
+///
+/// 关于页那两处（按钮文案、进度行）由下一次轮询按 IDLE 复位，这里只管状态栏。
+fn fail_install(ui: &slint::Weak<MainWindow>, text: &str, reason: &str) {
+    let ui = ui.clone();
+    // 这次没成，允许用户（在重新下载之后）再点一次。
+    UPDATE_RESTARTING.store(false, std::sync::atomic::Ordering::Release);
+    logal!("[update] 换版中止：{reason}");
+    if let Ok(mut state) = UPDATE_DL.lock() {
+        state.state = UPDATE_DL_IDLE;
+        state.path = None;
+    }
+    let text = text.to_string();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = ui.upgrade() {
+            ui.set_status_danger(true);
+            ui.set_status_job(text.as_str().into());
+        }
+    });
+}
+
+/// 把下好的文件换成正式的程序：旧的改名留档、新的就位。
+///
+/// 正在运行的映像**不能覆盖**但**可以改名**，所以顺序是「改名旧 → 放入新」。
+/// 第二步失败就把旧的改回来，宁可这次不更新，也不能留下一个没有程序的快捷方式。
+fn install_update_exe(new_exe: &std::path::Path) -> Result<PathBuf, String> {
+    let current = std::env::current_exe().map_err(|err| format!("拿不到自身路径：{err}"))?;
+    let old = current.with_extension("exe.old");
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(&current, &old).map_err(|err| format!("旧程序改名失败：{err}"))?;
+    // 跨盘时 rename 会失败（下载目录和 exe 可能不在一个盘），退回复制。
+    // 复制成功要把下载目录那份删掉，否则 update\ 里会一直躺着十几 MB。
+    let placed = match std::fs::rename(new_exe, &current) {
+        Ok(()) => Ok(()),
+        Err(_) => match std::fs::copy(new_exe, &current) {
+            Ok(_) => {
+                let _ = std::fs::remove_file(new_exe);
+                Ok(())
+            }
+            Err(err) => Err(err.to_string()),
+        },
+    };
+    match placed {
+        Ok(()) => Ok(old),
+        Err(err) => {
+            let _ = std::fs::rename(&old, &current);
+            Err(format!("新程序就位失败：{err}"))
+        }
+    }
+}
 
 /// 会话销毁从哪一刻开始的（毫秒时间戳，0 = 没在销毁）。卡住时看门狗靠它判死。
 static CLOSING_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -26097,11 +26622,19 @@ fn schedule_views_flush() {
 /// 结果是窗口根本建不起来 —— 表现出来就是「双击没反应」，极难查。
 fn apply_renderer_choice(config: &crate::config::Config) {
     // 环境变量可以强制指定后端（README 里写的应急手段：开 = winit-femtovg，
-    // 关 = winit-software）。只认这两个值：写错一个后端名会让窗口根本建不出来，
-    // 所以无效值一律忽略并记一行日志，不让它把启动搞死。
+    // 关 = winit-software）。只认编进本程序的那个值：写错一个后端名会让窗口根本
+    // 建不出来，所以无效值一律忽略并记一行日志，不让它把启动搞死。
+    //
+    // `winit-skia` 只在编了 skia 特性时才认：本程序自己就会把这个值写进环境
+    // 变量（见下面），换代重启时子进程会原样继承下来 —— 不认它，每次重启都要
+    // 打一行「忽略无效的 SLINT_BACKEND」，看着像出错，其实什么也没发生。
+    let skia_backend = cfg!(feature = "skia");
     if let Some(raw) = std::env::var_os("SLINT_BACKEND") {
         let raw = raw.to_string_lossy().to_string();
-        if raw == "winit-femtovg" || raw == "winit-software" {
+        let known = raw == "winit-femtovg"
+            || raw == "winit-software"
+            || (skia_backend && raw == "winit-skia");
+        if known {
             logln!("[boot] 渲染后端 = {raw}（来自 SLINT_BACKEND，优先于设置里的开关）");
             return;
         }
@@ -26197,6 +26730,7 @@ pub fn run() {
     if std::env::args().any(|a| a == "--index-service") {
         std::process::exit(crate::search::service::run_service());
     }
+
     // 提权帮手：装 / 卸索引服务。只有用户拨动设置里那个开关时才走到这里 ——
     // 一装一卸各弹一次 UAC，之后建索引不再弹。
     if std::env::args().any(|a| a == "--service-install") {
@@ -26219,6 +26753,14 @@ pub fn run() {
         };
         std::process::exit(code);
     }
+
+    // 走到这里说明是正经的界面进程：上面的帮手进程（菜单宿主、建库帮手、
+    // 变更日志追赶、索引服务、装卸帮手）都已经分叉走了。
+    //
+    // 更新留下的 `.old`、`update\` 里用不到的下载文件都在后台线程里清掉。
+    // 必须放在这些分叉**之后**：提权帮手眼里是同一个用户的同一个目录，它会
+    // 把界面进程正在写的 `.part` 当成残留删掉。
+    spawn_stale_exe_cleanup();
 
     // 守护模式启动：拉起 Windows 文件对话框监听器（非 Windows 平台为空实现）。
     crate::sys::dialog_jump::start_daemon();
@@ -26704,6 +27246,47 @@ fn is_self_path(path: &std::path::Path) -> bool {
 /// 会话已存在时的新开标签要求由 `queue_shell_tab` 负责，跟这里无关。
 fn initial_path_opens_new_tab(restored_last_tabs: bool) -> bool {
     restored_last_tabs
+}
+
+#[cfg(test)]
+mod update_prune_tests {
+    use super::stale_download;
+
+    #[test]
+    fn keeps_the_download_that_waits_for_a_restart() {
+        // 比当前版本新：那是「已下载、等重启」的，不能删。
+        assert!(!stale_download("rove-0.1.9.exe", "0.1.5"));
+        // 已经装上（同版本）或者被顶掉的旧下载：删。
+        assert!(stale_download("rove-0.1.9.exe", "0.1.9"));
+        assert!(stale_download("rove-0.1.5.exe", "0.1.9"));
+    }
+
+    #[test]
+    fn removes_partial_downloads_and_ignores_other_files() {
+        assert!(stale_download("rove-0.1.9.part", "0.1.5"));
+        // 不是我们起的名字：一律不动。
+        assert!(!stale_download("notes.txt", "0.1.5"));
+        assert!(!stale_download("rove-0.1.9.exe.bak", "0.1.5"));
+    }
+}
+
+#[cfg(test)]
+mod update_text_tests {
+    use super::fill_template;
+
+    /// 两处占位符必须各填各的：`str::replace` 会把两处都换成同一个值，
+    /// 状态栏那句就会变成「发现新版本 0.1.9，正在下载 0.1.9%」。
+    #[test]
+    fn template_fills_placeholders_in_order() {
+        let text = fill_template("发现新版本 {}，正在下载 {}%", &["0.1.9", "42"]);
+        assert_eq!(text, "发现新版本 0.1.9，正在下载 42%");
+    }
+
+    #[test]
+    fn template_leaves_extra_placeholders_alone() {
+        assert_eq!(fill_template("已重命名 {} 项", &["3"]), "已重命名 3 项");
+        assert_eq!(fill_template("{} and {}", &["a"]), "a and {}");
+    }
 }
 
 #[cfg(test)]
@@ -27306,6 +27889,12 @@ fn create_session(
         app.sync_breadcrumbs();
         app.sync_status();
         // 上次查到的新版本还在缓存里就恢复出来（关窗口会销毁会话，内存里的没了）。
+        //
+        // 顺带把「上次推给界面的是哪一档」忘掉：那两个去重状态是进程级的，
+        // 而界面是新建的（关于页按钮、状态栏都是空的）。不重置的话，从托盘
+        // 重新打开窗口时界面会以为「和上次一样」而什么都不写 —— 结果是下载
+        // 明明完成，关于页却还显示「检查更新」、也没有「已经下载」那行。
+        app.forget_update_push_state();
         app.restore_update_cache();
         app.sync_sidebar();
         // 盘符容量 / 回收站在后台线程取，结果到了再重绘一次侧栏。

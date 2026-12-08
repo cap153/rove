@@ -1,7 +1,13 @@
-//! 检查 GitHub 上有没有新版本（只查正式版，不看 RC / 预览版）。
+//! 检查 GitHub 上有没有新版本（只查正式版，不看 RC / 预览版），并下载对应的 exe。
 //!
-//! 只做「发现 → 提示 → 点开浏览器」这一档：不下载、不替换、不重试。
+//! 「发现 → 下载 → 提示重启」这一档：不自动替换、不重试。替换由调用方在用户
+//! 点了「立即重启」之后才做（那时才有明确的用户动作）。
 //! 调用方负责放到后台线程里跑（这里的函数是阻塞的），失败静默。
+//!
+//! 下载**只校验长度**（GitHub 报的字节数要和新文件一致），不做签名验证：发布
+//! 物没有签名链可验，而 TLS 已经挡住了传输途中的篡改。这一条写在这里是免得
+//! 以后有人以为漏了 —— 真要挡住「发布资产被人换掉」，需要先给自己买代码签名
+//! 证书（届时用 `WinVerifyTrust` 校验指纹即可）。
 //!
 //! 网络走 WinHTTP（系统代理自动生效，不引第三方 HTTP 库），请求：
 //! `GET https://api.github.com/repos/cap153/rove/releases`。
@@ -12,8 +18,8 @@ use windows_sys::Win32::Foundation::BOOL;
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
-    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CONTENT_LENGTH,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 
 /// 仓库坐标（改仓库名时只动这里）。
@@ -30,6 +36,26 @@ pub struct Release {
     pub url: String,
     /// Release 正文解析出来的条目（关于页直接画在「新版本更新内容」下面）。
     pub items: Vec<crate::about::Item>,
+    /// 这个构建该下的那个 exe 的地址（`assets[].browser_download_url`）。
+    ///
+    /// 老缓存里没有这个字段（`default`），当作「只能去发布页手动下」处理。
+    #[serde(default)]
+    pub asset_url: String,
+    /// 那个文件的字节数（下载完成后核对长度用；0 = 不知道）。
+    #[serde(default)]
+    pub asset_size: u64,
+}
+
+/// 该下哪个资产：发布页上两个 exe 名字不同（见 `.github/workflows/release.yml`）。
+///
+/// `rove.exe` = Skia 渲染构建，`rove_.exe` = femtovg 渲染构建。下错也不会崩
+/// （两种渲染后端都能跑），但用户的界面观感会变，所以必须按编译时的后端挑。
+fn asset_name() -> &'static str {
+    if cfg!(feature = "skia") {
+        "rove.exe"
+    } else {
+        "rove_.exe"
+    }
 }
 
 /// Release 正文最多展示多少条：GitHub 上那份正文可能夹着安装说明，画太长没意义。
@@ -115,7 +141,22 @@ fn newest_than(json: &str, current: &str) -> Result<Option<Release>, String> {
                 // 同一套解析（`[修复]` 之类的标签也照样出徽章）。
                 let mut items = crate::about::parse(item["body"].as_str().unwrap_or_default());
                 items.truncate(MAX_ITEMS);
-                best = Some(Release { version, url, items });
+                // 只挑本构建对应的那个文件；找不到就是「没有可下载的资产」，
+                // 关于页仍会给出发布页链接，用户能手动下。
+                let want = asset_name();
+                let mut asset_url = String::new();
+                let mut asset_size = 0u64;
+                if let Some(list) = item["assets"].as_array() {
+                    for asset in list {
+                        if asset["name"].as_str() != Some(want) {
+                            continue;
+                        }
+                        asset_url = asset["browser_download_url"].as_str().unwrap_or_default().to_string();
+                        asset_size = asset["size"].as_u64().unwrap_or(0);
+                        break;
+                    }
+                }
+                best = Some(Release { version, url, items, asset_url, asset_size });
             }
         }
     }
@@ -280,6 +321,171 @@ fn get(path: &str) -> Result<String, String> {
     }
 }
 
+/// 下载上限：exe 一百多 MB 顶天了，再多必是出了问题。
+const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
+/// 下载时读数据的超时（毫秒）：比查询宽松，几十 MB 走慢网络也要给足时间。
+const READ_TIMEOUT_MS: i32 = 60_000;
+
+/// 把 `https://host/path` 拆成主机名和路径（其它协议一律不认）。
+fn split_url(url: &str) -> Result<(String, String), String> {
+    let rest = url.strip_prefix("https://").ok_or("下载地址不是 https")?;
+    let (host, path) = match rest.find('/') {
+        Some(at) => (&rest[..at], &rest[at..]),
+        None => (rest, "/"),
+    };
+    if host.is_empty() {
+        return Err("下载地址没有主机名".into());
+    }
+    Ok((host.to_string(), path.to_string()))
+}
+
+/// 把 `url` 下载到 `dest`，`on_progress(已写字节, 总字节)` 每读一块调一次
+/// （总字节 `0` = 服务端没报长度）。
+///
+/// 先写 `<dest>.part`，字节数对上才改名 —— 半截文件永远不会被当成下载完成。
+/// 重定向不用管：WinHTTP 默认策略就是「https 之间跟随、降级到 http 拒绝」，
+/// GitHub 的发布资产正是跳一次 https。
+pub fn download(
+    url: &str,
+    dest: &std::path::Path,
+    on_progress: &dyn Fn(u64, u64),
+) -> Result<(), String> {
+    let (host, path) = split_url(url)?;
+    let agent = wide(&format!("Rove/{}", crate::about::VERSION));
+    let host_w = wide(&host);
+    let path_w = wide(&path);
+    let verb = wide("GET");
+    let part = dest.with_extension("part");
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir).map_err(|err| format!("建下载目录失败：{err}"))?;
+    }
+
+    unsafe {
+        let session = WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        );
+        if session.is_null() {
+            return Err("WinHttpOpen 失败".into());
+        }
+        let _ = WinHttpSetTimeouts(session, TIMEOUT_MS, TIMEOUT_MS, READ_TIMEOUT_MS, READ_TIMEOUT_MS);
+        let connect = WinHttpConnect(session, host_w.as_ptr(), 443, 0);
+        if connect.is_null() {
+            WinHttpCloseHandle(session);
+            return Err("WinHttpConnect 失败".into());
+        }
+        let request = WinHttpOpenRequest(
+            connect,
+            verb.as_ptr(),
+            path_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        if request.is_null() {
+            WinHttpCloseHandle(connect);
+            WinHttpCloseHandle(session);
+            return Err("WinHttpOpenRequest 失败".into());
+        }
+        let result = (|| -> Result<(), String> {
+            if WinHttpSendRequest(
+                request,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                0,
+                0,
+            ) == 0
+            {
+                return Err("WinHttpSendRequest 失败".into());
+            }
+            if WinHttpReceiveResponse(request, std::ptr::null_mut()) == 0 {
+                return Err("WinHttpReceiveResponse 失败".into());
+            }
+            let mut status: u32 = 0;
+            let mut len = std::mem::size_of::<u32>() as u32;
+            if WinHttpQueryHeaders(
+                request,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                std::ptr::null(),
+                &mut status as *mut u32 as *mut c_void,
+                &mut len,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                return Err("读不到 HTTP 状态码".into());
+            }
+            if status != 200 {
+                return Err(format!("下载返回 HTTP {status}"));
+            }
+            // 长度拿不到就按 0 处理（进度条只显示已下字节数）。
+            let mut total: u32 = 0;
+            let mut len = std::mem::size_of::<u32>() as u32;
+            let _ = WinHttpQueryHeaders(
+                request,
+                WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                std::ptr::null(),
+                &mut total as *mut u32 as *mut c_void,
+                &mut len,
+                std::ptr::null_mut(),
+            );
+            let total = total as u64;
+
+            let mut done: u64 = 0;
+            {
+                use std::io::Write;
+                let file = std::fs::File::create(&part)
+                    .map_err(|err| format!("建下载文件失败：{err}"))?;
+                let mut file = std::io::BufWriter::new(file);
+                let mut chunk = vec![0u8; 64 * 1024];
+                loop {
+                    let mut read: u32 = 0;
+                    if WinHttpReadData(
+                        request,
+                        chunk.as_mut_ptr() as *mut c_void,
+                        chunk.len() as u32,
+                        &mut read,
+                    ) == 0
+                    {
+                        return Err("WinHttpReadData 失败".into());
+                    }
+                    if read == 0 {
+                        break;
+                    }
+                    file.write_all(&chunk[..read as usize])
+                        .map_err(|err| format!("写下载文件失败：{err}"))?;
+                    done += read as u64;
+                    if done > MAX_DOWNLOAD {
+                        return Err("下载内容过大".into());
+                    }
+                    on_progress(done, total);
+                }
+                // 必须先关文件再改名：Windows 上打开着的文件不能改名。
+                file.flush().map_err(|err| format!("写下载文件失败：{err}"))?;
+            }
+            if total > 0 && done != total {
+                let _ = std::fs::remove_file(&part);
+                return Err(format!("下载不完整（{done}/{total} 字节）"));
+            }
+            std::fs::rename(&part, dest).map_err(|err| format!("保存下载文件失败：{err}"))?;
+            Ok(())
+        })();
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connect);
+        WinHttpCloseHandle(session);
+        // 没下成就不留半截文件（否则 `update\` 里会攒下 .part，只能等下次启动扫掉）。
+        if result.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        result
+    }
+}
+
 /// `&str` → UTF-16 + NUL（Win32 的 PCWSTR）。
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -304,6 +510,34 @@ mod tests {
         assert_eq!(texts, ["回收站白屏", "顺手提速", "安装说明：解压即用"]);
         assert_eq!(found.items[0].tag, Some(crate::about::Tag::Fixed));
         assert_eq!(found.items[1].tag, None);
+    }
+
+    #[test]
+    fn picks_the_asset_this_build_runs() {
+        // 发布页上两个 exe 名字不同：只有和本构建对应的那个才是要下的。
+        let body = json(
+            r#"{"tag_name":"v0.1.7","prerelease":false,"draft":false,"html_url":"u","assets":[
+                {"name":"rove.exe","size":111,"browser_download_url":"https://x/rove.exe"},
+                {"name":"rove_.exe","size":222,"browser_download_url":"https://x/rove_.exe"}]}"#,
+        );
+        let found = newest_than(&body, "0.1.5").unwrap().unwrap();
+        if cfg!(feature = "skia") {
+            assert_eq!(found.asset_url, "https://x/rove.exe");
+            assert_eq!(found.asset_size, 111);
+        } else {
+            assert_eq!(found.asset_url, "https://x/rove_.exe");
+            assert_eq!(found.asset_size, 222);
+        }
+    }
+
+    #[test]
+    fn release_without_assets_has_no_download() {
+        let body = json(
+            r#"{"tag_name":"v0.1.7","prerelease":false,"draft":false,"html_url":"u"}"#,
+        );
+        let found = newest_than(&body, "0.1.5").unwrap().unwrap();
+        assert!(found.asset_url.is_empty());
+        assert_eq!(found.asset_size, 0);
     }
 
     #[test]
@@ -335,11 +569,15 @@ mod tests {
                 "- [新功能] 支持 `PeaZip` 与 [rove.exe](https://example/rove.exe)\n\
                  | 项 | 说明 |\n| --- | --- |\n| A | B |",
             ),
+            asset_url: "https://example/rove.exe".into(),
+            asset_size: 1234,
         };
         let text = serde_json::to_string(&release).unwrap();
         let back: Release = serde_json::from_str(&text).unwrap();
         assert_eq!(back.version, release.version);
         assert_eq!(back.url, release.url);
+        assert_eq!(back.asset_url, release.asset_url);
+        assert_eq!(back.asset_size, release.asset_size);
         assert_eq!(back.items.len(), release.items.len());
         for (a, b) in back.items.iter().zip(release.items.iter()) {
             assert_eq!(a.text, b.text);

@@ -119,6 +119,10 @@ export component MainWindow inherits Window {
     callback check_updates_toggled(bool);
     in-out property <string> update-status: "";
     in-out property <bool> update-available: false;
+    /// 自动更新：新版下载完成（关于页按钮变成「立即重启」）。
+    in-out property <bool> update-ready: false;
+    /// 自动更新：下载进度那行文字。
+    in-out property <string> download-status: "";
     // 发现新版本时，Release 正文解析出来的条目。
     in-out property <[AboutItem]> update-notes: [];
     // 关于页里点到的链接（Release 正文里的 markdown 链接）。
@@ -2142,6 +2146,8 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     check_updates_toggled(v) => { root.check_updates_toggled(v); }
                     update-status: root.update-status;
                     update-available: root.update-available;
+                    update-ready: root.update-ready;
+                    download-status: root.download-status;
                     update-notes: root.update-notes;
                     about_open_link(url) => { root.about_open_link(url); }
                     check_update_clicked() => { root.check_update_clicked(); }
