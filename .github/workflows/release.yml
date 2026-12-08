@@ -1,4 +1,8 @@
-# 发布：编译两个渲染器 → 上传两个 exe → 自动填写 Release 正文。
+# 发布：编译两个渲染器 → 上传两个 exe → 自动填写 Release 正文 → 指为 Latest。
+#
+# 「指为 Latest」放在最后一步，而且是客户端判断「有新版本」的唯一依据：
+# 资产没传完就指过去，用户会看到一个下不了的版本。标题跟着换成
+# 「在这下载最新版」，被顶下来的那一版标题改回它自己的版本号。
 #
 # 触发点是「GitHub 上点 Publish release」之后（草稿先建，标签在发布时创建）。
 # 顺序是：先编译，编译全过才上传 + 改正文 —— 编译失败时 Release 保持原样，
@@ -164,3 +168,36 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag || github.event.release.tag_name }}
         run: gh release edit "$TAG" --notes-file /tmp/body.md
+
+      # 全部上传完之后才把这个版本指为 Latest：它是客户端的「发布完成」信号
+      # （客户端只认 /releases/latest，见 src/update.rs），资产没齐就指过去，
+      # 用户会看到一个下不了的版本。顺便把标题换成「在这下载最新版」，
+      # 被顶下来的那一版标题改回它自己的版本号。
+      - name: Mark latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # 草稿没有公开地址，这一步对它没有意义（真机发布时这个 Release 已经公开）。
+          if ! is_pre=$(gh api "repos/${REPO}/releases/tags/${TAG}" --jq '.prerelease' 2>/dev/null); then
+            echo "查不到 ${TAG} 的公开 Release，跳过 Latest 处理"
+            exit 0
+          fi
+          # 预览版永远不指为 Latest（GitHub 也不允许），标题也不动它。
+          if [ "$is_pre" = "true" ]; then
+            echo "预览版 ${TAG} 不指为 Latest"
+            exit 0
+          fi
+          # 先记下现在挂着 Latest 的是哪个版本（一个都没有时该接口是 404）。
+          prev=$(gh api "repos/${REPO}/releases/latest" --jq '.tag_name' 2>/dev/null || true)
+          gh release edit "$TAG" --title '在这下载最新版' --latest
+          if [ -n "$prev" ] && [ "$prev" != "$TAG" ]; then
+            # 只改我们自己写过的那个标题：别人给它起过名字就不要动。
+            prev_title=$(gh api "repos/${REPO}/releases/tags/${prev}" --jq '.name')
+            if [ "$prev_title" = "在这下载最新版" ]; then
+              gh release edit "$prev" --title "$prev"
+              echo "${prev} 改回标题 ${prev}"
+            fi
+          fi
