@@ -14066,14 +14066,25 @@ impl App {
     /// 换文件本身很快（改名 + 放入），但「等新进程走到交接点」要几秒，这一步
     /// 放到后台线程里做 —— 在界面线程上等会让窗口卡住，看起来像死掉。
     fn restart_into_update(&mut self) {
-        let ready = match UPDATE_DL.lock() {
-            Ok(state) if state.state == UPDATE_DL_READY => state.path.clone(),
-            _ => None,
+        let (ready, path) = match UPDATE_DL.lock() {
+            Ok(state) if state.state == UPDATE_DL_READY => (true, state.path.clone()),
+            _ => (false, None),
         };
-        let Some(path) = ready else { return };
+        if !ready {
+            return;
+        }
         // 状态栏那句和关于页的按钮是两个入口，手快点两下会同时走到这里：
         // 第二次时文件已经被搬走了，会报一句「替换程序失败」把好局搅黄。
         if UPDATE_RESTARTING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        // 下载完就已经换好了（见 `apply_downloaded_update`）：这时没有待搬的文件，
+        // 只剩重启这一件事。**不能**因为「没有路径」就当成没下载过 —— 那正是
+        // 「点了立即重启毫无反应」的原因。
+        let applied = UPDATE_APPLIED.load(std::sync::atomic::Ordering::Acquire);
+        if !applied && path.is_none() {
+            logal!("!! [update] 标记已下载但既没换好、也没有待搬的文件");
+            fail_install(&self.ui.as_weak(), &self.tr("替换程序失败，请手动下载新版本"), "状态不一致");
             return;
         }
         // 界面先给一句话，真正的活全在后台线程：这里要改名 + 可能复制几十 MB
@@ -14085,18 +14096,23 @@ impl App {
         let failed_replace = self.tr("替换程序失败，请手动下载新版本").to_string();
         let failed_start = self.tr("新版已就位，重新打开 Rove 即可").to_string();
         spawn_detached(move || {
-            if !path.is_file() {
-                logal!("[update] 下载好的文件不在了：{}", path.display());
-                fail_install(&ui, &failed_replace, "文件不在了");
-                return;
-            }
-            match install_update_exe(&path) {
-                Ok(old) => logln!("[update] 新版已就位，旧程序留档 {}", old.display()),
-                Err(err) => {
-                    logal!("!! [update] 换新失败：{err}");
-                    fail_install(&ui, &failed_replace, &err);
+            if !applied {
+                let Some(path) = path else { return };
+                if !path.is_file() {
+                    logal!("[update] 下载好的文件不在了：{}", path.display());
+                    fail_install(&ui, &failed_replace, "文件不在了");
                     return;
                 }
+                match install_update_exe(&path) {
+                    Ok(old) => logln!("[update] 新版已就位，旧程序留档 {}", old.display()),
+                    Err(err) => {
+                        logal!("!! [update] 换新失败：{err}");
+                        fail_install(&ui, &failed_replace, &err);
+                        return;
+                    }
+                }
+            } else {
+                logln!("[update] 新版早就在盘上了，只重启");
             }
             // 新进程带界面起来：用户点的是「立即重启」，不该只留个托盘图标。
             let marker = restart_marker_path();
@@ -25303,13 +25319,25 @@ fn spawn_stale_exe_cleanup() {
     #[cfg(windows)]
     {
         let Ok(exe) = std::env::current_exe() else { return };
-        let stale = exe.with_extension("exe.old");
+        let archives = archive_candidates(&exe);
         let downloads = rove_data_dir().join("update");
         // 存在性检查也放线程里：启动路径上不碰文件系统（外接盘 / 网络配置
         // 目录上的一次 metadata 就能把窗口拖慢半秒）。
+        let folder = archive_dir(&exe);
         spawn_detached(move || {
-            if stale.is_file() {
-                remove_stale_exe(&stale);
+            let mut removed = 0usize;
+            for archive in &archives {
+                if archive.is_file() {
+                    remove_stale_exe(archive);
+                    removed += 1;
+                }
+            }
+            // 都清干净了就把文件夹也去掉（不强制：里面要是还有别的构建的留档，
+            // 或者用户自己放的东西，删目录会失败，正好留着）。
+            if removed > 0 {
+                if std::fs::remove_dir(&folder).is_ok() {
+                    logln!("[update] 留档清空，去掉 {}", folder.display());
+                }
             }
             if downloads.is_dir() {
                 prune_update_dir(&downloads);
@@ -25353,7 +25381,52 @@ fn stale_download(name: &str, current: &str) -> bool {
     }
 }
 
-/// 删掉上一次更新留下的 `<exe>.old`，删不掉就等着（旧进程可能还在退出）。
+/// 留档放在 exe 同目录的 `rove_old\` 里。
+///
+/// 单独一个文件夹是为了收拾起来简单：留档一次更新只多一个，用户看不出来，
+/// 清理时也不该在文件列表里跟别人的文件混在一起。
+fn archive_dir(exe: &std::path::Path) -> PathBuf {
+    exe.parent()
+        .unwrap_or_else(|| std::path::Path::new(""))
+        .join("rove_old")
+}
+
+/// 留档可能用的几个文件名：`rove_old\rove.exe.old`、`.old2`…`.old4`。
+///
+/// 一般只有第一个。连着出两个版本、用户又一直没重启时，第二份旧程序不能再用
+/// `.old`（那个名字上躺着的正是当前进程的映像，删不掉也改不了名）。
+///
+/// **按 exe 名区分**：同一个目录里可能同时放着两个构建（换渲染后端调试时就是这样），
+/// 清理时各删各的，别把另一份留档删了 —— 那份还可能正给右键菜单子进程用着。
+fn archive_candidates(exe: &std::path::Path) -> Vec<PathBuf> {
+    let Some(name) = exe.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let dir = archive_dir(exe);
+    let mut out = vec![dir.join(format!("{name}.old"))];
+    for n in 2..=4 {
+        out.push(dir.join(format!("{name}.old{n}")));
+    }
+    out
+}
+
+/// 找一个空着的留档名（顺手把已经没用的同名留档删掉）。
+fn free_archive_path(exe: &std::path::Path) -> Option<PathBuf> {
+    // 正在给子进程用的那一份不能动（那正是本进程的映像）。
+    let in_use = CHILD_EXE.lock().ok().and_then(|fixed| fixed.clone());
+    for candidate in archive_candidates(exe) {
+        if in_use.as_deref() == Some(candidate.as_path()) {
+            continue;
+        }
+        let _ = std::fs::remove_file(&candidate);
+        if !candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// 删掉上一次更新留下的留档程序，删不掉就等着（旧进程可能还在退出）。
 fn remove_stale_exe(stale: &std::path::Path) {
     for attempt in 1..=20 {
         match std::fs::remove_file(stale) {
@@ -25633,6 +25706,35 @@ fn fill_template(template: &str, args: &[&str]) -> String {
 static UPDATE_RESTARTING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// 新版是否已经**躺到 exe 的位置上**（下载完就换了，不等用户点按钮）。
+///
+/// 换好之后「立即重启」只剩重启这一件事，不用再搬文件。
+static UPDATE_APPLIED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 换好之后，本进程自己派生的子进程该跑哪个程序。
+///
+/// 换版那一刻起，`<exe>` 已经是新版，而当前进程还在跑旧版的内存映像：
+/// 右键菜单之类的子进程如果照旧按 `<exe>` 起，就会变成「旧版父进程 + 新版
+/// 子进程」两个版本互相说话。这段混合期可能持续到用户下次重启，所以子进程
+/// 统一改用留档的旧程序（`<exe>.old`）。
+static CHILD_EXE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// 派生帮手进程（菜单宿主等）该用哪个 exe：换版之后是留档的旧程序，
+/// 平时就是自己。
+pub(crate) fn child_exe() -> Option<PathBuf> {
+    if let Ok(fixed) = CHILD_EXE.lock() {
+        // 留档要是被用户清掉了（`rove_old` 看起来像垃圾），退回跑当前 exe：
+        // 两个版本混着说话的危险，总好过右键菜单直接弹不出来。
+        if let Some(path) = fixed.as_ref() {
+            if path.is_file() {
+                return Some(path.clone());
+            }
+        }
+    }
+    std::env::current_exe().ok()
+}
+
 /// 是不是正处在「自动更新」的某个阶段（下载中 / 已下好）。
 fn update_download_active() -> bool {
     UPDATE_DL
@@ -25678,8 +25780,10 @@ fn start_update_download(release: crate::update::Release) {
             if let Ok(mut state) = UPDATE_DL.lock() {
                 state.state = UPDATE_DL_READY;
                 state.pct = 100;
-                state.path = Some(dest);
+                state.path = Some(dest.clone());
             }
+            // 上次下完没来得及换就退出了：这次启动补上，别让它一直躺着。
+            apply_downloaded_update(&dest);
             return;
         }
         logln!("[update] 开始下载 {} → {}", version, dest.display());
@@ -25714,10 +25818,16 @@ fn start_update_download(release: crate::update::Release) {
         let got = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
         match result {
             Ok(()) if size == 0 || got == size => {
-                logln!("[update] 新版 {} 已下载（{got} 字节），等用户点「立即重启」", version);
+                logln!("[update] 新版 {} 已下载（{got} 字节）", version);
                 state.state = UPDATE_DL_READY;
                 state.pct = 100;
-                state.path = Some(dest);
+                state.path = Some(dest.clone());
+                drop(state);
+                // 下完就换，不等用户点按钮：很多人根本不点「退出」，是直接关窗口
+                // 或者跟着关机走的。换好之后下次打开就是新版，「立即重启」只是
+                // 现在就用上而已。
+                apply_downloaded_update(&dest);
+                return;
             }
             Ok(()) => {
                 logal!("[update] 下载长度不符（{got}/{size} 字节），丢掉");
@@ -25744,6 +25854,7 @@ fn fail_install(ui: &slint::Weak<MainWindow>, text: &str, reason: &str) {
     let ui = ui.clone();
     // 这次没成，允许用户（在重新下载之后）再点一次。
     UPDATE_RESTARTING.store(false, std::sync::atomic::Ordering::Release);
+    UPDATE_APPLIED.store(false, std::sync::atomic::Ordering::Release);
     logal!("[update] 换版中止：{reason}");
     if let Ok(mut state) = UPDATE_DL.lock() {
         state.state = UPDATE_DL_IDLE;
@@ -25758,14 +25869,45 @@ fn fail_install(ui: &slint::Weak<MainWindow>, text: &str, reason: &str) {
     });
 }
 
+/// 下载完成后立刻把新版换上去（不等用户点按钮）。
+///
+/// 换成了：`UPDATE_APPLIED` 置位，子进程改用留档的旧程序（见 [`child_exe`]）；
+/// 没换成（没写权限、留档删不掉）：保持「已下载」，等用户点「立即重启」时再试
+/// 一次 —— 两条路都留着，哪条走通都行。
+fn apply_downloaded_update(dest: &std::path::Path) {
+    match install_update_exe(dest) {
+        Ok(old) => {
+            logln!("[update] 新版已就位，旧程序留档 {}；下次启动即新版", old.display());
+            if let Ok(mut fixed) = CHILD_EXE.lock() {
+                // 只认第一次换版留下的那一份：那才是本进程正在跑的程序。
+                // 一次会话里连着换两次时，第二次的留档是「上一个磁盘版本」，
+                // 不是内存里的这个，子进程不该去用它。
+                if fixed.is_none() {
+                    *fixed = Some(old);
+                }
+            }
+            UPDATE_APPLIED.store(true, std::sync::atomic::Ordering::Release);
+            if let Ok(mut state) = UPDATE_DL.lock() {
+                // 文件已经搬到 exe 位置了，这里没有可搬的东西了。
+                state.path = None;
+            }
+        }
+        Err(err) => {
+            logal!("[update] 现在就换没换成（{err}），等点「立即重启」时再试");
+        }
+    }
+}
+
 /// 把下好的文件换成正式的程序：旧的改名留档、新的就位。
 ///
 /// 正在运行的映像**不能覆盖**但**可以改名**，所以顺序是「改名旧 → 放入新」。
 /// 第二步失败就把旧的改回来，宁可这次不更新，也不能留下一个没有程序的快捷方式。
 fn install_update_exe(new_exe: &std::path::Path) -> Result<PathBuf, String> {
     let current = std::env::current_exe().map_err(|err| format!("拿不到自身路径：{err}"))?;
-    let old = current.with_extension("exe.old");
-    let _ = std::fs::remove_file(&old);
+    let old = free_archive_path(&current).ok_or("留档文件太多，腾不出名字")?;
+    if let Some(dir) = old.parent() {
+        std::fs::create_dir_all(dir).map_err(|err| format!("建留档目录失败：{err}"))?;
+    }
     std::fs::rename(&current, &old).map_err(|err| format!("旧程序改名失败：{err}"))?;
     // 跨盘时 rename 会失败（下载目录和 exe 可能不在一个盘），退回复制。
     // 复制成功要把下载目录那份删掉，否则 update\ 里会一直躺着十几 MB。
@@ -27246,6 +27388,36 @@ fn is_self_path(path: &std::path::Path) -> bool {
 /// 会话已存在时的新开标签要求由 `queue_shell_tab` 负责，跟这里无关。
 fn initial_path_opens_new_tab(restored_last_tabs: bool) -> bool {
     restored_last_tabs
+}
+
+#[cfg(test)]
+mod update_archive_tests {
+    use super::archive_candidates;
+    use std::path::Path;
+
+    /// 留档名必须挨着 exe、并且第一个就是历史和清理逻辑一直在用的 `.old`。
+    #[test]
+    fn archive_names_follow_the_exe() {
+        let names: Vec<String> = archive_candidates(Path::new("C:/a/rove.exe"))
+            .into_iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "rove.exe.old",
+                "rove.exe.old2",
+                "rove.exe.old3",
+                "rove.exe.old4",
+            ]
+        );
+        // 留档要落在 exe 旁边的 `rove_old\` 里（清理时按这个目录整收）。
+        let first = archive_candidates(Path::new("C:/a/rove.exe"))
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(first.parent().unwrap(), Path::new("C:/a/rove_old"));
+    }
 }
 
 #[cfg(test)]

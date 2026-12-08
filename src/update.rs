@@ -1,8 +1,14 @@
-//! 检查 GitHub 上有没有新版本（只查正式版，不看 RC / 预览版），并下载对应的 exe。
+//! 检查 GitHub 上有没有新版本，并下载对应的 exe。
 //!
-//! 「发现 → 下载 → 提示重启」这一档：不自动替换、不重试。替换由调用方在用户
-//! 点了「立即重启」之后才做（那时才有明确的用户动作）。
-//! 调用方负责放到后台线程里跑（这里的函数是阻塞的），失败静默。
+//! **只认被标成 Latest 的那一份**（`GET /repos/{owner}/{repo}/releases/latest`）：
+//! 发布工作流是「先编译、编译完再上传 exe」，编译期间那个 Release 已经存在但
+//! 一个资产都没有 —— 按「谁版本号大谁算新」去查，那几分钟里就会查到一份下不了
+//! 的新版本。Latest 是人工（或者发布脚本）等资产齐了才指过去的，用它当「发布
+//! 完成」的信号，顺带也过滤掉草稿和预览版。
+//!
+//! 这里只管「查」和「下」：替换由调用方在下完之后做（可能是自动、也可能是用户
+//! 点了「立即重启」）。调用方负责放到后台线程里跑（这里的函数是阻塞的），
+//! 失败由调用方决定要不要重试。
 //!
 //! 下载**只校验长度**（GitHub 报的字节数要和新文件一致），不做签名验证：发布
 //! 物没有签名链可验，而 TLS 已经挡住了传输途中的篡改。这一条写在这里是免得
@@ -105,62 +111,69 @@ pub fn is_newer(version: &str, current: &str) -> bool {
     compare_versions(version, current) == std::cmp::Ordering::Greater
 }
 
-/// 查一次。`Ok(None)` = 已是最新（或没有正式版发布）；`Err` = 网络/解析失败。
+/// 查一次。`Ok(None)` = 已是最新（或没有标记 Latest 的发布）；`Err` = 网络/解析失败。
 pub fn check() -> Result<Option<Release>, String> {
-    let body = get(&format!("/repos/{OWNER_REPO}/releases?per_page=20"))?;
-    newest_than(&body, crate::about::VERSION)
+    let (status, body) = get(&format!("/repos/{OWNER_REPO}/releases/latest"))?;
+    // 仓库一个正式发布都没有时，这个地址返回 404。
+    if status == 404 {
+        return Ok(None);
+    }
+    if status != 200 {
+        return Err(format!("GitHub 返回 HTTP {status}"));
+    }
+    latest_than(&body, crate::about::VERSION)
 }
 
-/// 从 GitHub 的 releases JSON 里挑出「比当前版本新的最新正式版」。
+/// 解析 `/releases/latest` 的响应，判断它值不值得提示 + 有没有可下的文件。
 ///
 /// 单独拆出来是为了能脱离网络做单元测试。
-fn newest_than(json: &str, current: &str) -> Result<Option<Release>, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(json).map_err(|err| format!("解析 Release 列表失败：{err}"))?;
-    let list = value.as_array().ok_or("Release 列表不是数组")?;
-    let mut best: Option<Release> = None;
-    for item in list {
-        // 草稿和预览版一律跳过（用户只要正式版）。
-        if item["draft"].as_bool().unwrap_or(false) || item["prerelease"].as_bool().unwrap_or(false) {
-            continue;
-        }
-        let Some(tag) = item["tag_name"].as_str() else { continue };
-        let version = tag.trim().trim_start_matches(['v', 'V']).to_string();
-        if !is_version(&version) {
-            continue;
-        }
-        // 只有比当前版本新才考虑。
-        if compare_versions(&version, current) != std::cmp::Ordering::Greater {
-            continue;
-        }
-        let url = item["html_url"].as_str().unwrap_or_default().to_string();
-        match &best {
-            Some(existing) if compare_versions(&version, &existing.version) != std::cmp::Ordering::Greater => {}
-            _ => {
-                // 正文和 `docs/releases/<版本>.md` 是同一种极简 markdown，直接用
-                // 同一套解析（`[修复]` 之类的标签也照样出徽章）。
-                let mut items = crate::about::parse(item["body"].as_str().unwrap_or_default());
-                items.truncate(MAX_ITEMS);
-                // 只挑本构建对应的那个文件；找不到就是「没有可下载的资产」，
-                // 关于页仍会给出发布页链接，用户能手动下。
-                let want = asset_name();
-                let mut asset_url = String::new();
-                let mut asset_size = 0u64;
-                if let Some(list) = item["assets"].as_array() {
-                    for asset in list {
-                        if asset["name"].as_str() != Some(want) {
-                            continue;
-                        }
-                        asset_url = asset["browser_download_url"].as_str().unwrap_or_default().to_string();
-                        asset_size = asset["size"].as_u64().unwrap_or(0);
-                        break;
-                    }
-                }
-                best = Some(Release { version, url, items, asset_url, asset_size });
-            }
-        }
+fn latest_than(json: &str, current: &str) -> Result<Option<Release>, String> {
+    let item: serde_json::Value =
+        serde_json::from_str(json).map_err(|err| format!("解析 Release 失败：{err}"))?;
+    Ok(release_of(&item, current))
+}
+
+/// 这一份发布值不值得提示：比当前新、是正式发布、而且**资产已经上传**。
+fn release_of(item: &serde_json::Value, current: &str) -> Option<Release> {
+    // 草稿和预览版一律跳过（用户只要正式版）。
+    if item["draft"].as_bool().unwrap_or(false) || item["prerelease"].as_bool().unwrap_or(false) {
+        return None;
     }
-    Ok(best)
+    let tag = item["tag_name"].as_str()?;
+    let version = tag.trim().trim_start_matches(['v', 'V']).to_string();
+    if !is_version(&version) {
+        return None;
+    }
+    // 只有比当前版本新才考虑。
+    if compare_versions(&version, current) != std::cmp::Ordering::Greater {
+        return None;
+    }
+    // 没有本构建对应的那个文件就当没发：发布脚本是先上传资产再指 Latest，
+    // 万一顺序反了，这里也不至于提示一个下不了的版本。
+    let (asset_url, asset_size) = matching_asset(item)?;
+    // 正文和 `docs/releases/<版本>.md` 是同一种极简 markdown，直接用
+    // 同一套解析（`[修复]` 之类的标签也照样出徽章）。
+    let mut items = crate::about::parse(item["body"].as_str().unwrap_or_default());
+    items.truncate(MAX_ITEMS);
+    Some(Release {
+        version,
+        url: item["html_url"].as_str().unwrap_or_default().to_string(),
+        items,
+        asset_url,
+        asset_size,
+    })
+}
+
+/// 找出本构建该下的那个资产（两种渲染后端在发布页上是两个名字）。
+fn matching_asset(item: &serde_json::Value) -> Option<(String, u64)> {
+    let want = asset_name();
+    let list = item["assets"].as_array()?;
+    let asset = list.iter().find(|a| a["name"].as_str() == Some(want))?;
+    let url = asset["browser_download_url"].as_str()?.to_string();
+    if url.is_empty() {
+        return None;
+    }
+    Some((url, asset["size"].as_u64().unwrap_or(0)))
 }
 
 /// 版本号 `X.Y.Z` 或 `X.Y.Z-预发布`（与 `build.rs` 的规则保持一致）。
@@ -218,8 +231,11 @@ fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-/// 一次 HTTPS GET，返回响应体。非 200 算失败（GitHub 限流是 403/429）。
-fn get(path: &str) -> Result<String, String> {
+/// 一次 HTTPS GET，返回状态码和响应体。
+///
+/// 状态码交给调用方判断：`/releases/latest` 在「一个正式发布都没有」时是 404，
+/// 那是正常情况而不是错误；限流则是 403/429。
+fn get(path: &str) -> Result<(u16, String), String> {
     let agent = wide(&format!("Rove/{}", crate::about::VERSION));
     let host = wide("api.github.com");
     let object = wide(path);
@@ -257,7 +273,7 @@ fn get(path: &str) -> Result<String, String> {
             WinHttpCloseHandle(session);
             return Err("WinHttpOpenRequest 失败".into());
         }
-        let result = (|| -> Result<String, String> {
+        let result = (|| -> Result<(u16, String), String> {
             // GitHub 要求带 User-Agent（上面的 agent 已经带了），Accept 指定 v3 JSON。
             if WinHttpSendRequest(
                 request,
@@ -287,9 +303,6 @@ fn get(path: &str) -> Result<String, String> {
             if ok == 0 {
                 return Err("读不到 HTTP 状态码".into());
             }
-            if status != 200 {
-                return Err(format!("GitHub 返回 HTTP {status}"));
-            }
             let mut body: Vec<u8> = Vec::new();
             loop {
                 let mut chunk = [0u8; 4096];
@@ -312,7 +325,8 @@ fn get(path: &str) -> Result<String, String> {
                     return Err("响应过大".into());
                 }
             }
-            String::from_utf8(body).map_err(|_| "响应不是 UTF-8".into())
+            let text = String::from_utf8(body).map_err(|_| "响应不是 UTF-8".to_string())?;
+            Ok((status as u16, text))
         })();
         WinHttpCloseHandle(request);
         WinHttpCloseHandle(connect);
@@ -495,17 +509,22 @@ fn wide(text: &str) -> Vec<u16> {
 mod tests {
     use super::*;
 
-    fn json(entries: &str) -> String {
-        format!("[{entries}]")
+    /// 两个 exe 的资产片段：`/releases/latest` 的响应里必须是齐的，否则按「没发」算。
+    const ASSETS: &str = r#""assets":[
+        {"name":"rove.exe","size":111,"browser_download_url":"https://x/rove.exe"},
+        {"name":"rove_.exe","size":222,"browser_download_url":"https://x/rove_.exe"}]"#;
+
+    fn release(tag: &str, extra: &str) -> String {
+        format!(r#"{{"tag_name":"{tag}","prerelease":false,"draft":false,"html_url":"u",{ASSETS}{extra}}}"#)
     }
 
     #[test]
     fn picks_newer_stable_release() {
-        let body = json(
-            r#"{"tag_name":"v0.1.7","prerelease":false,"draft":false,"html_url":"u",
-                "body":"- [修复] 回收站白屏\n- 顺手提速\n\n安装说明：解压即用"}"#,
+        let body = release(
+            "v0.1.7",
+            r#","body":"- [修复] 回收站白屏\n- 顺手提速\n\n安装说明：解压即用""#,
         );
-        let found = newest_than(&body, "0.1.5").unwrap().unwrap();
+        let found = latest_than(&body, "0.1.5").unwrap().unwrap();
         let texts: Vec<&str> = found.items.iter().map(|i| i.text.as_str()).collect();
         assert_eq!(texts, ["回收站白屏", "顺手提速", "安装说明：解压即用"]);
         assert_eq!(found.items[0].tag, Some(crate::about::Tag::Fixed));
@@ -515,12 +534,7 @@ mod tests {
     #[test]
     fn picks_the_asset_this_build_runs() {
         // 发布页上两个 exe 名字不同：只有和本构建对应的那个才是要下的。
-        let body = json(
-            r#"{"tag_name":"v0.1.7","prerelease":false,"draft":false,"html_url":"u","assets":[
-                {"name":"rove.exe","size":111,"browser_download_url":"https://x/rove.exe"},
-                {"name":"rove_.exe","size":222,"browser_download_url":"https://x/rove_.exe"}]}"#,
-        );
-        let found = newest_than(&body, "0.1.5").unwrap().unwrap();
+        let found = latest_than(&release("v0.1.7", ""), "0.1.5").unwrap().unwrap();
         if cfg!(feature = "skia") {
             assert_eq!(found.asset_url, "https://x/rove.exe");
             assert_eq!(found.asset_size, 111);
@@ -530,31 +544,33 @@ mod tests {
         }
     }
 
+    /// 发布脚本先上传资产、再指 Latest；万一顺序反了，也不该提示一个下不了的版本。
     #[test]
-    fn release_without_assets_has_no_download() {
-        let body = json(
-            r#"{"tag_name":"v0.1.7","prerelease":false,"draft":false,"html_url":"u"}"#,
-        );
-        let found = newest_than(&body, "0.1.5").unwrap().unwrap();
-        assert!(found.asset_url.is_empty());
-        assert_eq!(found.asset_size, 0);
+    fn release_without_assets_is_not_an_update() {
+        let body = r#"{"tag_name":"v0.2.0","prerelease":false,"draft":false,"html_url":"u","assets":[]}"#;
+        assert!(latest_than(body, "0.1.9").unwrap().is_none());
+        // 只有别的渲染后端那一个也不算。
+        let body = r#"{"tag_name":"v0.2.0","prerelease":false,"draft":false,"html_url":"u",
+            "assets":[{"name":"other.exe","size":1,"browser_download_url":"https://x/o.exe"}]}"#;
+        assert!(latest_than(body, "0.1.9").unwrap().is_none());
     }
 
     #[test]
     fn ignores_prerelease_draft_and_older() {
-        let body = json(
-            r#"{"tag_name":"v0.2.0-rc.1","prerelease":true,"draft":false,"html_url":"u1"},
-               {"tag_name":"v0.1.9","prerelease":false,"draft":true,"html_url":"u2"},
-               {"tag_name":"v0.1.5","prerelease":false,"draft":false,"html_url":"u3"}"#,
-        );
-        assert!(newest_than(&body, "0.1.5").unwrap().is_none());
+        let rc = r#"{"tag_name":"v0.2.0-rc.1","prerelease":true,"draft":false,"html_url":"u","assets":[
+            {"name":"rove.exe","size":1,"browser_download_url":"https://x/a"}]}"#;
+        assert!(latest_than(rc, "0.1.9").unwrap().is_none());
+        let draft = r#"{"tag_name":"v0.2.0","prerelease":false,"draft":true,"html_url":"u","assets":[
+            {"name":"rove.exe","size":1,"browser_download_url":"https://x/a"}]}"#;
+        assert!(latest_than(draft, "0.1.9").unwrap().is_none());
+        // 和当前同版本：不提示。
+        assert!(latest_than(&release("v0.1.9", ""), "0.1.9").unwrap().is_none());
     }
 
     #[test]
     fn release_beats_same_number_prerelease() {
         // 当前是 0.1.6-rc.2，远端 0.1.6 正式版应该算更新。
-        let body = json(r#"{"tag_name":"v0.1.6","prerelease":false,"draft":false,"html_url":"u"}"#);
-        let found = newest_than(&body, "0.1.6-rc.2").unwrap().unwrap();
+        let found = latest_than(&release("v0.1.6", ""), "0.1.6-rc.2").unwrap().unwrap();
         assert_eq!(found.version, "0.1.6");
     }
 

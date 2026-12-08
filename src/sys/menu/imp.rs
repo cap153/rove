@@ -180,7 +180,11 @@ pub(crate) fn open(
 /// 超过管道缓冲区，`write_all` 就要等子进程消费 —— 那是个能卡住 UI 线程的
 /// 阻塞点。交给 `rove-menu-ipc` 线程去做，UI 线程只负责 `CreateProcess`。
 fn launch() -> std::io::Result<(Child, ChildStdin, ChildStdout)> {
-    let exe = std::env::current_exe()?;
+    // 不用 `current_exe()`：自动更新把新版换上去之后，那个路径上的程序已经是
+    // 新版，而本进程还跑着旧版（见 `app::child_exe`）。
+    let exe = crate::app::child_exe().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "拿不到自身路径")
+    })?;
     let spawn = || {
         std::process::Command::new(&exe)
             .arg("--menu-host")
