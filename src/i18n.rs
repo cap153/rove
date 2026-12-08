@@ -459,6 +459,8 @@ pub const ZH: &[&str] = &[
     "这类目录（任意层级）整棵都不会进索引；名字不区分大小写",
     "输入目录名（如 my_program），回车添加",
     "索引重建完成：{} 项（未获管理员授权，本次为普通扫描）",
+    "正在读取全盘索引…",
+    "全盘索引构建中...",
 ];
 
 pub const EN: &[&str] = &[
@@ -908,6 +910,8 @@ pub const EN: &[&str] = &[
     "These folder names are skipped at any depth; matching is case-insensitive",
     "Folder name (e.g. my_program), Enter to add",
     "Index rebuilt: {} entries (no administrator approval, ordinary scan used)",
+    "Reading the search index…",
+    "Building the search index…",
 ];
 
 /// 把设置里的语言选项解析成实际使用的字典。
@@ -1110,6 +1114,11 @@ mod tests {
         assert_eq!(ZH[422], "发现新版本 {}，点击查看更新");
         assert_eq!(EN[422], "Version {} is available, click for details");
         assert_eq!(ZH[423], "发现新版本 {}，点击打开发布页");
+        // 首次全盘搜索要先把索引读进内存：那几秒别写「此文件夹为空」（444）。
+        assert_eq!(ZH[444], "正在读取全盘索引…");
+        assert_eq!(EN[444], "Reading the search index…");
+        assert_eq!(ZH[445], "全盘索引构建中...");
+        assert_eq!(EN[445], "Building the search index…");
         assert_eq!(EN[423], "Version {} is available, click to open the release page");
         assert_eq!(ZH[331], "解压到\"{name}\\\"");
         assert_eq!(EN[331], "Extract to \"{name}\\\"");

@@ -151,12 +151,18 @@ pub struct GlobalIndex {
 #[derive(Default)]
 struct Delta {
     added: Vec<IndexEntry>,
-    /// 已不存在的路径，键是小写全路径（命中时跳过），值保留原始大小写 ——
-    /// 落盘时要用原样路径，拿小写键写下去，读回来连显示路径都会变成小写。
-    removed: std::collections::HashMap<String, PathBuf>,
+    /// 已不存在的路径，键是小写全路径（命中时跳过），值保留原始大小写和
+    /// 「是不是目录」—— 落盘要用原样路径（小写键写下去，读回来连显示路径都会
+    /// 变成小写），是不是目录决定要不要按前缀把子孙一起剔掉。
+    removed: std::collections::HashMap<String, (PathBuf, bool)>,
     /// `added` 里已有的键集合：批量新建（解压一个包）时逐条 `retain` 是 O(n²)，
     /// 这里先问一句「在不在」，绝大多数情况一次哈希就跳过。
     added_keys: std::collections::HashSet<String>,
+    /// 整个目录被删掉（含子目录）：键是「目录\」形式的小写前缀，命中时按前缀剔。
+    ///
+    /// 关着 Rove 时删掉一个装了上万文件的大目录，日志里只有目录自己那一两条记录，
+    /// 子孙不会各来一条 —— 不按前缀剔，那些路径会一直留在结果里，点了才报「找不到」。
+    removed_prefixes: Vec<String>,
 }
 
 impl Delta {
@@ -170,6 +176,7 @@ impl Delta {
         self.added.clear();
         self.removed.clear();
         self.added_keys.clear();
+        self.removed_prefixes.clear();
     }
 }
 
@@ -379,13 +386,27 @@ impl GlobalIndex {
         scored.sort_by(|a, b| b.2.cmp(&a.2));
         // 删掉的条目还留在映射区里（那份文件是只读的）：命中之后按路径剔掉。
         // 只在真的发生过删除时才做这一步，平时一次字符串比较都不多花。
-        if !self.delta.removed.is_empty() {
+        if !self.delta.removed.is_empty() || !self.delta.removed_prefixes.is_empty() {
             scored.retain(|(view, id, _)| {
+                let key = norm_key(&self.path_of(*view, *id));
+                if self.delta.removed.contains_key(&key) {
+                    return false;
+                }
+                // 整目录删除：子孙一并剔掉（最多几十条前缀，逐条 starts_with 够快）。
                 !self
                     .delta
-                    .removed
-                    .contains_key(&norm_key(&self.path_of(*view, *id)))
+                    .removed_prefixes
+                    .iter()
+                    .any(|p| key.starts_with(p.as_str()))
             });
+        }
+        // 同一条路径只留一行。基础索引里可能还留着它的旧行 —— 典型场景：这个
+        // 文件被删掉（记进删除标记）又原样建回来（记进新增），基础索引里那一行
+        // 从来没被摘掉，于是同一个路径出现两次。
+        if !self.delta.added.is_empty() {
+            let mut seen: std::collections::HashSet<String> =
+                std::collections::HashSet::with_capacity(scored.len());
+            scored.retain(|(view, id, _)| seen.insert(norm_key(&self.path_of(*view, *id))));
         }
         let total = scored.len();
         scored.truncate(limit);
@@ -514,21 +535,22 @@ fn flush_delta_to_disk(w: &mut GlobalIndex) {
     if w.delta.added.is_empty() && w.delta.removed.is_empty() {
         return;
     }
-    let mut changes: Vec<super::watch::Change> = Vec::with_capacity(
-        w.delta.added.len() + w.delta.removed.len(),
-    );
+    let mut changes: Vec<super::usn::Change> =
+        Vec::with_capacity(w.delta.added.len() + w.delta.removed.len());
     for e in &w.delta.added {
-        changes.push(super::watch::Change {
+        changes.push(super::usn::Change {
             path: e.path.clone(),
             removed: false,
+            is_dir: e.is_dir,
         });
     }
-    // 删除项存的是 `键 → 原始路径`，这里要写原始路径（小写键写下去，
-    // 读回来连显示路径都会变成小写）。
-    for path in w.delta.removed.values() {
-        changes.push(super::watch::Change {
+    // 删除项存的是 `键 → (原始路径, 是不是目录)`，这里要写原始路径（小写键
+    // 写下去，读回来连显示路径都会变成小写）。
+    for (path, is_dir) in w.delta.removed.values() {
+        changes.push(super::usn::Change {
             path: path.clone(),
             removed: true,
+            is_dir: *is_dir,
         });
     }
     if super::delta_log::append(&changes) {
@@ -553,6 +575,43 @@ pub(super) fn norm_key(path: &Path) -> String {
 ///
 /// 只动增量区，不碰已映射的索引文件 —— 那份是只读的，重建时整块替换。
 pub fn apply_changes(idx: &SharedIndex, changes: Vec<super::watch::Change>) {
+    let changes: Vec<super::usn::Change> = changes
+        .into_iter()
+        .map(|c| super::usn::Change {
+            path: c.path,
+            removed: c.removed,
+            // 监视只报名字，是文件还是目录由下面的 `stat` 定。
+            is_dir: false,
+        })
+        .collect();
+    apply_usn_changes_on(idx, &changes);
+}
+
+/// 把「关着期间的变化」（从变更日志读回来的）并进内存增量。
+///
+/// 整目录删除只会在日志里留下目录自己那一条，所以这里额外记一个前缀：结果里
+/// 属于它下面的路径一并剔掉，否则那些文件还能搜到、点了却打不开。
+pub fn apply_usn_changes(changes: &[super::usn::Change]) {
+    if changes.is_empty() {
+        return;
+    }
+    let idx = shared();
+    apply_usn_changes_on(&idx, changes);
+}
+
+pub(crate) fn apply_usn_changes_on(idx: &SharedIndex, changes: &[super::usn::Change]) {
+    apply_usn_changes_maybe_mirror(idx, changes, true);
+}
+
+/// `mirror` = 要不要顺手往磁盘增量里补一份（从磁盘读回来的那批当然不用）。
+fn apply_usn_changes_maybe_mirror(
+    idx: &SharedIndex,
+    changes: &[super::usn::Change],
+    mirror: bool,
+) {
+    if changes.is_empty() {
+        return;
+    }
     let Ok(mut w) = idx.write() else {
         return;
     };
@@ -560,7 +619,16 @@ pub fn apply_changes(idx: &SharedIndex, changes: Vec<super::watch::Change>) {
     // 用户明确不要待机时还常驻几 MB。
     if w.views.is_empty() && w.entries.is_empty() {
         drop(w);
-        super::delta_log::append(&changes);
+        let keep: Vec<super::usn::Change> = changes
+            .iter()
+            .filter(|c| {
+                !cache_path()
+                    .parent()
+                    .is_some_and(|dir| c.path.starts_with(dir))
+            })
+            .cloned()
+            .collect();
+        super::delta_log::append(&keep);
         return;
     }
     let excluded = DirNames::from_config();
@@ -576,7 +644,17 @@ pub fn apply_changes(idx: &SharedIndex, changes: Vec<super::watch::Change>) {
         if c.removed {
             // 只记「确实不在了」的路径：待机期间删掉又建回来的同名文件不能被藏起来。
             if !super::delta_log::still_exists(&c.path) {
-                w.delta.removed.insert(key, c.path.clone());
+                w.delta.removed.insert(key.clone(), (c.path.clone(), c.is_dir));
+                if c.is_dir {
+                    // 整目录删除：子孙不会各来一条记录，记一个前缀兜住。
+                    let mut prefix = key;
+                    if !prefix.ends_with('\\') {
+                        prefix.push('\\');
+                    }
+                    if w.delta.removed_prefixes.len() < 512 {
+                        w.delta.removed_prefixes.push(prefix);
+                    }
+                }
             } else {
                 w.delta.removed.remove(&key);
             }
@@ -585,7 +663,7 @@ pub fn apply_changes(idx: &SharedIndex, changes: Vec<super::watch::Change>) {
         // 查一下它还在不在、是不是目录。这里在监视线程上，不是界面线程。
         let Ok(meta) = std::fs::symlink_metadata(&c.path) else {
             // 已经又没了（改了名又删）：按删除处理。
-            w.delta.removed.insert(key, c.path.clone());
+            w.delta.removed.insert(key, (c.path.clone(), c.is_dir));
             continue;
         };
         let Some(name) = c.path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
@@ -607,7 +685,7 @@ pub fn apply_changes(idx: &SharedIndex, changes: Vec<super::watch::Change>) {
         let fields = pinyin_fields(&name);
         w.delta.removed.remove(&key);
         w.delta.push(IndexEntry {
-            path: c.path,
+            path: c.path.clone(),
             name,
             fields,
             is_dir,
@@ -643,7 +721,30 @@ pub fn apply_changes(idx: &SharedIndex, changes: Vec<super::watch::Change>) {
     if too_many {
         logln!("watch: delta grew too large, rebuilding the index");
         rebuild_full();
+        return;
     }
+    // 顺手在磁盘上留一份：进程被强杀 / 崩溃时，这份增量就是唯一的记录。
+    // 只新增（解压一个包）时 5 秒写一次就够；只要这一批里**有删除**就立刻写 ——
+    // 丢一条「某某已删除」，那个文件就会一直留在结果里，点了还打不开。
+    if mirror && (changes.iter().any(|c| c.removed) || mirror_due()) {
+        super::delta_log::append(changes);
+    }
+}
+
+/// 磁盘镜像是否到期（见 `apply_usn_changes_on` 末尾）。
+fn mirror_due() -> bool {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let Ok(mut g) = LAST.lock() else {
+        return false;
+    };
+    let now = std::time::Instant::now();
+    if let Some(t) = *g {
+        if now.duration_since(t) < std::time::Duration::from_secs(5) {
+            return false;
+        }
+    }
+    *g = Some(now);
+    true
 }
 
 /// 监视缓冲区溢出：系统丢过事件，这份索引不再可信。
@@ -751,7 +852,9 @@ pub fn on_app_exit() {
 /// 时间改了什么没人看见，用它算「新」就会出现「重启后一小时内搜不到新文件」。
 fn is_fresh_enough(built_unix: u64, now_unix: u64, interval_mins: u32, closed_at: Option<u64>) -> bool {
     let within = now_unix.saturating_sub(built_unix) < interval_mins as u64 * 60;
-    let after_close = closed_at.map(|c| built_unix >= c).unwrap_or(true);
+    // 没有「上次关闭」的时刻 = 不知道中间发生了什么（首次运行、上次被强杀、
+    // 崩溃）。这种情况按「不新」处理：去读一次日志很便宜，整盘重扫很贵。
+    let after_close = closed_at.map(|c| built_unix >= c).unwrap_or(false);
     within && after_close
 }
 
@@ -830,6 +933,11 @@ fn is_stale(
 /// 这些场合必须全量；而「用户删掉了某一块盘的索引文件」只需要补那一块。
 static FORCE_FULL: AtomicBool = AtomicBool::new(false);
 
+/// 这一轮先尝试用变更日志追赶，追不上再整盘重扫。
+///
+/// 和 `FORCE_FULL` 一样是「下一轮口径」，`spawn_builder` 取走即清。
+static CATCHUP_FIRST: AtomicBool = AtomicBool::new(false);
+
 /// 上一次「用到才刷」的时间（见 [`refresh_if_stale`]）。
 static LAST_REFRESH: std::sync::OnceLock<Mutex<Option<std::time::Instant>>> =
     std::sync::OnceLock::new();
@@ -874,6 +982,9 @@ pub fn shared() -> SharedIndex {
                     // 因为十分钟内建过就跳过，那等于把未知变化留着不管。
                     // 只有「缓存缺了某块盘」才只补缺的。
                     FORCE_FULL.store(!fresh, Ordering::Relaxed);
+                    // 过期 = 「关着期间可能改过东西」：先按变更日志追一次，
+                    // 追不上再按上面的全量口径扫。
+                    CATCHUP_FIRST.store(!fresh, Ordering::Relaxed);
                     spawn_builder(idx.clone());
                 }
             } else if !SUPPRESS_AUTOSPAWN.load(Ordering::SeqCst) {
@@ -933,7 +1044,7 @@ pub fn ensure_loaded() {
         // 走全量那条路 —— 「十分钟内建过就跳过」的省事做法在这里会把过期
         // 当成没事，白刷一轮。
         if !cache_is_fresh(&idx) {
-            rebuild_full();
+            refresh_offline();
         }
     } else {
         rebuild_full();
@@ -952,6 +1063,11 @@ fn cache_is_fresh(idx: &SharedIndex) -> bool {
     let Some(built_unix) = built_unix else {
         return false;
     };
+    // 本次运行里已经追上 / 刚扫完：不必再问一次（否则同一个会话里每装回来
+    // 一次就查一次日志）。
+    if RECONCILED.load(Ordering::Relaxed) {
+        return true;
+    }
     let now = unix_now();
     let closed_at = read_session_end();
     let fresh = is_fresh_enough(built_unix, now, config.search_idle_rescan_minutes, closed_at);
@@ -1086,6 +1202,8 @@ fn fresh_drives(idx: &SharedIndex, started_unix: u64, roots: &[PathBuf]) -> usiz
 ///
 /// 不清的话，`adopt_ready_drives` 会把上一轮的半成品当成这一轮的成绩装上去。
 fn clean_stage_files() {
+    super::usn::discard_all_staged_cursors();
+    super::usn::discard_all_results();
     let Ok(dir) = std::fs::read_dir(
         cache_path()
             .parent()
@@ -1116,6 +1234,13 @@ fn build_drive(
         if let Some(n) = super::mft::scan_drive_mft(root, builder, stop, filter, names) {
             return n;
         }
+    }
+    // 逐层遍历这条路没有日志游标：把这块盘记成「追不了」，下次启动照旧整盘扫，
+    // 不会拿一个对不上的位置去读日志。
+    let vol = drive_letter_of(root);
+    if vol != 0 {
+        super::usn::clear_cursor(vol);
+        super::usn::discard_staged_cursor(vol);
     }
     walk(root, builder, stop, filter, names)
 }
@@ -1355,7 +1480,10 @@ pub fn load_cache(idx: &SharedIndex) -> bool {
     let disk = super::delta_log::take_all();
     if !disk.is_empty() {
         logln!("delta: read back {} change(s) from disk", disk.len());
-        apply_changes(idx, disk);
+        // 这里**不能**用 `apply_usn_changes`：它会回头 `shared()`，而本函数正是
+        // 在 `INDEX` 的初始化闭包里跑的 —— 同一个 `OnceLock` 再要一次就把自己
+        // 锁死（表现是「懒加载永远不结束、索引一直是未就绪」）。
+        apply_usn_changes_maybe_mirror(idx, &disk, false);
     }
     LOADED.store(true, Ordering::Relaxed);
     start_watchers();
@@ -1412,6 +1540,7 @@ fn publish_drive(idx: &SharedIndex, vol: u8) -> Option<usize> {
         logln!("index: previous cache for {} is still in use", (vol as char));
         return None;
     }
+    super::usn::promote_staged_cursor(vol);
     logln!(
         "index: installed {} for {} entries ({mapped:.1} MB total mapped)",
         count,
@@ -1472,8 +1601,8 @@ pub fn refresh_if_stale(minutes: u32) -> bool {
         *g = Some(now);
     }
     logln!("index: stale (>{minutes} min), refreshing in the background");
-    // 过期 = 内容可能变了，全量扫（跳过「十分钟内建过」的盘会把变化留在外面）。
-    rebuild_full();
+    // 过期 = 内容可能变了：先按变更日志追，追不上再全量扫。
+    refresh_offline();
     true
 }
 
@@ -1642,6 +1771,125 @@ pub fn rebuild_full() -> SharedIndex {
     rebuild_with()
 }
 
+/// 「关着期间可能改过东西」：先让提权子进程从变更日志追一次，追不上再整盘重扫。
+///
+/// 这是唯一一条不必整盘枚举目录总表就能让索引变新的路。日志追不上的情形
+/// （没有游标、没拿到授权、日志被覆盖）一律退回原来的全量重建，行为不变。
+pub fn refresh_offline() -> SharedIndex {
+    SUPPRESS_AUTOSPAWN.store(true, Ordering::SeqCst);
+    let idx = shared();
+    SUPPRESS_AUTOSPAWN.store(false, Ordering::SeqCst);
+    if list_roots().is_empty() {
+        return idx;
+    }
+    CATCHUP_FIRST.store(true, Ordering::Relaxed);
+    // 追赶失败时按全量重扫走，不留「只补缺的盘」那种半吊子口径。
+    FORCE_FULL.store(true, Ordering::Relaxed);
+    spawn_builder(idx.clone());
+    idx
+}
+
+/// 这一轮有没有成功追上（追上了就不必再动索引文件）。
+fn try_catch_up(idx: &SharedIndex, stop: &AtomicBool) -> bool {
+    let roots = list_roots();
+    if !super::usn::has_cursors(&roots) {
+        logln!("usn: no saved position yet, rebuilding instead");
+        return false;
+    }
+    // 设置里那个开关是「允许为建索引申请一次管理员权限」的总开关。关掉它就
+    // 意味着用户不想再看到 UAC —— 读日志同样要提权，这里必须一起让路，
+    // 否则关掉开关之后每次启动仍然弹一次框。
+    let config = crate::config::Config::load();
+    if !config.search_mft_elevated {
+        logln!("usn: MFT/elevation switch is off, rebuilding instead");
+        return false;
+    }
+    if !super::elevated::should_try() {
+        logln!("usn: cannot elevate, rebuilding instead");
+        return false;
+    }
+    // 有一块盘没游标（非 NTFS、上次走的是逐层遍历）：日志只能补一部分，
+    // 剩下那块的变化没人管 —— 这种情况整体重扫，别留半新半旧的索引。
+    //
+    // 例外：缓存里本来就是空的那块盘（新建的空卷）。它没有游标是正常的，
+    // 如果也要求重扫，「空盘 → 重扫 → 还是空 → 还是没有游标」会变成每次
+    // 启动都整盘扫一遍。
+    let missing: Vec<char> = roots
+        .iter()
+        .filter_map(|r| {
+            let v = drive_letter_of(r);
+            if v == 0 || super::usn::read_cursor(v).is_some() {
+                return None;
+            }
+            let empty = open_view(&drive_path(v))
+                .map(|view| view.count == 0)
+                .unwrap_or(false);
+            (!empty).then_some(v as char)
+        })
+        .collect();
+    if !missing.is_empty() {
+        logln!("usn: no saved position for {missing:?}, rebuilding instead");
+        return false;
+    }
+    // 子进程只写结果文件，这里等它退出后再统一收。
+    let _ = super::elevated::catch_up(stop);
+    let outcome = super::usn::collect();
+    if !outcome.any {
+        logln!("usn: catch-up produced nothing, rebuilding instead");
+        return false;
+    }
+    // 每块盘都得有交代：子进程被取消 / 半途死掉时只写回了一部分结果，剩下那些
+    // 盘的变化没人补，这时把整轮当成功就等于给它们盖上「已是最新」的章。
+    let uncovered: Vec<char> = roots
+        .iter()
+        .filter_map(|r| {
+            let v = drive_letter_of(r);
+            (v != 0 && !outcome.resumed.iter().any(|(rv, _, _)| *rv == v)).then_some(v as char)
+        })
+        .collect();
+    if !uncovered.is_empty() {
+        logln!("usn: no result for {uncovered:?}, rebuilding instead");
+        return false;
+    }
+    for (vol, cursor, count) in &outcome.resumed {
+        super::usn::write_cursor(*vol, *cursor);
+        logln!("usn: {} caught up {count} change(s)", *vol as char);
+    }
+    if !outcome.lost.is_empty() {
+        let list: String = outcome
+            .lost
+            .iter()
+            .map(|v| format!("{} ", *v as char))
+            .collect();
+        logln!("usn: drive(s) {list}out of reach, rebuilding instead");
+        return false;
+    }
+    if stop.load(Ordering::Relaxed) {
+        return false;
+    }
+    mark_caught_up();
+    LOADED.store(true, Ordering::Relaxed);
+    logln!(
+        "usn: index brought up to date from the change journal ({} drive(s))",
+        outcome.resumed.len()
+    );
+    let _ = slint::invoke_from_event_loop(|| {
+        crate::app::on_index_ready();
+    });
+    let _ = idx;
+    true
+}
+
+/// 本次运行里「已经确认过索引是最新的」（日志追上了 / 刚整盘扫完）。
+///
+/// **只在内存里记**：写成文件的话，下次启动一读就为真，关着期间的变化反而
+/// 永远追不上 —— 那正是我们要修的问题。
+static RECONCILED: AtomicBool = AtomicBool::new(false);
+
+fn mark_caught_up() {
+    RECONCILED.store(true, Ordering::Relaxed);
+}
+
 fn spawn_builder(idx: SharedIndex) {
     // 没有盘在检索范围内就不构建：不拆旧映射、不写空缓存（见 `rebuild`）。
     if list_roots().is_empty() {
@@ -1649,8 +1897,9 @@ fn spawn_builder(idx: SharedIndex) {
         return;
     }
     let epoch = BUILD_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
-    // 取走本轮的口径：`shared()` 也会直接起线程（没有经过 `rebuild_with`），
-    // 那时候残留的「全量」标记不该把这一轮也变成全量。
+    // 取走本轮的两个口径：`shared()` 也会直接起线程（没有经过 `rebuild_with`），
+    // 残留的标记不该把这一轮也变成「全量」或「先追日志」。
+    let catchup_first = CATCHUP_FIRST.swap(false, Ordering::Relaxed);
     let force_full = FORCE_FULL.swap(false, Ordering::Relaxed);
     BUILDING.store(true, Ordering::Relaxed);
     let stop = Arc::new(AtomicBool::new(false));
@@ -1666,6 +1915,11 @@ fn spawn_builder(idx: SharedIndex) {
         .name("rove-indexer".into())
         .spawn(move || {
             let _clear_building = ClearBuilding;
+            // 关着期间的变化：先按日志补齐。追上了这一步就把整轮扫描省掉。
+            if catchup_first && try_catch_up(&idx, &stop_thread) {
+                start_watchers();
+                return;
+            }
             let roots = list_roots();
             let config = crate::config::Config::load();
             let filter = std::sync::Arc::new(super::filter::IndexFilter::new(&config.search_excluded_paths));
@@ -1770,6 +2024,9 @@ fn spawn_builder(idx: SharedIndex) {
                 return;
             }
             LOADED.store(true, Ordering::Relaxed);
+            // 刚扫完的一整份就是最新的：记下「已对过账」，本次运行里再装回来
+            // 不必再追一次日志。
+            mark_caught_up();
             logln!(
                 "global index built and committed: {} entries ({:.1} MB)",
                 final_count,
@@ -2563,16 +2820,91 @@ mod stream_tests {
 
         idx.delta.removed.insert(
             norm_key(Path::new("C:\\data\\gone_p4.txt")),
-            PathBuf::from("C:\\data\\gone_p4.txt"),
+            (PathBuf::from("C:\\data\\gone_p4.txt"), false),
         );
         assert_eq!(idx.search("gone", 10).total, 0, "删掉的条目不该再出现在结果里");
         // 大小写不同也要能匹配上（Windows 路径不区分大小写）。
         idx.delta.removed.clear();
         idx.delta.removed.insert(
             norm_key(Path::new("c:\\DATA\\GONE_P4.TXT")),
-            PathBuf::from("c:\\DATA\\GONE_P4.TXT"),
+            (PathBuf::from("c:\\DATA\\GONE_P4.TXT"), false),
         );
         assert_eq!(idx.search("gone", 10).total, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 删掉又原样建回来：基础索引里那一行还在，增量里又加了一条，
+    /// 同一个路径不能因此出现两次。
+    #[test]
+    fn a_recreated_file_shows_up_once() {
+        let dir = std::env::temp_dir().join(format!("rove-recreate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("zzztest.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let mut b =
+            super::super::index_builder::Builder::create_at(dir.join("index.C.bin")).unwrap();
+        let data = b.push(REC_ROOT, "C:\\Users\\captain\\Downloads", &pinyin_fields("Downloads"), true, b'C');
+        b.push(data, "zzztest.txt", &pinyin_fields("zzztest.txt"), false, b'C');
+        b.finish().unwrap();
+
+        let mut idx = GlobalIndex::default();
+        idx.views.push(DriveView {
+            vol: b'C',
+            view: open_view(&dir.join("index.C.bin")).unwrap(),
+        });
+        idx.refresh_meta();
+        // 基础索引里那一行的路径是虚构的（测试文件在临时目录），这里把增量条目
+        // 也指到同一条路径上，模拟「同一个路径基础索引里还留着旧行」。
+        let same = "C:\\Users\\captain\\Downloads\\zzztest.txt";
+        idx.delta.push(IndexEntry {
+            path: PathBuf::from(same),
+            name: "zzztest.txt".to_string(),
+            fields: pinyin_fields("zzztest.txt"),
+            is_dir: false,
+        });
+        // 搜索把两行都命中：去重后只能剩一行，总数也算一行。
+        let hits = idx.search("zzztest", 10);
+        let paths: Vec<String> = hits.hits.iter().map(|h| h.path.display().to_string()).collect();
+        assert_eq!(paths.len(), 1, "同一个路径只该出现一次: {paths:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 整个目录在「关着期间」被删掉：日志里只有目录自己那一条记录，
+    /// 子孙必须按前缀一并从结果里剔掉，否则还能搜到、点了却打不开。
+    #[test]
+    fn a_deleted_folder_hides_everything_under_it() {
+        let dir = std::env::temp_dir().join(format!("rove-prefix-rm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut b =
+            super::super::index_builder::Builder::create_at(dir.join("index.C.bin")).unwrap();
+        let data = b.push(REC_ROOT, "C:\\data", &pinyin_fields("data"), true, b'C');
+        let sub = b.push(data, "doomed", &pinyin_fields("doomed"), true, b'C');
+        b.push(sub, "inside_p9.txt", &pinyin_fields("inside_p9.txt"), false, b'C');
+        b.push(data, "keep_p9.txt", &pinyin_fields("keep_p9.txt"), false, b'C');
+        b.finish().unwrap();
+
+        let mut idx = GlobalIndex::default();
+        idx.views.push(DriveView {
+            vol: b'C',
+            view: open_view(&dir.join("index.C.bin")).unwrap(),
+        });
+        idx.refresh_meta();
+        assert_eq!(idx.search("_p9", 10).total, 2);
+
+        // 「C:\data\doomed 这个目录没了」——只记一条前缀。
+        idx.delta
+            .removed_prefixes
+            .push(norm_key(Path::new("C:\\data\\doomed")) + "\\");
+        assert_eq!(
+            idx.search("_p9", 10).total,
+            1,
+            "目录没了，它下面的文件不该还留在结果里"
+        );
+        assert_eq!(idx.search("keep", 10).total, 1, "别的文件不受影响");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2640,7 +2972,7 @@ mod stream_tests {
         let disk = super::super::delta_log::take_all();
         let dbg: Vec<String> = disk.iter().map(|c| c.path.display().to_string()).collect();
         assert_eq!(disk.len(), 2, "两条都该在磁盘增量里: {dbg:?}");
-        apply_changes(&idx, disk);
+        super::apply_usn_changes_on(&idx, &disk);
         {
             let w = idx.read().unwrap();
             assert_eq!(w.search("first_while_loaded", 10).total, 1);
@@ -2829,14 +3161,14 @@ mod stream_tests {
     fn a_closed_period_makes_the_cache_stale() {
         let now = 1_000_000u64;
         let built = now - 60; // 一分钟前建的
-        // 没关过（没有标记）：只看间隔。
-        assert!(is_fresh_enough(built, now, 60, None));
+        // 没有关闭标记（首次运行 / 上次被强杀）：不知道中间发生了什么 → 不新。
+        assert!(!is_fresh_enough(built, now, 60, None));
         // 上次关闭是在缓存建好之后 → 中间有未知变化 → 不新。
         assert!(!is_fresh_enough(built, now, 60, Some(built + 10)));
-        // 上次关闭早于缓存（这一轮建过库）→ 中间没有未知变化 → 新。
+        // 上次关闭早于缓存（这一轮建过库 / 已经对过账）→ 中间没有未知变化 → 新。
         assert!(is_fresh_enough(built, now, 60, Some(built - 10)));
         // 超过间隔照样不新。
-        assert!(!is_fresh_enough(now - 4000, now, 60, None));
+        assert!(!is_fresh_enough(now - 4000, now, 60, Some(0)));
     }
 
     /// 「用到才刷」的判定：只有「已就绪 + 配置开着 + 确实旧了」才重建。

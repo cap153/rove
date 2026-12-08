@@ -1671,6 +1671,10 @@ pub struct App {
     /// 设置页点过「重新扫描驱动器」：状态栏已挂上「正在重新扫描…」，
     /// 等索引线程回报就绪后补发一条完成信息，避免那句话永久留在右下角。
     index_rescan_status: bool,
+    /// 状态栏那句话正挂着「正在读取全盘索引…」（见 `run_global_search`）。
+    index_loading_status: bool,
+    /// 文件区的空态文案正被压掉（索引还没就绪，见 `sync_file_list`）。
+    empty_text_suppressed: bool,
     /// 激活后的按键屏障截止时刻（见 `setup_keyboard` 里的说明）。
     /// 窗口刚被外部激活时，手上还按着的键往往属于上一个窗口的那次操作，
     /// 必须丢掉；`None` = 不拦。
@@ -2099,6 +2103,8 @@ impl App {
             scroll_select: false,
             shell_op_running: false,
             index_rescan_status: false,
+            index_loading_status: false,
+            empty_text_suppressed: false,
             keys_block_until: None,
             keys_block_logged: false,
             shell_key_suppressed_logged: false,
@@ -2823,6 +2829,22 @@ impl App {
         };
         for pi in panes {
             self.reload_pane(tab_index, pi);
+        }
+        // 「此电脑」的全盘搜索结果不是目录列举来的，`reload_pane` 对它是空操作：
+        // 在别的标签里删掉 / 改名 / 移动了文件，切回搜索标签还挂着旧结果。
+        // 这里补一次重查（只在真的挂着搜索词时发生）。
+        let query = {
+            let pane = self.state.active().active();
+            (pane.path.is_none() && !pane.filter.trim().is_empty())
+                .then(|| pane.filter.trim().to_string())
+        };
+        if let Some(query) = query {
+            logv!("[search] 切换标签，重跑全盘搜索 {query:?}");
+            self.run_global_search(&query);
+            self.visible_cache = None;
+            self.visible_cache_right = None;
+            self.sync_file_list();
+            self.sync_status();
         }
     }
 
@@ -6986,10 +7008,19 @@ impl App {
             // 这次搜索同样是「在用索引」，得刷空闲计时：不刷的话懒加载刚装回来
             // 就被 15 秒后的卸载判定当成「已经空闲五分钟」再卸一次。
             crate::search::index::touch();
+            // 读盘（首次搜索 / 读日志追赶）要几百毫秒到几秒：状态栏说一句，
+            // 否则文件区一片空白，看起来像「搜完了、没这个文件」。
+            // 已经有任务在跑时不抢那一行（复制进度比这个重要）。
+            if self.ui.get_status_job().is_empty() {
+                self.index_loading_status = true;
+                self.set_status_job(self.tr("正在读取全盘索引…"));
+                logv!("[status] 索引读盘期间：状态栏写「正在读取全盘索引…」");
+            }
             crate::search::index::warm_up_async();
             return;
         }
         self.pending_global_search = None;
+        self.clear_index_loading_status();
         crate::search::index::touch();
         // 「用到才刷」：顺手看一眼索引有多旧，过期就在后台补一轮。没人搜就
         // 不碰硬盘 —— 大盘上整盘扫描是实打实的噪音，按时间硬扫不合适。
@@ -7046,6 +7077,16 @@ impl App {
         let Some(query) = self.pending_global_search.clone() else {
             return;
         };
+        // 等的这段时间里用户把搜索框清空 / 切走了：不再等了，状态栏那句话也撤掉。
+        let still_wanted = {
+            let tab = self.state.active();
+            tab.panes[0].path.is_none() && !tab.panes[0].filter.is_empty()
+        };
+        if !still_wanted {
+            self.pending_global_search = None;
+            self.clear_index_loading_status();
+            return;
+        }
         if !crate::search::index::has_data() {
             return;
         }
@@ -7140,6 +7181,18 @@ impl App {
         None
     }
 
+    /// 索引读进内存了：撤掉状态栏那句「正在读取全盘索引…」。
+    fn clear_index_loading_status(&mut self) {
+        if !self.index_loading_status {
+            return;
+        }
+        self.index_loading_status = false;
+        // 无条件撤掉：这句话只在状态栏原本空着时才挂上去，挂上之后它就是这一行
+        // 的主人，撤的时候不必再比对文本（比对不上就会永远留着）。
+        self.set_status_job(SharedString::default());
+        logv!("[status] 索引已就绪：撤掉「正在读取全盘索引…」");
+    }
+
     /// 手动「重新扫描驱动器」扫完后的收尾：把状态栏那句「正在重新扫描…」换成结果。
     ///
     /// 只在状态栏仍然挂着那句提示时才覆盖：扫描期间用户可能已做过别的操作，
@@ -7200,7 +7253,9 @@ impl App {
         // 未完成结果（会随构建推进而增多），必须显式告知，否则用户会以为搜漏了。
         // 判定绑定真实构建状态：仅「已启动但未就绪」才提示，索引未启动不误报。
         if tab.active().path.is_none() && matches!(Self::index_build_state(), Some(false)) {
-            left.push_str(if en { " · Building global index..." } else { " · 全盘索引构建中..." });
+            // 文件区用的是同一份文案（见 `sync_file_list`）：同一件事两处说法不一样，
+            // 用户会以为是两回事。
+            left.push_str(&format!(" · {}", self.tr("全盘索引构建中...")));
         }
         // 全局索引搜索命中数超过展示上限：明确告知结果被截断。
         if let Some(found) = tab.active().search_total.filter(|&n| total < n) {
@@ -8096,6 +8151,52 @@ impl App {
         self.ui.set_file_empty_text(empty0.0.then(|| self.trf("正在搜索…已扫 {} 项", &[fmt_scan_count(empty0.1)])).unwrap_or_else(|| self.tr("此文件夹为空").to_string()).into());
         if let Some((searching, scanned)) = empty1 {
             self.ui.set_file_empty_text_right(searching.then(|| self.trf("正在搜索…已扫 {} 项", &[fmt_scan_count(scanned)])).unwrap_or_else(|| self.tr("此文件夹为空").to_string()).into());
+        }
+        // 索引还没准备好（正在读进内存 / 正在按日志追赶）：写「此文件夹为空」
+        // 就是在撒谎 —— 文件可能就在索引里，只是还没进来。但也不能留一片空白：
+        // 空白连「正在做什么」都说不出来。这里换成同一套说法，让用户一眼看懂
+        // 为什么还没结果、还要不要等。
+        let (has_data, building) = (
+            crate::search::index::has_data(),
+            crate::search::index::is_building(),
+        );
+        let index_ready = has_data && !building && self.pending_global_search.is_none();
+        if index_ready {
+            if self.empty_text_suppressed {
+                self.empty_text_suppressed = false;
+                logv!("[status] 索引已就绪：恢复文件区空态文案");
+            }
+        } else {
+            // 文案必须和状态栏一致：读盘那句状态栏也会挂（`status_job`），构建那句
+            // 状态栏左侧本来就有 —— 两处说法不同会让人以为是两回事。
+            // 跟状态栏保持同一句：正在扫盘（重建 / 读日志追赶）时状态栏左侧写的是
+            // 「全盘索引构建中...」，读盘期间写的是「正在读取全盘索引…」。
+            let text: SharedString = if building {
+                self.tr("全盘索引构建中...")
+            } else {
+                self.tr("正在读取全盘索引…")
+            };
+            let (root0, filter0, root1, filter1) = {
+                let tab = self.state.active();
+                (
+                    tab.panes[0].path.is_none(),
+                    !tab.panes[0].filter.is_empty(),
+                    tab.panes.get(1).is_some_and(|p| p.path.is_none()),
+                    tab.panes
+                        .get(1)
+                        .is_some_and(|p| !p.filter.is_empty()),
+                )
+            };
+            if root0 && filter0 {
+                self.ui.set_file_empty_text(text.clone());
+            }
+            if root1 && filter1 {
+                self.ui.set_file_empty_text_right(text.clone());
+            }
+            if !self.empty_text_suppressed {
+                self.empty_text_suppressed = true;
+                logv!("[status] 索引未就绪：文件区改写「{text}」");
+            }
         }
         // 「路径」列：回收站一直有，搜索结果同样有（只在详细信息视图显示，
         // 见 Slint）。「此电脑」的全局搜索结果也是普通文件，照样加这一列。
@@ -17939,6 +18040,23 @@ impl App {
             }
         }
 
+        // 「此电脑」的全盘搜索结果同样要重跑：它不是从目录列举来的，删除 / 改名 /
+        // 移动之后列表里会一直挂着已经不存在的条目（上面那段只处理带目录的搜索，
+        // 无目录的全盘搜索被 `path` 的 `None` 直接跳过了）。
+        let global_rerun = {
+            let pane = self.state.active().active();
+            (pane.path.is_none() && !pane.filter.trim().is_empty())
+                .then(|| pane.filter.trim().to_string())
+        };
+        if let Some(query) = global_rerun {
+            logv!("[search] 文件任务完成，重跑全盘搜索 {query:?}");
+            self.run_global_search(&query);
+            self.visible_cache = None;
+            self.visible_cache_right = None;
+            self.sync_file_list();
+            self.sync_status();
+        }
+
         // 如果当前有标签页因刷新而处于 loading 状态，同步更新 UI。
         if self.state.tabs.iter().any(|t| t.active().loading) {
             self.sync_file_list();
@@ -25887,6 +26005,24 @@ pub fn run() {
         }
         let full = std::env::args().any(|a| a == "--full");
         let code = crate::search::index::build_headless(full);
+        std::process::exit(code);
+    }
+
+    // 变更日志追赶：同样是提权子进程，只读日志、只写结果文件就退出。
+    if std::env::args().any(|a| a == "--usn-catchup") {
+        if let Some(ci) = std::env::args().position(|a| a == "--config") {
+            if let Some(path) = std::env::args().nth(ci + 1) {
+                crate::logln!("usn-child: using config {path}");
+                crate::config::Config::set_path_override(std::path::PathBuf::from(path));
+            }
+        }
+        if let Some(ci) = std::env::args().position(|a| a == "--cache") {
+            if let Some(dir) = std::env::args().nth(ci + 1) {
+                crate::logln!("usn-child: using cache dir {dir}");
+                crate::search::index::set_cache_dir_override(std::path::PathBuf::from(dir));
+            }
+        }
+        let code = crate::search::usn::run_child();
         std::process::exit(code);
     }
 

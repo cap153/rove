@@ -59,6 +59,9 @@ pub(crate) fn scan_drive_mft(
         }
     };
 
+    // 变更日志的起始位置：**扫之前**取。扫的过程中发生的变化，下一轮追赶会
+    // 重放一遍（重复应用是无害的），宁可重复也不能漏。
+    let cursor = super::usn::current_cursor(&volume);
     let mft = volume.mft();
     // 必须用带 LRU 缓存的解析器：无缓存版每条记录都会 OpenFileById 打开
     // 父目录句柄（百万级条目 = 百万次句柄打开，慢到不可用）；缓存版把目录
@@ -189,8 +192,22 @@ pub(crate) fn scan_drive_mft(
         // 一条都收不到 = 这盘用不了这条路（非 NTFS / 刚格式化 / 权限不足），
         // 交给调用方用逐层遍历补上 —— **不能**因此就把整盘丢下不管。
         logln!("mft: {letter}: 0 usable entries -> falls back to the folder walk");
+        super::usn::clear_cursor(vol);
+        super::usn::discard_staged_cursor(vol);
         None
     } else {
+        // 这一盘现在有了可追赶的起点。被中断的那一轮不记：半份索引配上
+        // 「追到最新」的游标，就等于把没扫到的部分永久留在外面。
+        if stop.load(Ordering::Relaxed) {
+            super::usn::clear_cursor(vol);
+            super::usn::discard_staged_cursor(vol);
+        } else if let Some(cursor) = cursor {
+            // 先存着，等这块盘的索引真的装上去才转正（见 `promote_staged_cursor`）。
+            super::usn::write_staged_cursor(vol, cursor);
+        } else {
+            super::usn::clear_cursor(vol);
+            super::usn::discard_staged_cursor(vol);
+        }
         Some(count)
     }
 }

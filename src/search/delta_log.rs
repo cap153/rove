@@ -14,7 +14,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use super::watch::Change;
+use super::usn::Change;
 
 /// 文件头：魔数 + 版本。改格式就 +1，旧文件直接作废（重新扫一遍即可）。
 const MAGIC: &[u8; 8] = b"ROVEDLT1";
@@ -101,8 +101,9 @@ fn append_locked(changes: &[Change]) -> (bool, bool) {
         let bytes = text.as_bytes();
         let len = bytes.len().min(u32::MAX as usize);
         buf.push(if c.removed { 0 } else { 1 });
-        // is_dir 这里不记：读回来时反正要 stat 一次，以文件系统为准。
-        buf.push(0);
+        // 目录标记必须写：整个目录被删掉时日志里只有它自己那一条，读回来得靠
+        // 这个标记把子孙按前缀一起剔掉。
+        buf.push(u8::from(c.is_dir));
         buf.extend_from_slice(&(len as u32).to_le_bytes());
         buf.extend_from_slice(&bytes[..len]);
     }
@@ -127,7 +128,9 @@ pub fn take_all() -> Vec<Change> {
         return Vec::new();
     }
     let _ = std::fs::remove_file(&path);
-    parse(&raw)
+    // 同一个路径只留最后一条：运行期间会顺手往盘上镜像一份（防止强杀丢东西），
+    // 让出内存时又整份写一遍，同一条记录出现两次很正常 —— 去重之后语义不变。
+    dedupe(parse(&raw))
 }
 
 /// 距上一次压实是否已经过了 30 秒（见 `append`）。
@@ -169,7 +172,7 @@ fn compact_locked() -> bool {
         let bytes = text.as_bytes();
         let len = bytes.len().min(u32::MAX as usize);
         out.push(if c.removed { 0 } else { 1 });
-        out.push(0);
+        out.push(u8::from(c.is_dir));
         out.extend_from_slice(&(len as u32).to_le_bytes());
         out.extend_from_slice(&bytes[..len]);
     }
@@ -225,6 +228,7 @@ fn parse(raw: &[u8]) -> Vec<Change> {
     let mut at = 12usize;
     while at + REC_HEAD <= raw.len() {
         let removed = raw[at] == 0;
+        let is_dir = raw[at + 1] & 1 != 0;
         let len = u32::from_le_bytes([raw[at + 2], raw[at + 3], raw[at + 4], raw[at + 5]]) as usize;
         let from = at + REC_HEAD;
         let to = from + len;
@@ -236,6 +240,7 @@ fn parse(raw: &[u8]) -> Vec<Change> {
             out.push(Change {
                 path: PathBuf::from(text),
                 removed,
+                is_dir,
             });
         }
         at = to;
@@ -256,9 +261,10 @@ mod tests {
 
     #[test]
     fn dedupe_keeps_only_the_last_change_per_path() {
-        let mk = |p: &str, removed: bool| crate::search::watch::Change {
+        let mk = |p: &str, removed: bool| Change {
             path: std::path::PathBuf::from(p),
             removed,
+            is_dir: false,
         };
         // 同一路径改了三次（先建、又删、又建），只该留最后一条；
         // 大小写不同视为同一个文件。
@@ -285,16 +291,19 @@ mod tests {
             Change {
                 path: PathBuf::from("C:\\a\\new.txt"),
                 removed: false,
+                is_dir: false,
             },
             Change {
                 path: PathBuf::from("C:\\a\\gone.txt"),
                 removed: true,
+                is_dir: false,
             },
         ]);
         // 第二批（模拟第二次落盘）
         append(&[Change {
             path: PathBuf::from("C:\\b\\另一个.bin"),
             removed: false,
+            is_dir: false,
         }]);
 
         let got = take_all();
@@ -339,6 +348,7 @@ mod tests {
         assert!(append(&[Change {
             path: PathBuf::from("C:\\cache\\fresh.tmp"),
             removed: false,
+            is_dir: false,
         }]));
         let after = std::fs::metadata(path()).unwrap().len();
         assert!(after < before / 10, "压实后应大幅缩小: {before} -> {after}");
@@ -361,6 +371,7 @@ mod tests {
         append(&[Change {
             path: PathBuf::from("C:\\ok.txt"),
             removed: false,
+            is_dir: false,
         }]);
         // 手动追加一条「长度说 100、实际只有 3 字节」的残记录。
         let mut f = std::fs::OpenOptions::new()

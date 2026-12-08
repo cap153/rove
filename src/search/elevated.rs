@@ -207,3 +207,98 @@ pub fn build_elevated(stop: &AtomicBool, full: bool, mut on_tick: impl FnMut()) 
 pub fn build_elevated(_stop: &AtomicBool, _full: bool, _on_tick: impl FnMut()) -> Option<bool> {
     None
 }
+
+/// 拉起提权子进程，用变更日志追赶「关着期间」的变化。
+///
+/// 它只读日志、只写每盘一个结果文件（`index.<盘>.usn`），正式索引一个字节都
+/// 不动 —— 装不进去就当没发生过，退回整盘重扫。
+///
+/// 返回 `Some(true)` 表示子进程正常退出（至少追上一块盘）。
+#[cfg(windows)]
+pub fn catch_up(stop: &AtomicBool) -> Option<bool> {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_CANCELLED, GetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+
+    let exe = std::env::current_exe().ok()?;
+    let cfg = crate::config::Config::config_path()
+        .map(|p| format!(" --config \"{}\"", p.display()))
+        .unwrap_or_default();
+    let cache = crate::search::index::cache_path()
+        .parent()
+        .map(|d| format!(" --cache \"{}\"", d.display()))
+        .unwrap_or_default();
+    let mut params: Vec<u16> = format!("--usn-catchup{cfg}{cache}")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let verb: Vec<u16> = "runas".encode_utf16().chain([0]).collect();
+    let file: Vec<u16> = exe
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = params.as_mut_ptr();
+    info.nShow = windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    crate::logln!("usn: asking for elevations to read the change journal");
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    if ok == 0 {
+        let code = unsafe { GetLastError() };
+        if code == ERROR_CANCELLED {
+            crate::logln!("usn: elevation declined, falling back to a full rescan");
+            mark_declined();
+        } else {
+            crate::logln!("usn: elevation failed ({code}), falling back to a full rescan");
+        }
+        return None;
+    }
+    let handle = info.hProcess;
+    if handle.is_null() {
+        return None;
+    }
+    let mut cancelled = false;
+    let mut exit_code: u32 = 1;
+    loop {
+        let wait = unsafe { WaitForSingleObject(handle, 250) };
+        if wait == WAIT_OBJECT_0 {
+            unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+            break;
+        }
+        if wait != WAIT_TIMEOUT {
+            break;
+        }
+        if stop.load(Ordering::Relaxed) {
+            unsafe { TerminateProcess(handle, 1) };
+            let _ = unsafe { WaitForSingleObject(handle, 2000) };
+            cancelled = true;
+            break;
+        }
+    }
+    unsafe { CloseHandle(handle) };
+    if cancelled {
+        crate::logln!("usn: catch-up cancelled");
+        return None;
+    }
+    if exit_code != 0 {
+        crate::logln!("usn: catch-up exited with code {exit_code}");
+        return None;
+    }
+    Some(true)
+}
+
+#[cfg(not(windows))]
+pub fn catch_up(_stop: &AtomicBool) -> Option<bool> {
+    None
+}

@@ -1257,6 +1257,7 @@ pub fn parse_drive_prefix(query: &str) -> (Option<char>, &str) {
 pub mod filter;
 pub mod delta_log;
 pub mod elevated;
+pub mod usn;
 pub mod watch;
 pub mod index;
 pub mod index_builder;
