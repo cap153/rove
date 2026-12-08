@@ -124,6 +124,13 @@ windows-sys = { version = "0.59", features = [
     # K32GetProcessMemoryInfo：`[mem]` 诊断日志打印进程自身工作集 / 私有字节。
     "Win32_System_ProcessStatus",
     "Win32_Security",
+    # 索引服务：SCM 注册 / 启动 / 查询（CreateServiceW、StartServiceW、
+    # QueryServiceStatusEx），以及服务启动入口（StartServiceCtrlDispatcherW）。
+    "Win32_System_Services",
+    # 服务对象与管道的 DACL 用 SDDL 字符串描述，需要
+    # ConvertStringSecurityDescriptorToSecurityDescriptorW 与
+    # ConvertSidToStringSidW。
+    "Win32_Security_Authorization",
 ] }
 
 [build-dependencies]

@@ -461,6 +461,13 @@ pub const ZH: &[&str] = &[
     "索引重建完成：{} 项（未获管理员授权，本次为普通扫描）",
     "正在读取全盘索引…",
     "全盘索引构建中...",
+    "正在安装索引服务…",
+    "正在卸载索引服务…",
+    "索引服务已装好，以后建索引不会再弹权限框",
+    "索引服务没有装成（未获得管理员权限），建索引时仍会按需要申请权限",
+    "索引服务已卸载",
+    "索引服务没能卸载，稍后可以再试一次",
+    "索引服务的程序还是旧版，请在设置里把「读 NTFS 目录总表」关掉再打开一次",
 ];
 
 pub const EN: &[&str] = &[
@@ -912,6 +919,13 @@ pub const EN: &[&str] = &[
     "Index rebuilt: {} entries (no administrator approval, ordinary scan used)",
     "Reading the search index…",
     "Building the search index…",
+    "Installing the index service…",
+    "Removing the index service…",
+    "Index service installed; building the index won't ask for permissions again",
+    "The index service could not be installed (no administrator approval); building the index will still ask",
+    "Index service removed",
+    "The index service could not be removed; try again later",
+    "The index service is running an older build; turn 「Read the NTFS file table」 off and on again in Settings",
 ];
 
 /// 把设置里的语言选项解析成实际使用的字典。
@@ -1119,6 +1133,12 @@ mod tests {
         assert_eq!(EN[444], "Reading the search index…");
         assert_eq!(ZH[445], "全盘索引构建中...");
         assert_eq!(EN[445], "Building the search index…");
+        // 索引服务装 / 卸的四种结果（446–451）。
+        assert_eq!(ZH[446], "正在安装索引服务…");
+        assert_eq!(EN[446], "Installing the index service…");
+        assert_eq!(ZH[451], "索引服务没能卸载，稍后可以再试一次");
+        assert_eq!(EN[451], "The index service could not be removed; try again later");
+        assert_eq!(ZH[452], "索引服务的程序还是旧版，请在设置里把「读 NTFS 目录总表」关掉再打开一次");
         assert_eq!(EN[423], "Version {} is available, click to open the release page");
         assert_eq!(ZH[331], "解压到\"{name}\\\"");
         assert_eq!(EN[331], "Extract to \"{name}\\\"");

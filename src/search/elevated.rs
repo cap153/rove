@@ -89,155 +89,26 @@ pub fn mark_declined() {
     DECLINED.store(true, Ordering::Relaxed);
 }
 
-/// 拉起提权子进程建索引。
+fn cache_dir() -> Option<std::path::PathBuf> {
+    crate::search::index::cache_path().parent().map(|d| d.to_path_buf())
+}
+
+/// 用 `runas` 拉起一份提权的一次性任务，等它退出。
 ///
-/// 子进程**一块盘写一个文件**（`index.C.next.bin`），父进程就是靠 `on_tick`
-/// 在等待期间把这些文件一份份装上去 —— 于是它在后台扫 D 盘的时候，C 盘已经
-/// 能搜到了。`on_tick` 每 250ms 调一次，必须很快返回。
-///
-/// 返回 `Some(true)` 表示子进程正常退出（至少写成了一块盘）；`None` 表示根本
-/// 没起来或中间失败 —— 调用方一律退回普通权限的原位扫描。
+/// 只有「装 / 卸索引服务」这种用户明确点的动作会走这里 —— 它们本来就需要一次
+/// UAC，而且一装一卸只发生一次。
 #[cfg(windows)]
-pub fn build_elevated(stop: &AtomicBool, full: bool, mut on_tick: impl FnMut()) -> Option<bool> {
+pub fn run_elevated_wait(params: &str, limit: std::time::Duration) -> Option<u32> {
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_CANCELLED, GetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
-    };
-    use windows_sys::Win32::UI::Shell::{
-        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
-    };
-
-    let exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(e) => {
-            crate::logln!("index: elevated build skipped, cannot locate own exe: {e}");
-            mark_declined();
-            return None;
-        }
-    };
-
-    // 把配置路径一起交过去：`runas` 拉起的进程不保证继承环境变量，让它按
-    // `APPDATA` 自己推的话，可能读到别的账户的配置 —— 排除的盘和目录名就失效了。
-    let cfg = crate::config::Config::config_path()
-        .map(|p| format!(" --config \"{}\"", p.display()))
-        .unwrap_or_default();
-    // 缓存目录同样得交代：子进程按自己的 `LOCALAPPDATA` 推会写到别处去。
-    let cache = crate::search::index::cache_path()
-        .parent()
-        .map(|d| format!(" --cache \"{}\"", d.display()))
-        .unwrap_or_default();
-    // 「全量」还是「只补缺的盘」：手动重扫 / 改了排除规则是全量，否则最近十分钟
-    // 内建过的盘跳过（删了一块盘的缓存不该让整机重扫一遍）。
-    let full = if full { " --full" } else { "" };
-    let mut params: Vec<u16> = format!("--mft-index-build{cfg}{cache}{full}")
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    let verb: Vec<u16> = "runas".encode_utf16().chain([0]).collect();
-    let file: Vec<u16> = exe
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
-    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
-    info.lpVerb = verb.as_ptr();
-    info.lpFile = file.as_ptr();
-    info.lpParameters = params.as_mut_ptr();
-    // 子进程没有窗口，SW_HIDE 只是别让它抢焦点。
-    info.nShow = windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
-    crate::logln!("index: asking for elevations to build the index with MFT");
-    let ok = unsafe { ShellExecuteExW(&mut info) };
-    if ok == 0 {
-        let code = unsafe { GetLastError() };
-        if code == ERROR_CANCELLED {
-            crate::logln!("index: elevation declined by user, falling back to normal scan");
-        } else {
-            crate::logln!("index: elevation failed ({code}), falling back to normal scan");
-        }
-        mark_declined();
-        return None;
-    }
-    let handle = info.hProcess;
-    if handle.is_null() {
-        mark_declined();
-        return None;
-    }
-
-    let mut cancelled = false;
-    let mut exit_code: u32 = 1;
-    loop {
-        let wait = unsafe { WaitForSingleObject(handle, 250) };
-        if wait == WAIT_OBJECT_0 {
-            unsafe { GetExitCodeProcess(handle, &mut exit_code) };
-            break;
-        }
-        if wait != WAIT_TIMEOUT {
-            break;
-        }
-        if stop.load(Ordering::Relaxed) {
-            // 取消：直接结束子进程。它只写临时文件，半成品会被下次建库清掉，
-            // 正式缓存一个字节都没被动过。
-            unsafe { TerminateProcess(handle, 1) };
-            let _ = unsafe { WaitForSingleObject(handle, 2000) };
-            cancelled = true;
-            break;
-        }
-        // 子进程每写完一块盘就落一个文件，这里趁等待把它装上去。
-        on_tick();
-    }
-    unsafe { CloseHandle(handle) };
-
-    if cancelled {
-        crate::logln!("index: elevated build cancelled");
-        return None;
-    }
-    if exit_code != 0 {
-        crate::logln!("index: elevated build exited with code {exit_code}");
-        return None;
-    }
-    Some(true)
-}
-
-#[cfg(not(windows))]
-pub fn build_elevated(_stop: &AtomicBool, _full: bool, _on_tick: impl FnMut()) -> Option<bool> {
-    None
-}
-
-/// 拉起提权子进程，用变更日志追赶「关着期间」的变化。
-///
-/// 它只读日志、只写每盘一个结果文件（`index.<盘>.usn`），正式索引一个字节都
-/// 不动 —— 装不进去就当没发生过，退回整盘重扫。
-///
-/// 返回 `Some(true)` 表示子进程正常退出（至少追上一块盘）。
-#[cfg(windows)]
-pub fn catch_up(stop: &AtomicBool) -> Option<bool> {
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_CANCELLED, GetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
-    };
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
-    };
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{
         SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
     };
 
     let exe = std::env::current_exe().ok()?;
-    let cfg = crate::config::Config::config_path()
-        .map(|p| format!(" --config \"{}\"", p.display()))
-        .unwrap_or_default();
-    let cache = crate::search::index::cache_path()
-        .parent()
-        .map(|d| format!(" --cache \"{}\"", d.display()))
-        .unwrap_or_default();
-    let mut params: Vec<u16> = format!("--usn-catchup{cfg}{cache}")
-        .encode_utf16()
-        .chain([0])
-        .collect();
+    let mut params: Vec<u16> = params.encode_utf16().chain([0]).collect();
     let verb: Vec<u16> = "runas".encode_utf16().chain([0]).collect();
     let file: Vec<u16> = exe
         .as_os_str()
@@ -252,15 +123,15 @@ pub fn catch_up(stop: &AtomicBool) -> Option<bool> {
     info.lpFile = file.as_ptr();
     info.lpParameters = params.as_mut_ptr();
     info.nShow = windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
-    crate::logln!("usn: asking for elevations to read the change journal");
-    let ok = unsafe { ShellExecuteExW(&mut info) };
-    if ok == 0 {
+    crate::logln!("elevated: asking to run {params_echo}", params_echo = String::from_utf16_lossy(
+        &params[..params.len().saturating_sub(1)]
+    ));
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
         let code = unsafe { GetLastError() };
         if code == ERROR_CANCELLED {
-            crate::logln!("usn: elevation declined, falling back to a full rescan");
-            mark_declined();
+            crate::logln!("elevated: declined by user");
         } else {
-            crate::logln!("usn: elevation failed ({code}), falling back to a full rescan");
+            crate::logln!("elevated: failed to start ({code})");
         }
         return None;
     }
@@ -268,7 +139,7 @@ pub fn catch_up(stop: &AtomicBool) -> Option<bool> {
     if handle.is_null() {
         return None;
     }
-    let mut cancelled = false;
+    let deadline = std::time::Instant::now() + limit;
     let mut exit_code: u32 = 1;
     loop {
         let wait = unsafe { WaitForSingleObject(handle, 250) };
@@ -276,29 +147,202 @@ pub fn catch_up(stop: &AtomicBool) -> Option<bool> {
             unsafe { GetExitCodeProcess(handle, &mut exit_code) };
             break;
         }
-        if wait != WAIT_TIMEOUT {
-            break;
-        }
-        if stop.load(Ordering::Relaxed) {
-            unsafe { TerminateProcess(handle, 1) };
-            let _ = unsafe { WaitForSingleObject(handle, 2000) };
-            cancelled = true;
+        if wait != WAIT_TIMEOUT || std::time::Instant::now() > deadline {
+            unsafe { force_terminate(handle) };
             break;
         }
     }
     unsafe { CloseHandle(handle) };
-    if cancelled {
-        crate::logln!("usn: catch-up cancelled");
-        return None;
-    }
-    if exit_code != 0 {
-        crate::logln!("usn: catch-up exited with code {exit_code}");
-        return None;
-    }
-    Some(true)
+    Some(exit_code)
+}
+
+#[cfg(windows)]
+unsafe fn force_terminate(handle: windows_sys::Win32::Foundation::HANDLE) {
+    unsafe { windows_sys::Win32::System::Threading::TerminateProcess(handle, 1) };
 }
 
 #[cfg(not(windows))]
-pub fn catch_up(_stop: &AtomicBool) -> Option<bool> {
+pub fn run_elevated_wait(_params: &str, _limit: std::time::Duration) -> Option<u32> {
+    None
+}
+
+/// 「正在装服务」标记：设置页拨开关和索引线程可能同时想装，只允许一个真去。
+static INSTALLING: AtomicBool = AtomicBool::new(false);
+
+/// 「服务正在建库」标记：服务是一条一条处理的，排两个请求等于把同一块盘扫两遍。
+static SERVICE_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// 排队等前一轮服务建完（顺手把已经写好的盘装上去）。
+///
+/// 索引服务一次只做一件事，请求发出去就停不下来。因此「上一轮还在跑时又点了一次
+/// 重扫」不该再往后排一个请求 —— 那会把同一块盘连扫两遍（真机上 C 盘一轮 4~5 秒）。
+/// 直接等前一轮、收它的暂存文件就够了。
+fn wait_for_running_job(stop: &AtomicBool, on_tick: &mut dyn FnMut()) -> bool {
+    crate::logln!("index: a service build is already running, waiting for it");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    while SERVICE_BUSY.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        on_tick();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    let _ = stop;
+    true
+}
+
+/// 占住「服务建库」这个坑，离开作用域时自动放开。
+struct JobSlot;
+impl Drop for JobSlot {
+    fn drop(&mut self) {
+        SERVICE_BUSY.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 装索引服务（同一时刻只真正执行一次，其余的等它出结果）。
+///
+/// 触发点有两个：用户拨设置里那个开关、索引线程发现服务不在。两处同时发起
+/// 就会弹两个 UAC —— 真机上一次拨开关就弹了两次框，就是这么来的。
+pub fn install_service() -> bool {
+    if super::service::is_installed() {
+        return true;
+    }
+    if INSTALLING.swap(true, Ordering::SeqCst) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(150);
+        while INSTALLING.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        return super::service::is_installed();
+    }
+    // 无论成败都要清标记，否则后来的调用会一直等。
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            INSTALLING.store(false, Ordering::SeqCst);
+        }
+    }
+    let _clear = Clear;
+    match run_elevated_wait("--service-install", std::time::Duration::from_secs(180)) {
+        Some(0) => super::service::is_installed(),
+        _ => false,
+    }
+}
+
+/// 建索引（走索引服务）。
+///
+/// 服务已经在跑就直接派活；没装的时候只有**用户明确点出来的那一次**才申请
+/// 权限去装它 —— 装完就不再弹，之后的每一次重建都直接走服务。
+///
+/// `on_tick` 在等待期间每 250ms 调一次，调用方趁这个空隙把服务已经写好的盘装
+/// 上去（D 盘还在扫的时候 C 盘就能搜到了）。
+#[cfg(windows)]
+pub fn build_elevated(
+    stop: &AtomicBool,
+    full: bool,
+    prompt_ok: bool,
+    mut on_tick: impl FnMut(),
+) -> Option<bool> {
+    if !ensure_service(prompt_ok, "index") {
+        crate::logln!("index: no index service, building inside the app");
+        return None;
+    }
+    let job = || {
+        super::service::build_request(
+            crate::config::Config::config_path().as_deref(),
+            cache_dir().as_deref(),
+            full,
+        )
+    };
+    if SERVICE_BUSY.swap(true, Ordering::SeqCst) {
+        let mut tick = || on_tick();
+        return wait_for_running_job(stop, &mut tick).then_some(true);
+    }
+    let _slot = JobSlot;
+    let mut tick = || on_tick();
+    if let Some(done) = super::service::run_job(job(), stop, &mut tick) {
+        let _ = done;
+        return Some(true);
+    }
+    // 服务在、但起不来（记录正处在「已标记删除」、或 exe 被换掉）：重装一次再试。
+    // 只有用户明确点出来的那一轮允许这么做，后台自己触发的不弹框。
+    if prompt_ok && install_service() {
+        crate::logln!("index: index service reinstalled, retrying");
+        return super::service::run_job(job(), stop, &mut tick).map(|_| true);
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub fn build_elevated(
+    _stop: &AtomicBool,
+    _full: bool,
+    _prompt_ok: bool,
+    _on_tick: impl FnMut(),
+) -> Option<bool> {
+    None
+}
+
+/// 用变更日志追赶「关着期间」的变化（走索引服务）。
+///
+/// 服务只读日志、只写每盘一个结果文件，正式索引一个字节都不动 —— 装不进去就
+/// 当没发生过，退回整盘重扫。
+///
+/// 后台自己触发的那一轮（`prompt_ok = false`）在没有服务时直接跳过：用户没在等，
+/// 弹框就是打断。
+#[cfg(windows)]
+pub fn catch_up(stop: &AtomicBool, prompt_ok: bool) -> Option<bool> {
+    if !ensure_service(prompt_ok, "usn") {
+        crate::logln!("usn: no index service, skipping the change journal");
+        return None;
+    }
+    let job = || {
+        super::service::catchup_request(
+            crate::config::Config::config_path().as_deref(),
+            cache_dir().as_deref(),
+        )
+    };
+    if SERVICE_BUSY.swap(true, Ordering::SeqCst) {
+        let mut tick = || {};
+        return wait_for_running_job(stop, &mut tick).then_some(true);
+    }
+    let _slot = JobSlot;
+    let mut tick = || {};
+    if let Some(_done) = super::service::run_job(job(), stop, &mut tick) {
+        return Some(true);
+    }
+    if prompt_ok && install_service() {
+        crate::logln!("usn: index service reinstalled, retrying");
+        return super::service::run_job(job(), stop, &mut tick).map(|_| true);
+    }
+    None
+}
+
+/// 确认索引服务可用；没装时，如果这一轮允许弹框，就弹**一次** UAC 把它装上。
+///
+/// 装服务只发生一次：装好之后所有建索引 / 读日志都由它代劳，不再申请权限。
+/// 被拒之后本次运行不再询问（`should_try`），用户可以在设置里把开关重拨一次。
+#[cfg(windows)]
+fn ensure_service(prompt_ok: bool, tag: &str) -> bool {
+    if super::service::is_installed() {
+        return true;
+    }
+    if !prompt_ok {
+        crate::logln!("{tag}: index service not installed, not asking for permissions");
+        return false;
+    }
+    if !should_try() {
+        return false;
+    }
+    crate::logln!("{tag}: installing the index service (this is the only permission prompt)");
+    if install_service() {
+        crate::logln!("{tag}: index service installed");
+        allow_again();
+        true
+    } else {
+        crate::logln!("{tag}: index service was not installed, falling back");
+        mark_declined();
+        false
+    }
+}
+
+#[cfg(not(windows))]
+pub fn catch_up(_stop: &AtomicBool, _prompt_ok: bool) -> Option<bool> {
     None
 }

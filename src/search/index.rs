@@ -937,6 +937,8 @@ static FORCE_FULL: AtomicBool = AtomicBool::new(false);
 ///
 /// 和 `FORCE_FULL` 一样是「下一轮口径」，`spawn_builder` 取走即清。
 static CATCHUP_FIRST: AtomicBool = AtomicBool::new(false);
+/// 这一轮重建是用户点出来的：只有它允许弹权限框（或者装索引服务）。
+static USER_ASKED: AtomicBool = AtomicBool::new(false);
 
 /// 上一次「用到才刷」的时间（见 [`refresh_if_stale`]）。
 static LAST_REFRESH: std::sync::OnceLock<Mutex<Option<std::time::Instant>>> =
@@ -1762,6 +1764,14 @@ fn rebuild_with() -> SharedIndex {
     idx
 }
 
+/// 用户点出来的全量重建（设置页「重新扫描驱动器」、改排除规则）。
+///
+/// 与自动路径的区别只有一条：这一轮允许为权限弹框。装了索引服务时两条路都不弹。
+pub fn rebuild_user() -> SharedIndex {
+    USER_ASKED.store(true, Ordering::Relaxed);
+    rebuild_full()
+}
+
 /// 全量重建：每一块盘都重扫。
 ///
 /// 所有「内容可能变了」的场合都走它 —— 手动「重新扫描驱动器」、改排除规则、
@@ -1790,7 +1800,7 @@ pub fn refresh_offline() -> SharedIndex {
 }
 
 /// 这一轮有没有成功追上（追上了就不必再动索引文件）。
-fn try_catch_up(idx: &SharedIndex, stop: &AtomicBool) -> bool {
+fn try_catch_up(idx: &SharedIndex, stop: &AtomicBool, prompt_ok: bool) -> bool {
     let roots = list_roots();
     if !super::usn::has_cursors(&roots) {
         logln!("usn: no saved position yet, rebuilding instead");
@@ -1832,7 +1842,7 @@ fn try_catch_up(idx: &SharedIndex, stop: &AtomicBool) -> bool {
         return false;
     }
     // 子进程只写结果文件，这里等它退出后再统一收。
-    let _ = super::elevated::catch_up(stop);
+    let _ = super::elevated::catch_up(stop, prompt_ok);
     let outcome = super::usn::collect();
     if !outcome.any {
         logln!("usn: catch-up produced nothing, rebuilding instead");
@@ -1901,6 +1911,9 @@ fn spawn_builder(idx: SharedIndex) {
     // 残留的标记不该把这一轮也变成「全量」或「先追日志」。
     let catchup_first = CATCHUP_FIRST.swap(false, Ordering::Relaxed);
     let force_full = FORCE_FULL.swap(false, Ordering::Relaxed);
+    // 这一轮是不是用户点出来的（「重新扫描驱动器」）。只有这种才允许弹权限框：
+    // 后台自己因为索引过期重建时弹框，等于替用户做决定打断他。
+    let prompt_ok = USER_ASKED.swap(false, Ordering::Relaxed);
     BUILDING.store(true, Ordering::Relaxed);
     let stop = Arc::new(AtomicBool::new(false));
     // 登记新开关并停掉上一轮（若重建时未显式停止）。
@@ -1916,7 +1929,7 @@ fn spawn_builder(idx: SharedIndex) {
         .spawn(move || {
             let _clear_building = ClearBuilding;
             // 关着期间的变化：先按日志补齐。追上了这一步就把整轮扫描省掉。
-            if catchup_first && try_catch_up(&idx, &stop_thread) {
+            if catchup_first && try_catch_up(&idx, &stop_thread, prompt_ok) {
                 start_watchers();
                 return;
             }
@@ -1935,7 +1948,7 @@ fn spawn_builder(idx: SharedIndex) {
             // 就已经能搜到了。主程序全程普通权限，拖放与右键菜单不受影响。
             if config.search_mft_elevated && super::elevated::should_try() {
                 let t0 = std::time::Instant::now();
-                let adopted = super::elevated::build_elevated(&stop_thread, full_build, || {
+                let adopted = super::elevated::build_elevated(&stop_thread, full_build, prompt_ok, || {
                     adopt_ready_drives(&idx);
                 });
                 // 子进程退出前最后一块盘可能刚写完，这里再收一次。
@@ -1956,7 +1969,11 @@ fn spawn_builder(idx: SharedIndex) {
                 if !elevated_ok {
                     // 界面上要说一句，否则用户以为「这个开关没生效」。
                     BUILD_NOTE.store(NOTE_ELEVATION_DECLINED, Ordering::Relaxed);
-                    super::elevated::note_failure();
+                    // 只在真的问过用户、被拒的情况下才记一笔；后台那一轮根本没弹框，
+                    // 记成「失败」会把之后手动重建的提权也一起堵掉。
+                    if prompt_ok {
+                        super::elevated::note_failure();
+                    }
                     logln!("index: no elevated build (declined / unavailable), building inside the app");
                 }
             }

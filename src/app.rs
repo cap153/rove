@@ -48,7 +48,7 @@ pub(crate) fn log_enabled(level: u8) -> bool {
 /// 环境变量之外还有一个**标记文件**开关：资源管理器/浏览器拉起的接管进程
 /// 不是我们启动的，继承不到 `ROVE_LOG`，而这类冷启动恰恰是最需要日志的
 /// 场景。exe 同目录放一个空文件 `rove.verbose` 即可，效果等同 `ROVE_LOG=2`。
-fn log_level() -> u8 {
+pub(crate) fn log_level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| {
         if let Ok(v) = std::env::var("ROVE_LOG") {
@@ -159,6 +159,14 @@ fn reindex_if_active(force: bool) {
     }
 }
 
+/// 是否有一轮重建正排在合并窗口里（还没真正开始）。
+fn reindex_pending() -> bool {
+    REINDEX_DEADLINE
+        .get()
+        .and_then(|slot| slot.lock().ok().map(|g| g.is_some()))
+        .unwrap_or(false)
+}
+
 /// 主轮询定期调用：合并窗口结束则真正触发重建。
 /// 重建本身是异步的（spawn_builder 另开线程），不会阻塞 UI。
 fn maybe_run_pending_reindex() -> bool {
@@ -180,7 +188,7 @@ fn maybe_run_pending_reindex() -> bool {
         // 重新扫一遍；检索范围为空时它会直接跳过、保留既有缓存。
         crate::logln!("index: rebuild (debounced {REINDEX_DEBOUNCE_MS}ms)");
         // 改了排除规则 / 检索范围：每块盘都得重扫，不能沿用十分钟内的旧结果。
-        crate::search::index::rebuild_full();
+        crate::search::index::rebuild_user();
         true
     } else {
         false
@@ -17911,6 +17919,113 @@ impl App {
         }
     }
 
+    /// 装 / 卸索引服务。
+    ///
+    /// 两个动作都要提权（会弹 UAC），所以放后台线程；主线程 40ms 那一拍里收结果
+    /// （`poll_index_service`），状态栏给出明确答复。
+    fn toggle_index_service(&mut self, enabled: bool) {
+        use std::sync::atomic::Ordering;
+
+        if matches!(
+            SERVICE_OP.load(Ordering::Relaxed),
+            SERVICE_CHECKING | SERVICE_INSTALLING | SERVICE_REMOVING
+        ) {
+            return;
+        }
+        // 界面这一侧什么都没做，只是挂个「去看看」：查状态要碰注册表和服务管理器，
+        // 那是文件系统/系统调用的活，不放 UI 线程。真正动手时线程会把状态改成
+        // INSTALLING / REMOVING，主循环据此在状态栏说那句「正在安装…」。
+        SERVICE_OP.store(SERVICE_CHECKING, Ordering::Relaxed);
+        std::thread::spawn(move || {
+            // 状态已经对了就什么也不做（比如界面开关和实际状态不一致时）。
+            if enabled == crate::search::service::is_installed() {
+                SERVICE_OP.store(SERVICE_IDLE, Ordering::Relaxed);
+                return;
+            }
+            SERVICE_OP.store(
+                if enabled {
+                    SERVICE_INSTALLING
+                } else {
+                    SERVICE_REMOVING
+                },
+                Ordering::Relaxed,
+            );
+            let params = if enabled {
+                "--service-install"
+            } else {
+                "--service-uninstall"
+            };
+            // 装走 `install_service`（和索引线程共用同一个「只装一次」闸门，
+            // 否则两边同时发起会弹两个 UAC）；卸只在这里做。
+            let ok = if enabled {
+                crate::search::elevated::install_service()
+            } else {
+                crate::search::elevated::run_elevated_wait(
+                    params,
+                    std::time::Duration::from_secs(180),
+                ) == Some(0)
+            };
+            SERVICE_OP.store(
+                match (enabled, ok) {
+                    (true, true) => SERVICE_INSTALLED,
+                    (true, false) => SERVICE_INSTALL_FAILED,
+                    (false, true) => SERVICE_REMOVED,
+                    (false, false) => SERVICE_UNINSTALL_FAILED,
+                },
+                Ordering::Relaxed,
+            );
+        });
+    }
+
+    /// 收「装 / 卸索引服务」的结果（主循环里每 40ms 看一次）。
+    fn poll_index_service(&mut self) {
+        use std::sync::atomic::Ordering;
+        let op = SERVICE_OP.load(Ordering::Relaxed);
+        // 还在查 / 正在装：只在状态变化的那一拍说一次，别每 40ms 重设。
+        if matches!(op, SERVICE_INSTALLING | SERVICE_REMOVING) {
+            if SERVICE_NOTICE.swap(op, Ordering::Relaxed) != op {
+                self.set_status_job(self.tr(if op == SERVICE_INSTALLING {
+                    "正在安装索引服务…"
+                } else {
+                    "正在卸载索引服务…"
+                }));
+            }
+            return;
+        }
+        if !matches!(
+            op,
+            SERVICE_INSTALLED | SERVICE_INSTALL_FAILED | SERVICE_REMOVED | SERVICE_UNINSTALL_FAILED
+        ) {
+            return;
+        }
+        SERVICE_NOTICE.store(SERVICE_IDLE, Ordering::Relaxed);
+        SERVICE_OP.store(SERVICE_IDLE, Ordering::Relaxed);
+        match op {
+            SERVICE_INSTALLED => {
+                // 装好之后建索引就不再弹框了，立刻按新路子重建一次 —— 但如果这
+                // 一轮已经在跑（拨开关本身也会触发重建），就别再排一轮：
+                // 服务是按序处理的，多排一次只会让同一块盘被连扫两遍。
+                if !crate::search::index::is_building() {
+                    crate::search::index::rebuild_user();
+                }
+                if crate::search::index::is_building() {
+                    self.index_rescan_status = true;
+                    self.set_status_job(self.tr("正在重新扫描驱动器并构建索引..."));
+                } else {
+                    self.set_status_job(self.tr("索引服务已装好，以后建索引不会再弹权限框"));
+                }
+            }
+            SERVICE_INSTALL_FAILED => self.set_status_job(
+                self.tr("索引服务没有装成（未获得管理员权限），建索引时仍会按需要申请权限"),
+            ),
+            SERVICE_REMOVED => self.set_status_job(self.tr("索引服务已卸载")),
+            SERVICE_UNINSTALL_FAILED => {
+                self.set_status_job(self.tr("索引服务没能卸载，稍后可以再试一次"))
+            }
+            _ => {}
+        }
+    }
+
     fn set_status_job(&self, message: impl Into<SharedString>) {
         let message = message.into();
         // 危险提示用红色：失败、名称超限、删除（含删除取消）等需要一眼看到。
@@ -18108,6 +18223,21 @@ const SHELL_OPEN_QUEUE_MAX: usize = 32;
 /// 借用冲突时的重试次数与间隔：约 1.5 秒后放弃（每次都记日志）。
 const SHELL_OPEN_RETRIES: u32 = 30;
 const SHELL_OPEN_RETRY_MS: u64 = 50;
+
+// ---- 索引服务的装 / 卸进度（后台线程写，主循环读）----
+const SERVICE_IDLE: u8 = 0;
+const SERVICE_INSTALL_FAILED: u8 = 1;
+const SERVICE_INSTALLED: u8 = 2;
+const SERVICE_UNINSTALL_FAILED: u8 = 3;
+const SERVICE_REMOVED: u8 = 4;
+const SERVICE_INSTALLING: u8 = 5;
+const SERVICE_REMOVING: u8 = 6;
+/// 后台线程正在查“现在到底装没装”，还没决定要不要动手。
+const SERVICE_CHECKING: u8 = 7;
+static SERVICE_OP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(SERVICE_IDLE);
+/// 状态栏上已经说过的那句话（避免 40ms 轮询里反复重设同一个字符串）。
+static SERVICE_NOTICE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(SERVICE_IDLE);
+static SERVICE_STALE_CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 排空「资源管理器转来的新标签打开」队列，借用拿不到就推迟再试。
 ///
@@ -20357,6 +20487,22 @@ fn setup_timers(app: &Rc<RefCell<App>>) {
         logln!("poll timer: app gone");
         return;
     };
+
+    // 索引服务装 / 卸的结果（提权动作在后台线程里做）。
+    if let Some(app) = SESSION.with(|slot| slot.borrow().clone()) {
+        if let Ok(mut app) = app.try_borrow_mut() {
+            app.poll_index_service();
+            // 升级 Rove 之后 Program Files 里那份帮手还是旧版：说一次，
+            // 否则用户只会觉得「索引又变慢了」。
+            if !SERVICE_STALE_CHECKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                if let Some(msg) = crate::search::service::stale_notice() {
+                    // 只记日志：开发时每换一次 exe 都会命中这一条，写进状态栏
+                    // 就成了每次启动都报一次假警。
+                    crate::logln!("service: stale helper on disk — {msg}");
+                }
+            }
+        }
+    }
 
     // 合并窗口到点则触发索引重建（设置页连续改多项只重建一次）。
     // 触发了就先把话写进状态栏：设置页里改开关 / 改排除也会重建，用户得看得见
@@ -22613,16 +22759,20 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_search_rescan_clicked(move || {
             let Some(app) = app.upgrade() else { return };
-            crate::search::index::rebuild_full();
+            // 和拨开关走同一条合并窗口：拨完开关立刻点「重新扫描」、或者连点两下，
+            // 都只算一轮。直接 `rebuild_user()` 会在开关那次重建之后又开一轮，
+            // 而两轮都要走索引服务、一次全盘扫 4~5 秒，等于白等。
+            reindex_if_active(true);
             let Ok(mut app) = app.try_borrow_mut() else { return; };
             app.sync_settings();
-            if crate::search::index::is_building() {
+            // 没有盘在检索范围内：不会有人来收尾，直接说结果（否则那句「正在
+            // 重新扫描」会永远挂在状态栏上）。
+            if crate::search::index::list_roots().is_empty() {
+                app.set_status_job(app.tr("未选择任何磁盘（索引为空）"));
+            } else if crate::search::index::is_building() || reindex_pending() {
                 // 登记一次：扫完由 finish_index_rescan 把这句话换成完成信息。
                 app.index_rescan_status = true;
                 app.set_status_job(app.tr("正在重新扫描驱动器并构建索引..."));
-            } else {
-                // 没有盘在检索范围内：不会有人来收尾，直接说结果。
-                app.set_status_job(app.tr("未选择任何磁盘（索引为空）"));
             }
         });
     }
@@ -22809,6 +22959,10 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
             let was = app.config.search_mft_elevated;
             app.config.search_mft_elevated = enabled;
             app.config.save();
+            // 这个开关就是「允许为读目录总表申请一次管理员权限」。拨开 = 装一个
+            // 按需启动的索引服务（只在这一步弹一次 UAC，之后建索引不再弹）；
+            // 关掉 = 把服务卸掉，回到完全不提权的状态。
+            app.toggle_index_service(enabled);
             if enabled {
                 // 重新勾上就允许再问一次（本次运行里之前被拒过的话）。
                 crate::search::elevated::allow_again();
@@ -26023,6 +26177,33 @@ pub fn run() {
             }
         }
         let code = crate::search::usn::run_child();
+        std::process::exit(code);
+    }
+
+    // 索引服务本体（由 SCM 拉起）：常驻在这个模式里，等着 Rove 通过管道派活。
+    if std::env::args().any(|a| a == "--index-service") {
+        std::process::exit(crate::search::service::run_service());
+    }
+    // 提权帮手：装 / 卸索引服务。只有用户拨动设置里那个开关时才走到这里 ——
+    // 一装一卸各弹一次 UAC，之后建索引不再弹。
+    if std::env::args().any(|a| a == "--service-install") {
+        let code = match crate::search::service::install() {
+            Ok(()) => 0,
+            Err(e) => {
+                crate::logln!("service: install failed: {e}");
+                1
+            }
+        };
+        std::process::exit(code);
+    }
+    if std::env::args().any(|a| a == "--service-uninstall") {
+        let code = match crate::search::service::uninstall() {
+            Ok(()) => 0,
+            Err(e) => {
+                crate::logln!("service: uninstall failed: {e}");
+                1
+            }
+        };
         std::process::exit(code);
     }
 
