@@ -17936,6 +17936,8 @@ impl App {
         // 那是文件系统/系统调用的活，不放 UI 线程。真正动手时线程会把状态改成
         // INSTALLING / REMOVING，主循环据此在状态栏说那句「正在安装…」。
         SERVICE_OP.store(SERVICE_CHECKING, Ordering::Relaxed);
+        // 上一轮的提示记忆要清掉，否则「装着又卸、卸了又装」时第二次起就不提示了。
+        SERVICE_NOTICE.store(SERVICE_IDLE, Ordering::Relaxed);
         std::thread::spawn(move || {
             // 状态已经对了就什么也不做（比如界面开关和实际状态不一致时）。
             if enabled == crate::search::service::is_installed() {
@@ -18023,6 +18025,15 @@ impl App {
                 self.set_status_job(self.tr("索引服务没能卸载，稍后可以再试一次"))
             }
             _ => {}
+        }
+        // 装 / 卸进行中时用户又拨了开关（那一次被忽略）：这里补一次，让实际状态
+        // 追上开关，否则会出现「开关关着、服务却装着」这种互不相认的局面。
+        //
+        // 只在**成功**之后补：失败时开关保持原样，再补一次只会立刻又弹一个权限框
+        // （用户刚拒绝过，这就成了循环弹窗）。
+        if matches!(op, SERVICE_INSTALLED | SERVICE_REMOVED) {
+            let want = self.config.search_mft_elevated;
+            self.toggle_index_service(want);
         }
     }
 
@@ -20516,6 +20527,11 @@ fn setup_timers(app: &Rc<RefCell<App>>) {
                     app.index_rescan_status = true;
                     let msg = app.tr("正在重新扫描驱动器并构建索引...");
                     app.set_status_job(msg);
+                } else {
+                    // 没有任何盘在检索范围内：这一轮什么也没起，直接说结果
+                    //（否则状态栏那句「正在重新扫描」会一直挂着）。
+                    app.index_rescan_status = false;
+                    app.set_status_job(app.tr("未选择任何磁盘（索引为空）"));
                 }
             }
         }
@@ -22765,12 +22781,9 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
             reindex_if_active(true);
             let Ok(mut app) = app.try_borrow_mut() else { return; };
             app.sync_settings();
-            // 没有盘在检索范围内：不会有人来收尾，直接说结果（否则那句「正在
-            // 重新扫描」会永远挂在状态栏上）。
-            if crate::search::index::list_roots().is_empty() {
-                app.set_status_job(app.tr("未选择任何磁盘（索引为空）"));
-            } else if crate::search::index::is_building() || reindex_pending() {
-                // 登记一次：扫完由 finish_index_rescan 把这句话换成完成信息。
+            // 界面这一侧只负责排队，不查盘列表（那是系统调用，不放 UI 线程）。
+            // 进度语由轮询在真正开始建库时说；没盘可扫时也是由它改口。
+            if crate::search::index::is_building() || reindex_pending() {
                 app.index_rescan_status = true;
                 app.set_status_job(app.tr("正在重新扫描驱动器并构建索引..."));
             }
@@ -26140,8 +26153,8 @@ pub fn run() {
 
     // 提权建索引子进程：只读磁盘目录总表、只写一个文件，写完就退出。
     //
-    // 同样必须在**任何**初始化之前分叉：它由主进程用 `runas` 拉起（用户会
-    // 看到一次 UAC），如果照常走下去就会去抢单实例管道、起托盘、建事件循环。
+    // 同样必须在**任何**初始化之前分叉：它由索引服务拉起（服务以 SYSTEM 身份
+    // 运行），如果照常走下去就会去抢单实例管道、起托盘、建事件循环。
     #[cfg(windows)]
     if std::env::args().any(|a| a == "--mft-index-build") {
         // 父进程把自己那份配置的路径一并交过来（见 `Config::set_path_override`）。
@@ -26162,7 +26175,7 @@ pub fn run() {
         std::process::exit(code);
     }
 
-    // 变更日志追赶：同样是提权子进程，只读日志、只写结果文件就退出。
+    // 变更日志追赶：同样由索引服务拉起，只读日志、只写结果文件就退出。
     if std::env::args().any(|a| a == "--usn-catchup") {
         if let Some(ci) = std::env::args().position(|a| a == "--config") {
             if let Some(path) = std::env::args().nth(ci + 1) {

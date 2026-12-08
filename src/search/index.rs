@@ -1293,9 +1293,9 @@ pub fn cache_file_size() -> Option<u64> {
 
 /// 缓存目录的覆盖值（提权子进程用）。
 ///
-/// `runas` 拉起的进程不保证继承环境变量，让它按 `LOCALAPPDATA` 自己推的话，
-/// 可能写到别的账户的目录里 —— 父进程那边一份都看不见，白扫一遍。所以父进程
-/// 把缓存目录当参数交过去（见 `app::run` 里的 `--cache`）。
+/// 帮手进程由索引服务拉起（SYSTEM 身份），它眼里的 `LOCALAPPDATA` 是系统账户
+/// 的目录 —— 按那个自己推的话，写出来的索引主程序一份都看不见，白扫一遍。
+/// 所以发起方把缓存目录当参数交过去（见 `app::run` 里的 `--cache`）。
 static CACHE_DIR_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// 指定这一进程该用哪个缓存目录。
@@ -1742,6 +1742,9 @@ fn rebuild_with() -> SharedIndex {
     // 重新勾上磁盘还得从头全盘扫一遍。现在直接保持现状（映射和缓存都不动）。
     if list_roots().is_empty() {
         logln!("index: rebuild skipped, no drive in scope (cache kept)");
+        // 「这一轮是用户点出来的」这个标记必须在这里撤掉：留着的话，之后某一轮
+        // 后台自动重建会被当成用户点的，于是替用户弹一次权限框。
+        USER_ASKED.store(false, Ordering::Relaxed);
         return idx;
     }
     // 置位旧线程并等待其释放写锁：随后的 clear 不会被旧轮次覆盖。
@@ -1814,7 +1817,8 @@ fn try_catch_up(idx: &SharedIndex, stop: &AtomicBool, prompt_ok: bool) -> bool {
         logln!("usn: MFT/elevation switch is off, rebuilding instead");
         return false;
     }
-    if !super::elevated::should_try() {
+    // 装了服务就不需要再申请权限，「这次运行里被拒过」也不该拦住它。
+    if !super::service::is_installed() && !super::elevated::should_try() {
         logln!("usn: cannot elevate, rebuilding instead");
         return false;
     }
