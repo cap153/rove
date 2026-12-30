@@ -522,11 +522,7 @@ const CMD_OPEN_LOCATION: &str = "open_location";
 #[cfg(windows)]
 const CMD_REVEAL_EXPLORER: &str = "reveal_explorer";
 
-/// 侧栏可拖动元素的编组。
-///
-/// 三种行的排序语义各自独立（分区顺序 / 快速访问顺序 / 网络位置顺序），但拖拽
-/// 的**手感**是同一套：抬起、邻居让位、落点指示线。以前各有一套回调、各记一份
-/// 状态，视觉上却只有一条指示线；现在统一成一条通道，分组只影响「重排写回哪」。
+/// 侧栏拖动分组决定哪些行参与让位，以及松手后写回哪份顺序。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SidebarDragGroup {
     /// 分区标题（快速访问 / 最近使用 / 此电脑 / 网络位置）。
@@ -537,19 +533,72 @@ enum SidebarDragGroup {
     Network,
 }
 
-/// 侧栏行拖拽的进行中状态。
+/// 与侧栏布局的行间距一致；末行也要留出一格间距供邻居让位。
+const SIDEBAR_ROW_GAP: f32 = 2.0;
+
+/// 拖动期间侧栏模型不重建，组内下标稳定；坐标始终取当前布局。
 struct SidebarRowDrag {
     group: SidebarDragGroup,
-    /// 被拖的行（合并模型下标）。
-    from: usize,
-    /// 组内成员的行下标（按视觉顺序），拖阴影/让位都只在这几个之间算。
+    /// 组内成员在侧栏模型中的行号，按视觉顺序排列。
     members: Vec<usize>,
-    /// 成员各自的顶端（内容坐标）。让位偏移 = 目标槽位的顶端 - 自己的顶端，
-    /// 行高不等、分区标题之间还夹着整段条目，所以只能按真实几何算。
-    tops: Vec<f32>,
-    /// 按下时的指针（内容坐标）。
-    start_y: f32,
+    /// 被拖行在 members 中的位置，与落点槽位同一坐标系。
+    from_pos: usize,
+    /// 按下点相对行顶的距离，不随上方分区的高度变化。
+    grab_y: f32,
     moved: bool,
+}
+
+impl SidebarRowDrag {
+    fn from_row(&self) -> usize {
+        self.members[self.from_pos]
+    }
+
+    /// 标题带上展开的子项；普通条目即使排在组尾，也只占自己这一行。
+    fn block_rows(&self, pos: usize, n_rows: usize) -> std::ops::Range<usize> {
+        let start = self.members[pos];
+        let end = match self.group {
+            SidebarDragGroup::Header => self.members.get(pos + 1).copied().unwrap_or(n_rows),
+            SidebarDragGroup::Quick | SidebarDragGroup::Network => start + 1,
+        };
+        start..end
+    }
+
+    fn block_height(&self, metrics: &[(f32, f32)], pos: usize) -> f32 {
+        let rows = self.block_rows(pos, metrics.len());
+        let (last_top, last_height) = metrics[rows.end - 1];
+        last_top - metrics[rows.start].0 + last_height + SIDEBAR_ROW_GAP
+    }
+
+    /// 摘掉被拖项后，中心在指针上方的成员数就是插入槽位。
+    /// 标题按整个分区的中心判断，普通条目按行中心（不含间距）判断。
+    fn drop_slot(&self, metrics: &[(f32, f32)], pointer_y: f32) -> usize {
+        (0..self.members.len())
+            .filter(|&pos| pos != self.from_pos)
+            .filter(|&pos| {
+                let (top, height) = metrics[self.members[pos]];
+                let span = match self.group {
+                    SidebarDragGroup::Header => self.block_height(metrics, pos),
+                    SidebarDragGroup::Quick | SidebarDragGroup::Network => height,
+                };
+                top + span / 2.0 < pointer_y
+            })
+            .count()
+    }
+
+    /// 只有跨过的邻居需要反向挪出被拖项的高度。其余行不动，不累加各行的误差。
+    fn slides(&self, metrics: &[(f32, f32)], slot: usize) -> Vec<f32> {
+        let mut slides = vec![0.0; metrics.len()];
+        let height = self.block_height(metrics, self.from_pos);
+        let (crossed, dy) = if slot < self.from_pos {
+            (slot..self.from_pos, height)
+        } else {
+            (self.from_pos + 1..slot + 1, -height)
+        };
+        for pos in crossed {
+            slides[self.block_rows(pos, metrics.len())].fill(dy);
+        }
+        slides
+    }
 }
 
 /// 右键菜单作用范围（决定挂哪些项、以及结果要作用于谁）。
@@ -1495,15 +1544,8 @@ pub struct App {
     /// 悬停项索引, 悬停框宽, 悬停行哈希)。悬停单独占一格，因为它与选中项
     /// 是两层独立浮层，不能共用一个索引。
     expand_sig: Option<[ExpandSig; 2]>,
-    /// 面包屑各段的窗口逻辑矩形（由 Slint 上报，拖动落点判定用）。
-    ///
-    /// 用独立的 `Rc<RefCell<_>>` 而不是普通字段：几何是在 Slint 的 `changed`
-    /// 回调里同步上报的，可能落在「App 已被可变借用」的路径上（例如
-    /// `sync_breadcrumbs` 在 `&mut self` 里重建模型后布局求值），直接写字段
-    /// 会 RefCell panic。独立容器只借用自己，任何触发时机都安全，也不会丢几何。
-    #[cfg(windows)]
     /// 侧边栏条目行的窗口逻辑矩形（key = `SidebarItem.id`）。
-    /// 用 id 而不是下标：分区顺序可配置重排、展开态会改变条目数量，索引不稳定。
+    /// 独立借用，便于布局回调在 App 被借用期间同步上报。
     #[cfg(windows)]
     sidebar_rects: std::rc::Rc<
         std::cell::RefCell<std::collections::HashMap<String, (f32, f32, f32, f32)>>,
@@ -2090,7 +2132,6 @@ impl App {
             rows_sig: None,
             rows_sig_right: None,
             expand_sig: None,
-            #[cfg(windows)]
             #[cfg(windows)]
             sidebar_rects: std::rc::Rc::new(std::cell::RefCell::new(
                 std::collections::HashMap::new(),
@@ -5390,11 +5431,17 @@ mod tests {
             metrics.push((y, h));
             y += h + 2.0;
         }
-        let members = vec![0usize, 3, 6];
-        let tops: Vec<f32> = members.iter().map(|i| metrics[*i].0).collect();
-
-        // 把第三块（网络位置，高 30+34+34 + 2 间距）拖到最上面。
-        let (slides, landing) = App::sidebar_group_slides(&metrics, &members, &tops, 2, 0, 9);
+        let drag = SidebarRowDrag {
+            group: SidebarDragGroup::Header,
+            members: vec![0, 3, 6],
+            from_pos: 2,
+            grab_y: 15.0,
+            moved: true,
+        };
+        // 把第三块（网络位置）拖到最上面。
+        let slot = drag.drop_slot(&metrics, 8.0);
+        assert_eq!(slot, 0);
+        let slides = drag.slides(&metrics, slot);
 
         // 两块邻居都只挪「被拖块高度 + 间距」这么多，彼此偏移一致 → 不会留洞。
         assert_eq!(slides[0], slides[3], "邻居块的偏移必须一致");
@@ -5408,8 +5455,94 @@ mod tests {
         assert_eq!(slides[5], slides[3]);
         assert_eq!(slides[7], 0.0);
 
-        // 落点 = 第一块顶端（被拖块要插到最前面）。
-        assert_eq!(landing, 8.0);
+        // 仅越过快速访问时，此电脑（包括两行驱动器）不动。
+        let slot = drag.drop_slot(&metrics, metrics[3].0);
+        assert_eq!(slot, 1);
+        assert_eq!(drag.slides(&metrics, slot), [0., 0., 0., 104., 104., 104., 0., 0., 0.]);
+    }
+
+    #[test]
+    fn quick_drag_only_moves_crossed_rows() {
+        let drag = SidebarRowDrag {
+            group: SidebarDragGroup::Quick,
+            members: vec![1, 2, 3],
+            from_pos: 2,
+            grab_y: 17.0,
+            moved: true,
+        };
+        let metrics = [(8., 30.), (40., 34.), (76., 34.), (112., 34.), (148., 30.)];
+        // 刚越过前一项的中心，只让这一行下移，首项和下一分区保持原位。
+        let slot = drag.drop_slot(&metrics, 92.0);
+        assert_eq!(slot, 1);
+        assert_eq!(drag.slides(&metrics, slot), [0., 0., 36., 0., 0.]);
+        assert_eq!(drag.drop_slot(&metrics, 94.0), drag.from_pos);
+    }
+
+    #[test]
+    fn network_drag_slides_only_crossed_paths_by_one_row() {
+        crate::search::isolated_test(|_| {
+            let mut app = search_ui_tests::headless_app();
+            // 用户路径后面还有系统网络位置和此电脑，不能算进最后一条路径的高度。
+            app.config.sidebar_order = keys(&["network", "explorer-net", "computer"]);
+            app.config.quick_expanded = false;
+            app.config.network_locations = ["A", "B", "C"]
+                .map(|label| crate::config::NetworkLocation {
+                    label: label.into(),
+                    path: format!(r"\\test\{label}"),
+                })
+                .into();
+            app.net_wnet = vec![r"\\test\system".into()];
+            app.sync_sidebar();
+
+            // 模拟首帧已经上报行矩形，第二次按下早于重排后的几何回调。
+            let metrics = app.sidebar_row_metrics();
+            for (row, &(y, h)) in app.ui.get_sidebar_items().iter().zip(&metrics) {
+                app.sidebar_rects.borrow_mut().insert(row.id.to_string(), (0., y, 200., h));
+            }
+
+            // C 从末尾拖到开头再拖回。被拖行跟手，其余路径只让一格（34 + 2）。
+            for (from, dy, slides, order) in [
+                (3, -76.0, [0., 36., 36., 0., 0., 0., 0.], ["C", "A", "B"]),
+                (1, 76.0, [0., 0., -36., -36., 0., 0., 0.], ["A", "B", "C"]),
+            ] {
+                app.sidebar_row_drag(from, 0, 17.0);
+                app.sidebar_row_drag(from, 1, 17.0 + dy);
+                assert_eq!(app.ui.get_row_drag_dy(), dy);
+                assert_eq!(app.ui.get_row_slides().iter().collect::<Vec<_>>(), slides);
+                app.sidebar_row_drag(from, 2, 17.0 + dy);
+                assert_eq!(app.ui.get_row_slides().row_count(), 0);
+                assert_eq!(app.sidebar_row_metrics(), metrics, "等高路径换位后行坐标应不变");
+                let saved = Config::load().network_locations;
+                assert_eq!(saved.iter().map(|n| n.label.as_str()).collect::<Vec<_>>(), order);
+            }
+
+            // 拖出原行松手可能不触发 clicked，不能吞掉紧接着对标题的新点击。
+            app.sidebar_row_drag(0, 0, 15.0);
+            app.sidebar_row_drag(0, 2, 15.0);
+            app.sidebar_activated("header:network");
+            assert!(!app.config.network_expanded);
+        });
+    }
+
+    #[test]
+    fn sidebar_drag_back_to_origin_preserves_hidden_sections() {
+        crate::search::isolated_test(|_| {
+            let mut app = search_ui_tests::headless_app();
+            let order = keys(&["network", "explorer-net", "computer"]);
+            app.config.sidebar_order = order.clone();
+            app.config.quick_expanded = false;
+            app.config.show_explorer_net = false;
+            app.sync_sidebar();
+
+            // 越过「此电脑」再回原位，隐藏的系统网络分区仍应在两个可见标题之间。
+            app.sidebar_row_drag(0, 0, 15.);
+            app.sidebar_row_drag(0, 1, 95.);
+            assert_eq!(app.ui.get_row_slides().row_data(2), Some(-68.));
+            app.sidebar_row_drag(0, 1, 15.);
+            assert!(app.ui.get_row_slides().iter().all(|dy| dy == 0.));
+            app.sidebar_row_drag(0, 2, 15.);
+            assert_eq!(app.config.sidebar_order, order);
+        });
     }
 
     /// 图标视图搜索态的路径浮层只显示目录：盘根、盘根下一层、深层、UNC 都要对。
@@ -8168,23 +8301,8 @@ impl App {
                 .map(|s| s.clone())
                 .unwrap_or_default()
         );
-        // 拖动中整份重建模型：行数不变时 Slint 复用行元素、抓取还在，拖动可以继续；
-        // 行数一变，被抓住的那个 TouchArea 会被销毁，之后 `moved` / `up` 一个都收不到
-        // ——现场就是「拖到一半卡住」。这里先收尾再重建，并留一条证据。
-        let new_len = items.len();
-        if let Some(drag) = self.sidebar_row_drag.as_ref() {
-            let old_len = self.ui.get_sidebar_items().row_count();
-            if old_len != new_len && drag.moved {
-                logal!(
-                    "!! [sidebar] row model rebuilt during drag ({old_len}->{new_len} rows) → cancel drag group={:?} from={}",
-                    drag.group,
-                    drag.from
-                );
-            }
-            if old_len != new_len {
-                self.cancel_sidebar_row_drag("model-rebuild");
-            }
-        }
+        // 重排后 id 没变，旧矩形仍能全部命中，但已不对应新行号。新布局上报前用兜底几何。
+        self.invalidate_sidebar_geom();
         self.ui
             .set_sidebar_items(ModelRc::new(VecModel::from(items)));
     }
@@ -14807,36 +14925,24 @@ impl App {
         }
     }
 
-    /// 侧栏各行的 (顶 y, 行高)（内容坐标）。必须与 `ui/sidebar.slint` 完全一致：
-    /// header 30 / drive 46 / 其余 32，行间距 2，顶部内边距 8。
-    /// 两侧不同步时，拖拽指示线与落点判断会按驱动器数量累积偏差。
+    /// 侧栏各行的 (顶 y, 行高)，换算到与滚动无关的内容坐标。
     fn sidebar_row_metrics(&self) -> Vec<(f32, f32)> {
         let model = self.ui.get_sidebar_items();
         let n = model.row_count();
         if n == 0 {
             return Vec::new();
         }
-        // 优先用 Slint 每行**实际上报**的几何（窗口坐标，含 Flickable 滚动）。
-        // 行高和间距只写在 `.slint` 里，Rust 这边再抄一份常量迟早会跟丢——本次
-        // 「快速访问拖动指示线错位」就是布局改成 34/48 而这里还写着 32/46，
-        // 每行累加 2px 漂移出来的。换算回内容坐标（第 0 行 = padding-top 8px）
-        // 之后与滚动无关，落点判定和指示线都对得上。
-        let ids: Vec<String> = (0..n)
-            .filter_map(|i| model.row_data(i).map(|r| r.id.to_string()))
-            .collect();
-        if ids.len() == n {
+        // 几何未报齐就整批回退，不能把两帧的坐标混用。
+        {
             let rects = self.sidebar_rects.borrow();
-            if let Some(&(_, base_y, _, _)) = rects.get(ids[0].as_str()) {
+            if let Some(&(_, base_y, _, _)) = model.row_data(0).and_then(|r| rects.get(r.id.as_str())) {
                 let mut v = Vec::with_capacity(n);
-                for id in &ids {
-                    match rects.get(id.as_str()) {
-                        Some(&(_, y, _, h)) if h > 0.0 => v.push((y - base_y + 8.0, h)),
-                        // 有任意一行还没上报就先整体退回常量，避免半新半旧混着算。
-                        _ => {
-                            v.clear();
-                            break;
-                        }
+                for row in model.iter() {
+                    let Some(&(_, y, _, h)) = rects.get(row.id.as_str()) else { break };
+                    if h <= 0.0 {
+                        break;
                     }
+                    v.push((y - base_y + 8.0, h));
                 }
                 if v.len() == n {
                     return v;
@@ -14880,7 +14986,7 @@ impl App {
                 })
                 .unwrap_or(34.0);
             metrics.push((y, h));
-            y += h + 2.0;
+            y += h + SIDEBAR_ROW_GAP;
         }
         metrics
     }
@@ -14891,18 +14997,23 @@ impl App {
     /// （三组的排序语义、写回目标都不同），之后的落点和让位都由**组内几何**算。
     /// 视觉与顶部标签页完全一套：被拖的行抬起跟手，组内邻居按目标槽位平滑让位。
     fn sidebar_row_drag(&mut self, index: usize, phase: i32, y_in_row: f32) {
-        let metrics = self.sidebar_row_metrics();
-        let Some(&(row_top, _)) = metrics.get(index) else {
-            // 松手时那一行已经不在模型里（拖动期间盘符被拔 / 标签被关，行数变少，
-            // `up` 却带着旧下标的行元素过来）。直接 return 会把拖拽态留在原地：
-            // 被拖的行停在抬起态、邻居的让位偏移不回零，`sidebar_sync_deferred`
-            // 也一直挂着，侧栏从此不再重建。按取消收尾。
-            if phase == 2 {
-                self.cancel_sidebar_row_drag("up 的行已不在模型里");
+        if phase == 0 {
+            if self.sidebar_row_drag.is_some() {
+                self.cancel_sidebar_row_drag("new press");
             }
+            // 上次拖出原行时可能没有 clicked；新的按下不属于上次手势。
+            self.suppress_sidebar_click = None;
+        } else if self.sidebar_row_drag.is_none() {
             return;
-        };
-        let pointer_y = row_top + y_in_row;
+        }
+        let metrics = self.sidebar_row_metrics();
+        // 成员按行号升序排列。事件来源或组尾已消失时，不能再按旧下标取坐标或写回。
+        let last = self.sidebar_row_drag.as_ref().and_then(|d| d.members.last());
+        if index >= metrics.len() || last.is_some_and(|&i| i >= metrics.len()) {
+            self.cancel_sidebar_row_drag("行已不在模型里");
+            return;
+        }
+        let pointer_y = metrics[index].0 + y_in_row;
 
         match phase {
             0 => {
@@ -14915,36 +15026,9 @@ impl App {
                     _ => return,
                 };
                 let members = Self::sidebar_drag_members(&model, group, &self.config);
-                if !members.contains(&index) {
+                let Some(from_pos) = members.iter().position(|&row| row == index) else {
                     return;
-                }
-                // 分区标题拖动时，它展开着的子项（C/D 盘、快速访问条目、网络位置）
-                // 跟着一起走：只抬标题、孩子留在原地，看着像"拖走一半"。
-                // 子项 = 这个标题之后、下一个标题之前的所有行。
-                let mut follow = vec![false; model.row_count()];
-                if group == SidebarDragGroup::Header {
-                    for j in (index + 1)..model.row_count() {
-                        match model.row_data(j).map(|it| it.kind) {
-                            Some(kind) if kind == "header" => break,
-                            Some(_) => follow[j] = true,
-                            None => break,
-                        }
-                    }
-                }
-                let follow_idx: Vec<usize> = follow
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, f)| if *f { Some(i) } else { None })
-                    .collect();
-                if !follow_idx.is_empty() {
-                    logv!(
-                        "[sidebar] 分区标题拖动带上展开子项 rows={:?}",
-                        follow_idx
-                    );
-                }
-                self.ui
-                    .set_row_follow(slint::ModelRc::new(slint::VecModel::from(follow)));
-                let tops: Vec<f32> = members.iter().map(|i| metrics[*i].0).collect();
+                };
                 logv!(
                     "[sidebar] row down index={index} kind={} group={:?} members={:?} pointer_y={pointer_y:.1}",
                     item.kind,
@@ -14953,54 +15037,40 @@ impl App {
                 );
                 self.sidebar_drag_beat = None;
                 self.sidebar_drag_slot = -1;
-                self.sidebar_row_drag = Some(SidebarRowDrag {
+                let drag = SidebarRowDrag {
                     group,
-                    from: index,
                     members,
-                    tops,
-                    start_y: pointer_y,
+                    from_pos,
+                    grab_y: y_in_row,
                     moved: false,
-                });
+                };
+                let rows = drag.block_rows(from_pos, metrics.len());
+                if rows.len() > 1 {
+                    let mut follow = vec![false; metrics.len()];
+                    follow[index + 1..rows.end].fill(true);
+                    self.ui.set_row_follow(ModelRc::new(VecModel::from(follow)));
+                }
+                self.sidebar_row_drag = Some(drag);
             }
             1 => {
-                let Some(mut drag) = self.sidebar_row_drag.take() else {
+                let Some(drag) = self.sidebar_row_drag.as_mut() else {
                     return;
                 };
-                // 不再要求 `from == index`：`pointer_y` 由「当前行顶端 + 行内偏移」
-                // 算出来，行顶端取的是事件来源那一行，合计仍等于指针的内容坐标，
-                // 所以落点几何不受影响；而一旦行元素因重建换了实例，事件就会
-                // 从别的行过来，按旧逻辑这里会把整段拖动直接丢掉。
-                // 抖动不算拖动：4px 在 34px 高的行上太敏感（手抖 / 高 DPI /
-                // 触摸板轻扫都会越过），一次普通点击会先把行画成「拖起」状态。
-                let was_moved = drag.moved;
-                drag.moved = drag.moved || (pointer_y - drag.start_y).abs() > 4.0;
-                if drag.moved && !was_moved {
+                // 事件可能来自另一行。按当前布局还原抓取点，避免混用按下时的旧行顶。
+                let from = drag.from_row();
+                let dy = pointer_y - (metrics[from].0 + drag.grab_y);
+                if !drag.moved && dy.abs() > 4.0 {
+                    drag.moved = true;
                     logv!(
-                        "[sidebar] row drag armed group={:?} from={} travel={:.1}",
-                        drag.group,
-                        drag.from,
-                        pointer_y - drag.start_y
+                        "[sidebar] row drag armed group={:?} from={from} travel={dy:.1}",
+                        drag.group
                     );
                 }
                 if drag.moved {
                     // 一移动就置位：clicked 有可能比 up 事件先到。
                     self.suppress_sidebar_click = Some(std::time::Instant::now());
-                    let n_rows = self.ui.get_sidebar_items().row_count();
-                    let from_pos = drag.members.iter().position(|i| *i == drag.from).unwrap_or(0);
-                    let (slot, indicator_y) = self.sidebar_group_slot(&metrics, &drag, pointer_y);
-                    let (slides, _landing_y) = Self::sidebar_group_slides(
-                        &metrics,
-                        &drag.members,
-                        &drag.tops,
-                        from_pos,
-                        slot,
-                        n_rows,
-                    );
-                    let slides_log = slides.clone();
-                    self.ui
-                        .set_row_slides(slint::ModelRc::new(slint::VecModel::from(slides)));
-                    self.ui.set_row_drag(drag.from as i32);
-                    self.ui.set_row_drag_dy(pointer_y - drag.start_y);
+                    let slot = drag.drop_slot(&metrics, pointer_y);
+                    let slides = drag.slides(&metrics, slot);
                     // 拖动心跳：槽位变化必定记一条；否则最多 200ms 一条。
                     // 用户报「拖到一半卡住」时，看这份日志的时间戳就能分清是
                     // 「指针事件不再进来」（日志停在某一帧）还是「事件在、落点算错」。
@@ -15011,42 +15081,45 @@ impl App {
                         self.sidebar_drag_beat = Some(std::time::Instant::now());
                         self.sidebar_drag_slot = slot as i32;
                         logv!(
-                            "[sidebar] drag move group={:?} from={} pointer_y={pointer_y:.1} slot={slot} indicator_y={indicator_y:.1} row_h={:.1} n_rows={n_rows} slides={slides_log:?}",
+                            "[sidebar] drag move group={:?} from={from} pointer_y={pointer_y:.1} slot={slot} row_h={:.1} n_rows={} slides={slides:?}",
                             drag.group,
-                            drag.from,
-                            metrics.get(drag.from).map(|(_, h)| *h).unwrap_or(0.0)
+                            metrics[from].1,
+                            metrics.len()
                         );
                     }
+                    self.ui.set_row_slides(ModelRc::new(VecModel::from(slides)));
+                    self.ui.set_row_drag(from as i32);
+                    self.ui.set_row_drag_dy(dy);
                 }
-                self.sidebar_row_drag = Some(drag);
             }
             2 => {
-                self.ui.set_row_drag(-1);
-                self.ui.set_row_drag_dy(0.0);
-                self.clear_row_follow();
-                self.restore_sidebar_slides();
+                self.reset_sidebar_drag_visuals();
                 let Some(drag) = self.sidebar_row_drag.take() else {
                     return;
                 };
+                let from = drag.from_row();
                 if !drag.moved {
                     logv!(
                         "[sidebar] row drag release without move (up on index={index}) from={} group={:?}",
-                        drag.from,
+                        from,
                         drag.group
                     );
                     self.after_sidebar_drag_ended();
                     return;
                 }
                 self.suppress_sidebar_click = Some(std::time::Instant::now());
-                let (slot, _) = self.sidebar_group_slot(&metrics, &drag, pointer_y);
+                let slot = drag.drop_slot(&metrics, pointer_y);
                 logv!(
                     "[sidebar] drop group={:?} from={} slot={} pointer_y={pointer_y:.1} up_index={index} members={:?}",
                     drag.group,
-                    drag.from,
+                    from,
                     slot,
                     drag.members
                 );
-                self.apply_sidebar_reorder(drag.group, drag.from, slot);
+                // 可见顺序没变时不能摘出再插回，否则夹在中间的隐藏项会被换到另一侧。
+                if slot != drag.from_pos {
+                    self.apply_sidebar_reorder(drag.group, from, slot);
+                }
                 self.after_sidebar_drag_ended();
             }
             _ => {}
@@ -15106,46 +15179,35 @@ impl App {
         let Some(drag) = self.sidebar_row_drag.take() else {
             return;
         };
+        self.reset_sidebar_drag_visuals();
         self.after_sidebar_drag_ended();
-        self.sidebar_drag_beat = None;
-        self.sidebar_drag_slot = -1;
-        self.ui.set_row_drag(-1);
-        self.ui.set_row_drag_dy(0.0);
-        self.clear_row_follow();
-        self.restore_sidebar_slides();
         if drag.moved {
             logal!(
                 "!! [sidebar] stuck row drag cleared ({why}): group={:?} from={} members={:?} left_pressed={}",
                 drag.group,
-                drag.from,
+                drag.from_row(),
                 drag.members,
                 self.ui.get_mouse_left_pressed()
             );
         } else {
             logv!(
                 "[sidebar] dropped stale row drag start ({why}): from={}",
-                drag.from
+                drag.from_row()
             );
         }
     }
 
-    /// 拖松手后把所有行的让位偏移清回 0。
-    ///
-    /// 直接清空模型（而不是灌一串 0）：Slint 那边 `row-slides.length > i` 会回落到
-    /// 0px，同时 `animate` 让卡片滑回原位。
-    fn clear_row_follow(&self) {
-        self.ui
-            .set_row_follow(slint::ModelRc::new(slint::VecModel::from(Vec::<bool>::new())));
-    }
-
-    fn restore_sidebar_slides(&mut self) {
-        self.ui
-            .set_row_slides(slint::ModelRc::new(slint::VecModel::from(Vec::<f32>::new())));
+    /// 松手和取消共用收尾，避免下一次拖动继承残留的跟随行或让位偏移。
+    fn reset_sidebar_drag_visuals(&self) {
+        self.ui.set_row_drag(-1);
+        self.ui.set_row_drag_dy(0.0);
+        self.ui.set_row_follow(ModelRc::default());
+        self.ui.set_row_slides(ModelRc::default());
     }
 
     /// 当前有哪些行参与拖动 / 排序（按视觉顺序）。
     ///
-    /// - `Header`：五个固定分区标题（此电脑之外的分区顺序可配置）。
+    /// - `Header`：当前可见的分区标题。
     /// - `Quick`：出现在侧栏、且用户固定过的快速访问条目（含回收站）。
     /// - `Network`：用户自己添加的网络位置；系统检测出的映射盘不参与。
     fn sidebar_drag_members(
@@ -15185,102 +15247,6 @@ impl App {
             }
         }
         out
-    }
-
-    /// 组内落点：分区标题按「分区中心」判（一个分区 = 标题到下一个标题），
-    /// 条目按「行中心」判。返回 (插入槽位, 指示线 y)。
-    fn sidebar_group_slot(
-        &self,
-        metrics: &[(f32, f32)],
-        drag: &SidebarRowDrag,
-        pointer_y: f32,
-    ) -> (usize, f32) {
-        match drag.group {
-            SidebarDragGroup::Header => {
-                let model = self.ui.get_sidebar_items();
-                let headers: Vec<(usize, String)> = drag
-                    .members
-                    .iter()
-                    .filter_map(|i| {
-                        model.row_data(*i).map(|it| {
-                            (*i, it.id.strip_prefix("header:").unwrap_or("").to_string())
-                        })
-                    })
-                    .collect();
-                let tops: Vec<f32> = metrics.iter().map(|(top, _)| *top).collect();
-                let drag_slot = drag.members.iter().position(|i| *i == drag.from).unwrap_or(0);
-                Self::header_drop_slot(&tops, metrics, &headers, drag_slot, pointer_y)
-            }
-            _ => Self::sidebar_drop_slot(metrics, &drag.members, drag.from, pointer_y),
-        }
-    }
-
-    /// 组内让位偏移表（下标 = 合并模型行下标，非组员恒 0）。
-    ///
-    /// 被拖的行不在这里（它跟手，用 `drag-dy`）；其余组员按「假设被拖行已插到
-    /// `slot` 之后的顺序」找到自己的目标位置，偏移 = 目标位置那一行的顶端 - 自己
-    /// 的顶端。顶栏标签条能写死 ±153px，这里不行：行高 30/34/48 不等，分区标题
-    /// 之间还夹着整段条目。
-    fn sidebar_group_slides(
-        metrics: &[(f32, f32)],
-        members: &[usize],
-        tops: &[f32],
-        from_pos: usize,
-        slot: usize,
-        n_rows: usize,
-    ) -> (Vec<f32>, f32) {
-        let mut out = vec![0.0_f32; n_rows];
-        let m = members.len();
-        if m == 0 || from_pos >= m || tops.len() != m {
-            let y = tops.get(from_pos).copied().unwrap_or(0.0);
-            return (out, y);
-        }
-        // 每个成员「块」的视觉高度 = 该行到下一个成员之前的全部行（含展开子项）。
-        //
-        // 这是原来最大的坑：旧实现按 `tops[target_pos] - tops[p]` 让位，等价于假设
-        // 每个块一样高。分区块高度差得远（此电脑 2 个盘 ≈ 130，快速访问 4 项 ≈ 176），
-        // 拿别人的旧顶端当目标就会滑过头 —— 真机截图里「快速访问被让位到特别下面、
-        // 中间留一大片空白」就是它。
-        let block_h = |p: usize| -> f32 {
-            let start = members[p];
-            let end = if p + 1 < m { members[p + 1] } else { n_rows };
-            let start_top = metrics.get(start).map(|(t, _)| *t).unwrap_or(0.0);
-            let mut bottom = start_top;
-            for r in start..end {
-                if let Some(&(t, h)) = metrics.get(r) {
-                    bottom = bottom.max(t + h);
-                }
-            }
-            (bottom - start_top).max(0.0) + 2.0 // + 行间距
-        };
-        // 目标顺序：把被拖块摘出来插到 `slot`（slot 是「其余块」里的下标，
-        // 与 `sidebar_group_slot` 的落点判定同一套）。
-        let mut order: Vec<usize> = (0..m).filter(|p| *p != from_pos).collect();
-        let at = slot.min(order.len());
-        order.insert(at, from_pos);
-        // 从第一块顶端开始按目标顺序累加 → 每块的目标顶端（总高不变，整块不留空洞）。
-        let mut y = tops.get(0).copied().unwrap_or(0.0);
-        let mut final_top = vec![0.0_f32; m];
-        for p in &order {
-            final_top[*p] = y;
-            y += block_h(*p);
-        }
-        for p in 0..m {
-            if p != from_pos {
-                out[members[p]] = final_top[p] - tops[p];
-            }
-        }
-        // 分区标题的展开子项跟着自己的标题一起让位：子项不是成员（不参与排序），
-        // 但视觉上属于那个分区。标题滑走、孩子留在原地，整块就"断开"了。
-        let mut owner: Option<usize> = None;
-        for r in 0..n_rows {
-            if members.contains(&r) {
-                owner = Some(r);
-            } else if let Some(h) = owner {
-                out[r] = out[h];
-            }
-        }
-        (out, final_top[from_pos])
     }
 
     /// 松手后真正重排：按组写回配置并重建侧栏。
@@ -15404,52 +15370,6 @@ impl App {
             .last()
             .and_then(|last| order.iter().position(|k| k == last).map(|p| p + 1))
             .unwrap_or(order.len())
-    }
-
-    /// 分区拖拽落点：参照分区中「垂直中心在指针上方」的数量即插入槽位。
-    /// 分区中心按 分区顶端 → 分区末端（下一个分区顶端；最后一个分区则是
-    /// 列表最后一行的底部）计算。原实现拿「列表最后一行顶端」当末分区末端，
-    /// 中心会被推到很下面，导致必须把鼠标移得更低才能落到下一个分区。
-    fn header_drop_slot(
-        tops: &[f32],
-        metrics: &[(f32, f32)],
-        headers: &[(usize, String)],
-        drag_slot: usize,
-        pointer_y: f32,
-    ) -> (usize, f32) {
-        let list_end = metrics
-            .last()
-            .map(|(top, height)| top + height + 2.0)
-            .unwrap_or(0.0);
-        let section_end = |start: usize| -> f32 {
-            headers
-                .iter()
-                .map(|(i, _)| *i)
-                .find(|h| *h > start)
-                .map(|next| tops[next])
-                .unwrap_or(list_end)
-        };
-        let remaining: Vec<usize> = headers
-            .iter()
-            .enumerate()
-            .filter(|(s, _)| *s != drag_slot)
-            .map(|(_, (i, _))| *i)
-            .collect();
-        let slot = remaining
-            .iter()
-            .filter(|start| {
-                let top = tops[**start];
-                top + (section_end(**start) - top) / 2.0 < pointer_y
-            })
-            .count();
-        let indicator = match remaining.get(slot) {
-            Some(start) => tops[*start],
-            None => remaining
-                .last()
-                .map(|start| section_end(*start))
-                .unwrap_or(list_end),
-        };
-        (slot, indicator)
     }
 
     /// 侧边栏项激活。
@@ -16223,8 +16143,6 @@ impl App {
         // 真机上就是「开关切了、界面没反应」。
         self.sidebar_fingerprint = 0;
         self.sync_sidebar();
-        // 行几何一并作废：旧矩形对应的是上一套分区，拖动落点会算到错的行上。
-        self.invalidate_sidebar_geom();
         // 新位置里把当前标签送进可视区：侧栏那边靠 push 计时器补滚，
         // 顶栏靠 scroll-to-index（它上次的 content-x 是按旧宽度算的）。
         if self.config.vertical_tabs {
@@ -16358,34 +16276,6 @@ impl App {
             }
             _ => {}
         }
-    }
-
-    /// 计算拖拽落点：参照项中「垂直中心在指针上方」的数量即插入槽位；
-    /// 返回 (槽位, 指示线 y)。落点的判据是**每一行自己的中心**，
-    /// 不再用「下一行顶部」推中点（那样最后一行会被撑到下个分区或列表末尾）。
-    fn sidebar_drop_slot(
-        metrics: &[(f32, f32)],
-        rows: &[usize],
-        from: usize,
-        pointer_y: f32,
-    ) -> (usize, f32) {
-        let center = |i: usize| -> f32 {
-            metrics
-                .get(i)
-                .map(|(top, height)| top + height / 2.0)
-                .unwrap_or(pointer_y)
-        };
-        let others: Vec<usize> = rows.iter().copied().filter(|i| *i != from).collect();
-        let slot = others.iter().filter(|i| center(**i) < pointer_y).count();
-        let indicator = match others.get(slot) {
-            Some(i) => metrics.get(*i).map(|(top, _)| *top).unwrap_or(pointer_y),
-            None => others
-                .last()
-                .and_then(|i| metrics.get(*i))
-                .map(|(top, height)| top + height + 2.0)
-                .unwrap_or(pointer_y),
-        };
-        (slot, indicator)
     }
 
     /// 列头点击：切换排序键/方向。
