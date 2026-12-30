@@ -84,20 +84,14 @@ struct Active {
     gen: u64,
     child: Child,
     /// 子进程报 `ready` 的时刻（`MENU_SHOW_TIMEOUT_MS` 从这里算）。
-    started_ms: u64,
+    /// `None` 表示仍在启动阶段，只受 `MENU_START_TIMEOUT_MS` 约束。
+    started_ms: Option<u64>,
     /// 派出去的时刻：子进程一直不报 `ready` 时用这条硬上限。
     spawned_ms: u64,
     shown: bool,
-    /// 这次请求本来就是「只含 Rove 自己项」（没有系统项可退）。
-    app_only: bool,
-    /// 已经为这张菜单退过一次精简版：不许再退第二次。
-    retried: bool,
     sink: Sink,
-    /// 精简版要用的菜单项（由 UI 线程一并算好，退的时候不用再回头问它）。
-    fallback: Vec<MenuNode>,
-    hide_keywords: Vec<String>,
-    extended: bool,
-    owner: isize,
+    /// 仅带系统项的菜单可降级一次。序列化后直接复用原请求的应用项。
+    fallback: Option<wire::Request>,
 }
 
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
@@ -137,14 +131,10 @@ fn now_ms() -> u64 {
 
 /// 弹出原生菜单。
 ///
-/// `nodes` 是带系统项时该显示的应用项，`fallback` 是「只含 Rove 自己项」时
-/// 该显示的应用项 —— 一旦卡死要立刻退到后者，不能再回头问 UI 线程。
-///
 /// 返回 false 表示子进程根本没起来（真正的「菜单不可用」）。
 pub(crate) fn open(
     target: Target,
     nodes: Vec<MenuNode>,
-    fallback: Vec<MenuNode>,
     options: Options,
     owner: isize,
     sink: Sink,
@@ -158,16 +148,20 @@ pub(crate) fn open(
     touch();
     SHOWN.store(false, Ordering::Release);
     // 系统菜单已经拖死过：本次运行只弹 Rove 自己的项。
-    let (target, nodes) = if SHELL_DEAD.load(Ordering::Acquire)
-        && !matches!(target, Target::AppOnly)
-    {
-        crate::logv!("[menu] 本次运行已判死系统菜单，直接弹 Rove 自己的项");
-        (Target::AppOnly, fallback.clone())
+    let target = if SHELL_DEAD.load(Ordering::Acquire) {
+        Target::AppOnly
     } else {
-        (target, nodes)
+        target
     };
-    let app_only = matches!(target, Target::AppOnly);
-    if start(target, nodes, &options, owner, sink, fallback, app_only, false) {
+    let request = wire::Request {
+        target,
+        nodes,
+        hide_keywords: options.hide_keywords,
+        extended: options.extended,
+        dark: DARK.load(Ordering::Acquire),
+        owner,
+    };
+    if start(request, sink) {
         return true;
     }
     BUSY.store(false, Ordering::Release);
@@ -246,26 +240,18 @@ fn launch() -> std::io::Result<(Child, ChildStdin, ChildStdout)> {
 }
 
 /// 启动一次菜单请求并接管它的输出。返回 false = 子进程没起来。
-#[allow(clippy::too_many_arguments)]
-fn start(
-    target: Target,
-    nodes: Vec<MenuNode>,
-    options: &Options,
-    owner: isize,
-    sink: Sink,
-    fallback: Vec<MenuNode>,
-    app_only: bool,
-    retried: bool,
-) -> bool {
-    let request = wire::Request {
-        target,
-        nodes,
-        hide_keywords: options.hide_keywords.clone(),
-        extended: options.extended,
-        dark: DARK.load(Ordering::Acquire),
-        owner,
+fn start(request: wire::Request, sink: Sink) -> bool {
+    let payload = match bincode::serialize(&request) {
+        Ok(payload) => payload,
+        Err(e) => {
+            crate::logal!("!! [menu] 菜单请求序列化失败: {e}");
+            return false;
+        }
     };
-    let payload = bincode::serialize(&request).unwrap_or_default();
+    let fallback = match request.target {
+        Target::AppOnly => None,
+        _ => Some(wire::Request { target: Target::AppOnly, ..request }),
+    };
     let gen = MENU_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     let (child, stdin, stdout) = match launch() {
         Ok(parts) => parts,
@@ -282,17 +268,12 @@ fn start(
     let now = now_ms();
     *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Active {
         gen,
-        started_ms: now,
+        started_ms: None,
         spawned_ms: now,
         child,
         shown: false,
-        app_only,
-        retried,
         sink: sink.clone(),
         fallback,
-        hide_keywords: request.hide_keywords,
-        extended: request.extended,
-        owner,
     });
     let spawned = std::thread::Builder::new()
         .name("rove-menu-ipc".into())
@@ -320,7 +301,7 @@ fn start(
 fn reader(stdout: ChildStdout, gen: u64, sink: Sink) {
     use std::io::BufRead;
     let mut shown = false;
-    let mut chosen = false;
+    let mut shell_running = false;
     for line in std::io::BufReader::new(stdout).lines() {
         let Ok(line) = line else { break };
         if line == wire::EV_READY {
@@ -329,23 +310,30 @@ fn reader(stdout: ChildStdout, gen: u64, sink: Sink) {
         }
         if line == wire::EV_SHOWN {
             shown = true;
-            SHOWN.store(true, Ordering::Release);
             mark_shown(gen);
             continue;
         }
-        let ends = ends_menu(&line);
-        chosen |= ends;
-        if ends {
-            // 菜单已经有结果：立刻放行，下一次右键马上能用。
-            finish_menu(gen);
+        // 看门狗取走旧进程后，管道里仍可能留有它的最后一行。只有成功交接
+        // ACTIVE 的那次选择才能回投；不能让被杀的系统菜单和降级菜单各执行一次。
+        if ends_menu(&line) && !finish_menu(gen) {
+            return;
         }
         if let Some(action) = parse_event(&line) {
+            match action {
+                MenuAction::ShellOpBegin => shell_running = true,
+                MenuAction::ShellOpEnd => shell_running = false,
+                _ => {}
+            }
             sink(action);
         }
         // 这里**不**补发 `Closed`：子进程关菜单时自己会把前台还给 Rove
         // （只在它确实还持有时才还），足够让键盘回到主窗口。反过来由父进程
         // 无条件抢前台，会把「用某某打开 / 在终端中打开」刚拉起来的窗口按下去。
         // 只有「菜单被我们杀掉、没机会还前台」那几条路径才补 `Closed`。
+    }
+    // Shell 扩展异常退出，没机会发 end 时也要解除按键闸门。
+    if shell_running {
+        sink(MenuAction::ShellOpEnd);
     }
     // 子进程结束了。被看门狗接管的（代数对不上）这里一律不碰。
     let pending = {
@@ -363,12 +351,14 @@ fn reader(stdout: ChildStdout, gen: u64, sink: Sink) {
     let _ = active.child.wait();
     if !shown {
         // 还没弹出来就没了：构建阶段崩了（扩展写坏了内存之类）。
-        crate::logal!("!! [menu] 菜单子进程没弹出来就退出了，这次改用 Rove 自己的菜单项");
-        note_shell_stall();
+        if active.fallback.is_some() {
+            crate::logal!("!! [menu] 菜单子进程没弹出来就退出了，这次改用 Rove 自己的菜单项");
+            note_shell_stall();
+        }
         retry_app_only(active);
         return;
     }
-    crate::logv!("[menu] 菜单结束 chosen={chosen}");
+    crate::logv!("[menu] 菜单结束");
     SHOWN.store(false, Ordering::Release);
     BUSY.store(false, Ordering::Release);
     sink(MenuAction::Closed);
@@ -407,7 +397,7 @@ fn ends_menu(line: &str) -> bool {
 }
 
 /// 菜单有结果了：立刻放行（下一次右键马上能用），子进程转去「可能还在干活」的名单。
-fn finish_menu(gen: u64) {
+fn finish_menu(gen: u64) -> bool {
     let taken = {
         let mut guard = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_ref() {
@@ -415,7 +405,7 @@ fn finish_menu(gen: u64) {
             _ => None,
         }
     };
-    let Some(active) = taken else { return };
+    let Some(active) = taken else { return false };
     touch();
     SHOWN.store(false, Ordering::Release);
     BUSY.store(false, Ordering::Release);
@@ -427,6 +417,7 @@ fn finish_menu(gen: u64) {
         }
         linger.remove(0);
     }
+    true
 }
 
 /// 这一轮实际允许等多久：固定下限 + 本机实测放宽。
@@ -466,7 +457,7 @@ fn mark_ready(gen: u64) {
     let mut guard = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(active) = guard.as_mut() {
         if active.gen == gen {
-            active.started_ms = now_ms();
+            active.started_ms = Some(now_ms());
             touch();
         }
     }
@@ -478,13 +469,14 @@ fn mark_shown(gen: u64) {
     if let Some(active) = guard.as_mut() {
         if active.gen == gen {
             active.shown = true;
+            SHOWN.store(true, Ordering::Release);
             touch();
-            let built = now.saturating_sub(active.started_ms);
-            let app_only = active.app_only;
+            let built = now.saturating_sub(active.started_ms.unwrap_or(active.spawned_ms));
+            let has_shell = active.fallback.is_some();
             drop(guard);
             record_build(built);
             crate::logv!("[menu] {built}ms 弹出（现门槛 {}ms）", show_timeout_ms());
-            if !app_only {
+            if has_shell {
                 // 系统菜单弹出来了：连击清零，下次照样请它。
                 SHELL_STRIKES.store(0, Ordering::Release);
             }
@@ -498,29 +490,23 @@ fn retry_app_only(active: Active) {
     let _ = active.child.kill();
     let _ = active.child.wait();
     SHOWN.store(false, Ordering::Release);
-    if active.app_only || active.retried {
-        // 精简菜单也弹不出来：这次右键只能放弃，别再无限重试。
+    if let Some(request) = active.fallback {
+        crate::logv!("[menu] 改弹 Rove 自己的菜单项");
+        if start(request, active.sink.clone()) {
+            return;
+        }
+    } else {
         crate::logal!("!! [menu] 精简菜单也没弹出来，本次右键放弃");
-        BUSY.store(false, Ordering::Release);
-        (active.sink)(MenuAction::Closed);
-        return;
     }
-    let options = Options {
-        hide_keywords: active.hide_keywords.clone(),
-        extended: active.extended,
-    };
-    crate::logv!("[menu] 改弹 Rove 自己的菜单项");
-    if !start(
-        Target::AppOnly,
-        active.fallback.clone(),
-        &options,
-        active.owner,
-        active.sink.clone(),
-        active.fallback.clone(),
-        true,
-        true,
-    ) {
-        BUSY.store(false, Ordering::Release);
+    BUSY.store(false, Ordering::Release);
+    (active.sink)(MenuAction::Closed);
+}
+
+/// 报 ready 之前只算启动时间；之后按本机实际速度给构建菜单单独计时。
+fn menu_deadline(spawned_ms: u64, started_ms: Option<u64>, show_ms: u64) -> (u64, u64) {
+    match started_ms {
+        Some(started) => (started, show_ms),
+        None => (spawned_ms, MENU_START_TIMEOUT_MS),
     }
 }
 
@@ -545,10 +531,10 @@ pub(crate) fn tick() {
         let mut guard = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_ref() {
             Some(active) if !active.shown => {
-                let built = now.saturating_sub(active.started_ms);
-                let alive = now.saturating_sub(active.spawned_ms);
-                if built >= show_timeout_ms() || alive >= MENU_START_TIMEOUT_MS {
-                    guard.take()
+                let (since, limit) = menu_deadline(active.spawned_ms, active.started_ms, show_timeout_ms());
+                let age = now.saturating_sub(since);
+                if age >= limit {
+                    guard.take().map(|active| (active, age, limit))
                 } else {
                     None
                 }
@@ -556,23 +542,18 @@ pub(crate) fn tick() {
             _ => None,
         }
     };
-    let Some(mut active) = pending else { return };
-    let age = now.saturating_sub(active.started_ms);
-    // 卡住的扩展在子进程里：直接杀掉（进程能杀，线程杀不掉）。
-    let _ = active.child.kill();
-    if active.app_only {
-        crate::logal!("!! [menu] 精简菜单 {age}ms 也没弹出来（门槛 {}ms）", show_timeout_ms());
+    let Some((active, age, limit)) = pending else { return };
+    if active.fallback.is_none() {
+        crate::logal!("!! [menu] 精简菜单 {age}ms 也没弹出来（门槛 {limit}ms）");
     } else if note_shell_stall() {
         crate::logal!(
-            "[menu] 系统菜单 {age}ms 没弹出来（门槛 {}ms，多半是第三方外壳扩展卡死），\
-             杀掉子进程；连着卡 {MAX_SHELL_STRIKES} 次，本次运行改用 Rove 自己的菜单项",
-            show_timeout_ms()
+            "[menu] 系统菜单 {age}ms 没弹出来（门槛 {limit}ms），\
+             杀掉子进程；连着卡 {MAX_SHELL_STRIKES} 次，本次运行改用 Rove 自己的菜单项"
         );
     } else {
         crate::logal!(
-            "[menu] 系统菜单 {age}ms 没弹出来（门槛 {}ms），杀掉子进程；\
-             这次只降级这一下，下次右键还试系统菜单",
-            show_timeout_ms()
+            "[menu] 系统菜单 {age}ms 没弹出来（门槛 {limit}ms），杀掉子进程；\
+             这次只降级这一下，下次右键还试系统菜单"
         );
     }
     retry_app_only(active);
@@ -593,7 +574,9 @@ fn kill_if_hung() {
     let taken = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).take();
     let Some(mut active) = taken else { return };
     crate::logal!("!! [menu] 菜单弹出来后卡死（第三方扩展不返回），杀掉菜单子进程");
-    note_shell_stall();
+    if active.fallback.is_some() {
+        note_shell_stall();
+    }
     let _ = active.child.kill();
     let _ = active.child.wait();
     SHOWN.store(false, Ordering::Release);
@@ -655,11 +638,6 @@ pub(crate) fn shutdown() {
 pub(crate) fn busy_for_ms() -> Option<u64> {
     BUSY.load(Ordering::Acquire)
         .then(|| now_ms().saturating_sub(BUSY_SINCE_MS.load(Ordering::Acquire)))
-}
-
-/// 系统菜单这次运行还值不值得请？（拖死过一次就再也不请）
-pub(crate) fn shell_unhealthy() -> bool {
-    SHELL_DEAD.load(Ordering::Acquire)
 }
 
 /// 让原生菜单跟随主题（UI 线程调用）。
@@ -924,6 +902,53 @@ mod wire_tests {
     use super::wire::Request;
     use super::{ends_menu, parse_event, wire, MenuAction, MenuNode, Target};
     use std::path::PathBuf;
+
+    #[test]
+    fn slow_start_does_not_consume_the_show_timeout() {
+        assert_eq!(super::menu_deadline(100, None, 2500), (100, 5000));
+        assert_eq!(super::menu_deadline(100, Some(4900), 2500), (4900, 2500));
+        assert_eq!(super::menu_deadline(100, Some(4900), 6000), (4900, 6000));
+    }
+
+    #[test]
+    fn late_pipe_choice_cannot_finish_or_execute_the_replacement_menu() {
+        use super::{Active, ACTIVE, BUSY, LINGER, Ordering, Sink};
+        use std::{os::windows::process::CommandExt, process::{Command, Stdio}, sync::{Arc, mpsc}};
+        // 只发协议行，不弹菜单。等子进程退出再交给 reader，确定行还留在管道里。
+        let emit = |line: &str| {
+            let mut child = Command::new("cmd.exe").args(["/d", "/c", &format!("echo {line}")])
+                .creation_flags(0x08000000).stdout(Stdio::piped()).spawn().unwrap();
+            let pipe = child.stdout.take().unwrap();
+            assert!(child.wait().unwrap().success());
+            (child, pipe)
+        };
+        let (tx, rx) = mpsc::channel();
+        let sink: Sink = Arc::new(move |action| tx.send(action).unwrap());
+        let install = |gen, child| {
+            BUSY.store(true, Ordering::Release);
+            *ACTIVE.lock().unwrap() = Some(Active {
+                gen, child, started_ms: None, spawned_ms: 0, shown: false,
+                sink: sink.clone(), fallback: None,
+            });
+        };
+        let (_, old) = emit("app\told");
+        let (child, current) = emit("app\tcurrent");
+        install(2, child);
+        super::reader(old, 1, sink.clone());
+        assert!(rx.try_recv().is_err() && BUSY.load(Ordering::Acquire));
+        super::reader(current, 2, sink.clone());
+        assert!(matches!(rx.try_recv(), Ok(MenuAction::App(key)) if key == "current"));
+        assert!(rx.try_recv().is_err() && !BUSY.load(Ordering::Acquire));
+
+        // 只收到 begin 就 EOF，仍然必须配对结束。
+        let (child, pipe) = emit("begin");
+        install(3, child);
+        super::reader(pipe, 3, sink.clone());
+        assert!(matches!(rx.try_recv(), Ok(MenuAction::ShellOpBegin)));
+        assert!(matches!(rx.try_recv(), Ok(MenuAction::ShellOpEnd)));
+        assert!(rx.try_recv().is_err());
+        LINGER.lock().unwrap().clear();
+    }
 
     fn sample_request() -> Request {
         Request {

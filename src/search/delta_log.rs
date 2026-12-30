@@ -12,7 +12,7 @@
 //! 这个小文件自己不知道。
 
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::usn::Change;
 
@@ -21,7 +21,7 @@ const MAGIC: &[u8; 8] = b"ROVEDLT1";
 const VERSION: u32 = 1;
 
 /// 超过这个大小就先「去重压实」：待机时的变化大多是同一批文件反复改
-/// （浏览器缓存、临时目录），按路径只留最后一条就能把它缩回去。压实之后
+/// （浏览器缓存、临时目录），按路径合并就能把它缩回去。压实之后
 /// 还超过 `HARD_MAX_BYTES` 才整份作废、让索引重扫一次。
 const HARD_MAX_BYTES: u64 = 32 * 1024 * 1024;
 /// 超过这个大小就例行压实（不重建，只是改写得更紧凑）。
@@ -128,8 +128,7 @@ pub fn take_all() -> Vec<Change> {
         return Vec::new();
     }
     let _ = std::fs::remove_file(&path);
-    // 同一个路径只留最后一条：运行期间会顺手往盘上镜像一份（防止强杀丢东西），
-    // 让出内存时又整份写一遍，同一条记录出现两次很正常 —— 去重之后语义不变。
+    // 运行期间会往盘上镜像，卸载时又整份写一遍；重放前按路径合并。
     dedupe(parse(&raw))
 }
 
@@ -153,7 +152,7 @@ fn compaction_due() -> bool {
     true
 }
 
-/// 压实：按路径只留最后一条改动，重写一遍文件。
+/// 压实：按路径合并改动，重写一遍文件。
 ///
 /// 返回 false 表示这次没压成（读不出来 / 重写失败），调用方按「这轮先不写」
 /// 处理 —— 增量丢了会退化成按需重扫，不会让搜索出错。
@@ -192,20 +191,22 @@ fn compact_locked() -> bool {
     true
 }
 
-/// 同一个路径只留最后一条改动（顺序保留到最后一次出现的位置）。
+/// 倒序取每条路径的最后一次拼写和位置。回放时 `removed` 表示旧树失效，
+/// 不是说路径现在一定不存在（当前类型由 stat 决定）；后来的新增不能抹掉它。
 fn dedupe(changes: Vec<Change>) -> Vec<Change> {
     let mut slot: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut out: Vec<Change> = Vec::new();
-    for c in changes {
+    for c in changes.into_iter().rev() {
         let key = crate::search::index::norm_key(&c.path);
         match slot.get(&key) {
-            Some(&i) => out[i] = c,
+            Some(&i) => out[i].removed |= c.removed,
             None => {
                 slot.insert(key, out.len());
                 out.push(c);
             }
         }
     }
+    out.reverse();
     out
 }
 
@@ -248,11 +249,6 @@ fn parse(raw: &[u8]) -> Vec<Change> {
     out
 }
 
-/// 这个路径是否还在（读回校验用）。
-pub fn still_exists(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,14 +256,13 @@ mod tests {
     use crate::search::index::TEST_CACHE_LOCK;
 
     #[test]
-    fn dedupe_keeps_only_the_last_change_per_path() {
+    fn dedupe_keeps_one_record_per_path_with_its_latest_spelling() {
         let mk = |p: &str, removed: bool| Change {
             path: std::path::PathBuf::from(p),
             removed,
             is_dir: false,
         };
-        // 同一路径改了三次（先建、又删、又建），只该留最后一条；
-        // 大小写不同视为同一个文件。
+        // 同一路径先建、又删、又建，大小写不同仍是同一条。
         let kept = dedupe(vec![
             mk("C:\\a\\b.txt", false),
             mk("C:\\a\\b.txt", true),
@@ -275,8 +270,22 @@ mod tests {
             mk("C:\\a\\c.txt", true),
         ]);
         assert_eq!(kept.len(), 2, "去重后应只剩两条: {}", kept.len());
-        assert!(!kept[0].removed, "最后一条是「存在」");
+        assert_eq!(kept[0].path, PathBuf::from(r"C:\A\B.TXT"));
+        assert!(kept[0].removed, "最后的新增不能抹去旧树的失效标记");
         assert!(kept[1].removed);
+    }
+
+    #[test]
+    fn dedupe_preserves_last_occurrence_order_and_tree_invalidation() {
+        let change = |path: &str, removed| Change {
+            path: PathBuf::from(path), removed, is_dir: false,
+        };
+        let kept = dedupe(vec![
+            change(r"C:\tree", true),
+            change(r"C:\other", false),
+            change(r"C:\TREE", false),
+        ]);
+        assert_eq!(kept, [change(r"C:\other", false), change(r"C:\TREE", true)]);
     }
 
     #[test]

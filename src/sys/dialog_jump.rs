@@ -500,6 +500,10 @@ mod imp {
     /// 2. 叶子名能在用户目录里对上号 → 用（本地 `is_dir` 很快）；
     /// 3. 我们最近亲手把这个对话框跳到过的目录 → 用（跳转后地址栏就变成虚拟位置了）。
     pub fn extract_current_folder(dialog: HWND) -> Option<PathBuf> {
+        // 派工到真正执行之间目标可能已经销毁。空 HWND 不能交给 EnumChildWindows。
+        if dialog.is_null() || unsafe { IsWindow(dialog) } == 0 {
+            return None;
+        }
         struct SearchCtx {
             absolute: Option<PathBuf>,
             leaf: Option<String>,
@@ -574,8 +578,7 @@ mod imp {
 
     /// 只有叶子名时的兜底：优先在用户目录里找同名文件夹。
     ///
-    /// 刻意不遍历各盘符根目录：映射的网络驱动器 `is_dir()` 会卡 SMB，
-    /// 而这里跑在界面线程上。用户目录里的查找是纯本地操作。
+    /// 刻意不遍历各盘符根目录：映射的网络驱动器 `is_dir()` 会卡 SMB。
     fn resolve_leaf(leaf: &str) -> Option<PathBuf> {
         let clean = leaf.trim_matches(|c: char| c == '\\' || c == '/');
         if clean.is_empty() || clean.contains(':') || clean.contains('>') {
@@ -587,7 +590,13 @@ mod imp {
                 return hit.clone();
             }
         }
+        // 每次搜索都可能在新线程上，用完已知目录和外壳显示名就释放 COM。
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
         let got = resolve_leaf_uncached(clean);
+        if initialized {
+            unsafe { CoUninitialize() };
+        }
         if let Ok(mut cache) = leaf_cache().lock() {
             if cache.len() >= 64 {
                 cache.clear();
@@ -600,7 +609,7 @@ mod imp {
     fn resolve_leaf_uncached(clean: &str) -> Option<PathBuf> {
         let profile = std::env::var("USERPROFILE").ok()?;
         let profile = Path::new(&profile);
-        // 漫游配置文件可能把 USERPROFILE 指到网络上：界面线程上不做这种 IO。
+        // 漫游配置文件可能把 USERPROFILE 指到网络上，别让它拖慢每次查询。
         if crate::fs::dir::is_remote_path(profile) {
             return None;
         }
@@ -651,7 +660,7 @@ mod imp {
     ///
     /// `shell_names` 决定要不要额外问外壳两个显示名：那两次是 COM 调用，只在
     /// 已知文件夹（最多 7 个）上做；用户目录下的几十个子目录只比名字，否则
-    /// 第一次遇到认不出的面包屑就会在界面线程上多花几十毫秒。
+    /// 第一次遇到认不出的面包屑就会多花几十毫秒。
     fn matches_leaf(dir: &Path, leaf: &str, shell_names: bool) -> bool {
         if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
             if name.eq_ignore_ascii_case(leaf) {
@@ -669,7 +678,7 @@ mod imp {
         if !shell_names {
             return false;
         }
-        // 网络路径上取显示名可能卡在 SMB 上，而这里跑在界面线程。
+        // 网络路径上取显示名可能卡在 SMB 上。
         if crate::fs::dir::is_remote_path(dir) {
             return false;
         }
@@ -683,10 +692,9 @@ mod imp {
     #[cfg(windows)]
     fn display_name(dir: &Path) -> Option<String> {
         use windows::core::{PCWSTR, PWSTR};
-        use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::Com::CoTaskMemFree;
         use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY};
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok();
             let wide: Vec<u16> = dir
                 .as_os_str()
                 .to_string_lossy()
@@ -1144,20 +1152,19 @@ mod imp {
         if probe_file_dialog(hwnd) {
             let prev = CURRENT_DIALOG.swap(hwnd as isize, Ordering::SeqCst);
             if prev != hwnd as isize {
-                let folder = extract_current_folder(hwnd);
                 let (x, y, w, placement) = get_dialog_placement(hwnd);
                 // level 1：吸附条出现是用户可见事件，也是「根本不该出现」误判的现场。
                 logln!(
-                    "[rove:dialog_jump] attach(poll) dialog={:#x} class={:?} title={:?} rect=({},{} w={}) placement={} dir={:?}",
+                    "[rove:dialog_jump] attach(poll) dialog={:#x} class={:?} title={:?} rect=({},{} w={}) placement={}",
                     hwnd as usize,
                     get_class_name(hwnd),
                     get_window_text(hwnd),
-                    x, y, w, placement, folder
+                    x, y, w, placement
                 );
                 let hwnd_usize = hwnd as usize;
                 let p = placement.to_string();
                 let _ = slint::invoke_from_event_loop(move || {
-                    crate::app::show_dialog_jump(hwnd_usize, folder, x, y, w, p);
+                    crate::app::show_dialog_jump(hwnd_usize, x, y, w, p);
                 });
             }
         } else {
@@ -1262,19 +1269,18 @@ mod imp {
                     // 若只是吸附窗与该对话框之间互点，prev == hwnd，静默保持，不抢焦点。
                     let prev = CURRENT_DIALOG.swap(hwnd as isize, Ordering::SeqCst);
                     if prev != hwnd as isize {
-                        let folder = extract_current_folder(hwnd);
                         let (x, y, w, placement) = get_dialog_placement(hwnd);
                         logln!(
-                            "[rove:dialog_jump] attach(hook) dialog={:#x} class={:?} title={:?} rect=({},{} w={}) placement={} dir={:?}",
+                            "[rove:dialog_jump] attach(hook) dialog={:#x} class={:?} title={:?} rect=({},{} w={}) placement={}",
                             hwnd as usize,
                             get_class_name(hwnd),
                             get_window_text(hwnd),
-                            x, y, w, placement, folder
+                            x, y, w, placement
                         );
                         let hwnd_usize = hwnd as usize;
                         let p = placement.to_string();
                         let _ = slint::invoke_from_event_loop(move || {
-                            crate::app::show_dialog_jump(hwnd_usize, folder, x, y, w, p);
+                            crate::app::show_dialog_jump(hwnd_usize, x, y, w, p);
                         });
                     } else {
                         // 同一对话框反复获得焦点：仅跟随更新位置，避免重复抢焦点。

@@ -120,7 +120,9 @@ pub struct PaneState {
     /// 见 App::retry_failed_panes。
     pub list_failed: bool,
     pub loading: bool,
-    /// 导航代号：用于丢弃过期的异步列表结果。
+    /// 页面身份只在导航、历史跳转、改词或改筛选时更换。同页补查可以换列表而不换页。
+    pub page_id: u64,
+    /// 列表代号：用于丢弃过期的异步列表结果。
     pub generation: u64,
     /// 与 entries 平行的拼音预计算缓存（Phase 5 拼音过滤）。
     /// 长度与 entries 不一致时惰性重建。
@@ -173,6 +175,7 @@ pub fn type_key(e: &FileEntry) -> &str {
 fn rebuild_renamed(old: &FileEntry, new: &Path) -> FileEntry {
     let mut rebuilt =
         FileEntry::from_path(new, old.is_dir, old.size, old.modified, old.is_hidden);
+    rebuilt.is_symlink = old.is_symlink;
     rebuilt.dir_size_loaded = old.dir_size_loaded;
     rebuilt.dir_size_partial = old.dir_size_partial;
     rebuilt.dir_size_deferred = old.dir_size_deferred;
@@ -187,8 +190,17 @@ pub struct PageSelection {
     pub anchor: Option<PathBuf>,
 }
 
+/// 右栏关掉后可以立刻在同一位置重建，导航代号不能再从零开始，
+/// 否则旧栏的列举、深搜和体积结果可能被新栏误收。
+pub(crate) fn next_listing_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl PaneState {
     pub fn new(path: Option<PathBuf>, sort: SortState) -> Self {
+        let generation = next_listing_generation();
         Self {
             path: path.clone(),
             history: vec![path],
@@ -220,7 +232,8 @@ impl PaneState {
             scroll_x: 0.0,
             loading: false,
             list_failed: false,
-            generation: 0,
+            page_id: generation,
+            generation,
             pinyin_cache: Vec::new(),
             pinyin_seq: 0,
             pinyin_pending: None,
@@ -349,7 +362,8 @@ impl PaneState {
         self.scroll_y = restored;
         self.scroll_x = restored_x;
         self.pending_scroll_restore = true; // 只要导航了，就等数据回来再推 UI
-        self.generation += 1;
+        self.generation = next_listing_generation();
+        self.page_id = self.generation;
         self.loading = true;
         self.filter.clear();
         self.type_filter.clear();
@@ -421,12 +435,26 @@ impl PaneState {
             });
         // 同一路径不会触发异步列举，别让 pending 标记永远挡住滚动回调。
         self.pending_scroll_restore = !same_path;
+        self.page_id = next_listing_generation();
         if !same_path {
-            self.generation += 1;
+            self.generation = self.page_id;
             self.loading = true;
             self.search_total = None;
             self.clear_deep();
         }
+        if self.in_global_search() {
+            self.clear_global_rows();
+        }
+    }
+
+    /// 全盘结果异步到达。换词或历史跳转后，旧文件不能继续被点击、选中或删除。
+    /// 同页的索引补查不走这里，保留当前列表和正在进行的路径探测。
+    fn clear_global_rows(&mut self) {
+        self.entries.clear();
+        self.invalidate_pinyin();
+        self.display.clear();
+        self.display_rev += 1;
+        self.search_total = None;
     }
 
     /// 搜索词变化：把「开始搜索」和「清空搜索」各记成一个可前进/后退的页面。
@@ -467,6 +495,9 @@ impl PaneState {
         } else {
             self.scroll_x
         };
+        if self.path.is_none() && self.filter.trim() != text.trim() {
+            self.clear_global_rows();
+        }
         self.filter = text.to_string();
         let types = self.type_filter.clone();
         self.book_page_change(text.to_string(), types, scroll, scroll_x);
@@ -481,6 +512,7 @@ impl PaneState {
     ///    改词改筛选都不堆历史；
     ///  · 当前页是普通目录页 → 压入一页派生页，这样才退得回未筛选的状态。
     fn book_page_change(&mut self, filter: String, types: Vec<String>, scroll: f32, scroll_x: f32) {
+        self.page_id = next_listing_generation();
         if self.history_index > 0 {
             let i = self.history_index;
             let same_as_prev = self.history[i] == self.history[i - 1]
@@ -681,6 +713,7 @@ impl PaneState {
     pub fn resort(&mut self) {
         let sort = self.sort;
         if self.pinyin_cache.len() != self.entries.len() {
+            self.invalidate_pinyin();
             crate::fs::sort_entries(&mut self.entries, sort);
             return;
         }
@@ -919,14 +952,13 @@ impl PaneState {
             .collect()
     }
 
-    pub fn selection_count(&self) -> usize {
-        self.selection.len()
-    }
-
-    /// 统计（文件夹数、文件数、选中文件总大小）。
-    pub fn stats(&self) -> (usize, usize, u64) {
+    /// 按可操作的显示行统计（目录、文件、选中数、选中文件大小）。
+    /// 历史恢复和筛选会保留暂不可见的选择，和 `selected_paths` 一样不计这些路径。
+    pub fn stats(&self) -> (usize, usize, usize, u64) {
         let mut dirs = 0usize;
         let mut files = 0usize;
+        let mut selected = 0usize;
+        let mut selected_size = 0u64;
         for di in 0..self.display.len() {
             if let Some(e) = self.display_entry(di) {
                 if e.is_dir {
@@ -934,14 +966,15 @@ impl PaneState {
                 } else {
                     files += 1;
                 }
+                if self.selection.contains(&e.path) {
+                    selected += 1;
+                    if !e.is_dir {
+                        selected_size += e.size;
+                    }
+                }
             }
         }
-        let selected_size: u64 = (0..self.display.len())
-            .filter_map(|di| self.display_entry(di))
-            .filter(|e| self.selection.contains(&e.path) && !e.is_dir)
-            .map(|e| e.size)
-            .sum();
-        (dirs, files, selected_size)
+        (dirs, files, selected, selected_size)
     }
 }
 
@@ -1785,6 +1818,7 @@ mod tests {
         let mut p = pane();
         let mut a = crate::fs::dir::test_entry("a.txt", false, 0);
         a.ext = "txt".into();
+        a.is_symlink = Some(true);
         p.entries = vec![a];
         p.pinyin_cache = vec![crate::search::pinyin_fields("a.txt")];
         let old = p.entries[0].path.clone();
@@ -1792,6 +1826,7 @@ mod tests {
         assert!(p.rename_entry(&old, &new));
         assert_eq!(p.entries[0].name, "报告.pdf");
         assert_eq!(p.entries[0].ext, "pdf");
+        assert_eq!(p.entries[0].is_symlink, Some(true));
         assert!(p.entries[0].path.ends_with("报告.pdf"));
         // 拼音缓存不能整体作废（那会让搜索页闪一下整目录），只重算这一条。
         assert_eq!(p.pinyin_cache.len(), 1);

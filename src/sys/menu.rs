@@ -43,13 +43,19 @@ pub enum MenuNode {
         enabled: bool,
         children: Vec<MenuNode>,
     },
+    /// 快照缺失或全盘索引没有链接属性。仅在菜单子进程里补查，不访问目标。
+    IfLink {
+        #[cfg_attr(windows, serde(with = "wire::path"))]
+        path: PathBuf,
+        item: Box<MenuNode>,
+    },
 }
 
 /// 菜单目标：选中项 / 当前目录空白处 / 纯应用菜单（不挂 Shell 项）。
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Target {
-    Items(Vec<PathBuf>),
-    Background(PathBuf),
+    Items(#[cfg_attr(windows, serde(with = "wire::paths"))] Vec<PathBuf>),
+    Background(#[cfg_attr(windows, serde(with = "wire::path"))] PathBuf),
     AppOnly,
 }
 
@@ -113,14 +119,11 @@ pub struct Options {
     pub extended: bool,
 }
 
-/// 弹原生菜单。`nodes` = 带系统项时该显示的应用项，`fallback` = 一旦系统菜单
-/// 卡死要立刻退成的「只含 Rove 自己项」的那一套（由 UI 线程一并算好，
-/// 退的时候不用再回头问它）。`owner` 是主窗口 HWND，用于菜单关掉后归还前台权。
-/// 返回 false 表示菜单子进程根本没起来。
+/// 系统菜单超时后复用同一份应用项，仅去掉系统项。
 #[cfg(windows)]
 pub(crate) use imp::{
     apply_tray_theme, busy_for_ms, open, purge_recycle_items, recently_active, set_dark,
-    shell_unhealthy, shutdown, tick,
+    shutdown, tick,
 };
 
 /// `--menu-host` 子进程入口：构建并显示菜单，然后退出进程。
@@ -139,12 +142,6 @@ pub(crate) fn busy_for_ms() -> Option<u64> {
     None
 }
 
-/// 非 Windows：没有系统菜单，也就谈不上「刚卡过」。
-#[cfg(not(windows))]
-pub(crate) fn shell_unhealthy() -> bool {
-    false
-}
-
 #[cfg(not(windows))]
 pub(crate) fn tick() {}
 
@@ -154,7 +151,6 @@ pub(crate) fn shutdown() {}
 #[cfg(not(windows))]
 pub fn open(
     _: Target,
-    _: Vec<MenuNode>,
     _: Vec<MenuNode>,
     _: Options,
     _: isize,

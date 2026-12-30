@@ -7,13 +7,13 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
 #[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+#[cfg(windows)]
 pub struct DirWatcher {
-    handle: windows_sys::Win32::Foundation::HANDLE,
     pub path: PathBuf,
-    /// 监听线程是否还活着。`ReadDirectoryChangesW` 出错、目录被删、盘被弹出、
-    /// `tx` 另一端关掉——线程都会悄悄退出，而这个结构体还留在调用方手里。
-    /// 没有这个标志的话调用方会一直以为「已经在监听了」，直到用户切换目录才恢复。
-    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: std::sync::Arc<OwnedHandle>,
+    worker: std::thread::JoinHandle<()>,
 }
 
 #[cfg(not(windows))]
@@ -22,123 +22,28 @@ pub struct DirWatcher {
 }
 
 impl DirWatcher {
+    /// 只建停止信号、派工。打开目录（包括跟随联接）可能很慢，失败由 is_alive 反映。
     #[cfg(windows)]
     pub fn start(dir: &Path, tx: Sender<PathBuf>) -> Option<Self> {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-        use windows_sys::Win32::Storage::FileSystem::{
-            CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
-            FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
-            FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION,
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-        };
-
-        let mut wide_path: Vec<u16> = dir.as_os_str().encode_wide().collect();
-        wide_path.push(0);
-
-        let handle = unsafe {
-            CreateFileW(
-                wide_path.as_ptr(),
-                FILE_LIST_DIRECTORY,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
-                std::ptr::null_mut(),
-            )
-        };
-
-        if handle == INVALID_HANDLE_VALUE {
-            return None;
-        }
-
         let root = dir.to_path_buf();
-        // HANDLE 是裸指针（*mut c_void），不实现 Send；中转成 usize 以满足跨线程要求。
-        let thread_handle = handle as usize;
-        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let thread_alive = std::sync::Arc::clone(&alive);
-        std::thread::Builder::new()
+        let stop = std::sync::Arc::new(new_event()?);
+        let worker_stop = stop.clone();
+        let worker = std::thread::Builder::new()
             .name("rove-dir-watcher".into())
-            .spawn(move || {
-                // 退出时（任何一条出路：句柄被关、目录没了、频道断了）置 false，
-                // 上层下次用到时会重建监听器。
-                struct MarkDead(std::sync::Arc<std::sync::atomic::AtomicBool>);
-                impl Drop for MarkDead {
-                    fn drop(&mut self) {
-                        self.0
-                            .store(false, std::sync::atomic::Ordering::Release);
-                    }
-                }
-                let _dead = MarkDead(thread_alive);
-                let h = thread_handle as windows_sys::Win32::Foundation::HANDLE;
-                // 32KB 对齐缓冲区，可承载大量并发文件变动
-                let mut buffer = [0u8; 32768];
-
-                loop {
-                    let mut bytes_returned = 0u32;
-                    let success = unsafe {
-                        ReadDirectoryChangesW(
-                            h,
-                            buffer.as_mut_ptr() as _,
-                            buffer.len() as u32,
-                            1, // bWatchSubtree = TRUE：递归监听整棵子树
-                            FILE_NOTIFY_CHANGE_FILE_NAME
-                                | FILE_NOTIFY_CHANGE_DIR_NAME
-                                | FILE_NOTIFY_CHANGE_SIZE
-                                | FILE_NOTIFY_CHANGE_LAST_WRITE,
-                            &mut bytes_returned,
-                            std::ptr::null_mut(),
-                            None,
-                        )
-                    };
-
-                    // 句柄被外部 CloseHandle 时 success 为 0，正常退出线程
-                    if success == 0 || bytes_returned == 0 {
-                        break;
-                    }
-
-                    // 解析变长的 FILE_NOTIFY_INFORMATION 结构体链表
-                    let mut offset = 0usize;
-                    loop {
-                        let info = unsafe {
-                            &*buffer
-                                .as_ptr()
-                                .add(offset)
-                                .cast::<FILE_NOTIFY_INFORMATION>()
-                        };
-                        let name_len = (info.FileNameLength / 2) as usize;
-                        let slice =
-                            unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), name_len) };
-                        let rel_name = String::from_utf16_lossy(slice);
-                        let changed_path = root.join(rel_name);
-
-                        if tx.send(changed_path).is_err() {
-                            return;
-                        }
-
-                        if info.NextEntryOffset == 0 {
-                            break;
-                        }
-                        offset += info.NextEntryOffset as usize;
-                        if offset >= buffer.len() {
-                            break;
-                        }
-                    }
-                }
-            })
-            .ok();
+            .spawn(move || watch_directory(&root, &worker_stop, &tx))
+            .ok()?;
 
         Some(Self {
-            handle,
             path: dir.to_path_buf(),
-            alive,
+            stop,
+            worker,
         })
     }
 
     /// 监听线程还在跑吗？false 表示这个监听器已经死了，应当丢掉重建。
     #[cfg(windows)]
     pub fn is_alive(&self) -> bool {
-        self.alive.load(std::sync::atomic::Ordering::Acquire)
+        !self.worker.is_finished()
     }
 
     #[cfg(not(windows))]
@@ -149,6 +54,105 @@ impl DirWatcher {
     #[cfg(not(windows))]
     pub fn start(_dir: &Path, _tx: Sender<PathBuf>) -> Option<Self> {
         None
+    }
+}
+
+#[cfg(windows)]
+fn new_event() -> Option<OwnedHandle> {
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    (!event.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(event) })
+}
+
+#[cfg(windows)]
+fn watch_directory(root: &Path, stop: &OwnedHandle, tx: &Sender<PathBuf>) {
+    use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt};
+    use windows_sys::Win32::Foundation::{
+        GetLastError, ERROR_IO_PENDING, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
+        FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+        FILE_NOTIFY_CHANGE_SIZE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        ResetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+    };
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+
+    let stopped = || unsafe { WaitForSingleObject(stop.as_raw_handle(), 0) != WAIT_TIMEOUT };
+    if stopped() {
+        return;
+    }
+    let Ok(dir) = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED)
+        .open(root)
+    else {
+        return;
+    };
+    let Some(done) = new_event() else { return };
+    let events = [stop.as_raw_handle(), done.as_raw_handle()];
+    let handle = dir.as_raw_handle();
+    // ReadDirectoryChangesW 要求缓冲区 DWORD 对齐，长度则以字节为单位。
+    let mut buffer = [0u32; 8192];
+    let capacity = std::mem::size_of_val(&buffer) as u32;
+    while !stopped() && unsafe { ResetEvent(done.as_raw_handle()) } != 0 {
+        let mut io: OVERLAPPED = unsafe { std::mem::zeroed() };
+        io.hEvent = done.as_raw_handle();
+        let io_ptr = &raw mut io;
+        let mut bytes = 0;
+        unsafe {
+            let ok = ReadDirectoryChangesW(
+                handle,
+                buffer.as_mut_ptr().cast(),
+                capacity,
+                1, // bWatchSubtree = TRUE：递归监听整棵子树
+                FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_DIR_NAME
+                    | FILE_NOTIFY_CHANGE_SIZE
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE,
+                std::ptr::null_mut(),
+                io_ptr,
+                None,
+            );
+            if ok == 0 && GetLastError() != ERROR_IO_PENDING {
+                return;
+            }
+            // 停止事件手动复位且排在首位：即使在打开目录或重挂读取期间收到停止，
+            // 也不会错过。取消后仍要等内核交还 io 和 buffer，才能退出这个作用域。
+            if WaitForMultipleObjects(2, events.as_ptr(), 0, INFINITE) != WAIT_OBJECT_0 + 1 {
+                CancelIoEx(handle, io_ptr);
+                GetOverlappedResult(handle, io_ptr, &mut bytes, 1);
+                return;
+            }
+            if GetOverlappedResult(handle, io_ptr, &mut bytes, 1) == 0
+                || !(1..=capacity).contains(&bytes)
+            {
+                return;
+            }
+        }
+
+        // FILE_NOTIFY_INFORMATION：三个 DWORD 后跟变长 UTF-16 文件名（无结尾 NUL）。
+        let mut remaining = bytes as usize;
+        let mut record = &buffer[..];
+        while remaining >= 12 {
+            let next = record[0] as usize;
+            let len = record[2] as usize;
+            if len == 0 || len % 2 != 0 || len > remaining - 12 {
+                break;
+            }
+            let name = unsafe { std::slice::from_raw_parts(record[3..].as_ptr().cast(), len / 2) };
+            let changed_path = root.join(std::ffi::OsString::from_wide(name));
+            if tx.send(changed_path).is_err() {
+                return;
+            }
+            if next < 12 + len || next % 4 != 0 || next > remaining {
+                break;
+            }
+            record = &record[next / 4..];
+            remaining -= next;
+        }
     }
 }
 
@@ -258,19 +262,15 @@ impl DirSignal {
 #[cfg(windows)]
 impl Drop for DirWatcher {
     fn drop(&mut self) {
-        let handle = self.handle as usize;
-        // 核心修复：严禁在 UI 线程同步调用 CloseHandle！
-        // 阻塞中的 ReadDirectoryChangesW 在被 CloseHandle 取消时，内核需撤消挂起的 IRP，
-        // 会阻塞调用线程 2~5 秒。移至后台线程异步销毁，UI 线程 0ms 瞬间返回。
-        std::thread::spawn(move || unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(handle as _);
-        });
+        // UI 只发停止信号，不 join、不关目录；线程独占目录句柄，退出时自行释放。
+        unsafe { windows_sys::Win32::System::Threading::SetEvent(self.stop.as_raw_handle()) };
     }
 }
 
 #[cfg(all(test, windows))]
 mod signal_tests {
-    use super::{DirSignal, SignalState};
+    use super::{DirSignal, DirWatcher, SignalState};
+    use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
     use std::time::{Duration, Instant};
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -278,6 +278,64 @@ mod signal_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("建临时目录");
         dir
+    }
+
+    // 发送端只在工作线程里；断开说明监听确实退出，不是仅仅丢掉了 JoinHandle。
+    fn wait_disconnected(rx: &Receiver<std::path::PathBuf>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(_) => continue,
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => panic!("目录监听线程没有退出"),
+            }
+        }
+    }
+
+    #[test]
+    fn watcher_can_stop_during_startup_and_reports_open_failure() {
+        let dir = temp_dir("watch-start");
+        let (tx, rx) = channel();
+        drop(DirWatcher::start(&dir, tx).unwrap());
+        wait_disconnected(&rx);
+
+        let (tx, rx) = channel();
+        let watcher = DirWatcher::start(&dir.join("absent"), tx).expect("打开目录应在后台进行");
+        wait_disconnected(&rx);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while watcher.is_alive() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(!watcher.is_alive(), "打开失败后调用方应能重建监听器");
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn watcher_reports_descendants_then_stops_without_another_change() {
+        let dir = temp_dir("watch-stop");
+        let sub = dir.join("子目录");
+        std::fs::create_dir(&sub).unwrap();
+        let (tx, rx) = channel();
+        let watcher = DirWatcher::start(&dir, tx).unwrap();
+        // 布防是异步的，无通知时重写。Windows 可能先报父目录变化，仍须等到文件本身。
+        let file = sub.join("变化.txt");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let write_file = || std::fs::write(&file, b"x").unwrap();
+        write_file();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "等待文件变化超时：{file:?}");
+            match rx.recv_timeout(remaining.min(Duration::from_millis(30))) {
+                Ok(path) if path == file => break,
+                Ok(path) => assert_eq!(path, sub, "收到意外的变化路径"),
+                Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => write_file(),
+                Err(err) => panic!("没有收到文件变化 {file:?}：{err:?}"),
+            }
+        }
+        assert!(watcher.is_alive());
+        drop(watcher);
+        wait_disconnected(&rx);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// 等「有变化」；内核通知不是即时的，最多等 2 秒。

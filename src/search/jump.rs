@@ -248,7 +248,7 @@ pub fn search(query: &str, current_dir: Option<&Path>) -> Vec<JumpHit> {
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
                 if let Ok(ft) = entry.file_type() {
-                    if !ft.is_dir() {
+                    if !crate::fs::entry::is_dir_entry(ft) {
                         continue;
                     }
                     let name = entry.file_name().to_string_lossy().into_owned();
@@ -349,8 +349,11 @@ mod tests {
     /// 失效路径既不留在历史里，也不会被 `prune_missing` 漏掉。
     #[test]
     fn dead_paths_leave_history() {
-        let dead = std::env::temp_dir().join("rove-jump-history-dead-dir");
-        let _ = std::fs::remove_dir_all(&dead);
+        crate::search::isolated_test(check_dead_paths);
+    }
+
+    fn check_dead_paths(dir: &Path) {
+        let dead = dir.join("rove-jump-history-dead-dir");
 
         record_history(&dead);
         forget(&dead);

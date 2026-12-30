@@ -398,7 +398,7 @@ pub const ZH: &[&str] = &[
     "低内存模式", // 383
     "关窗常驻托盘时释放索引内存，唤出时稍慢一点", // 384
     "打开目标位置", // 385
-    "这个快捷方式的目标已不存在：{}", // 386
+    "目标已不存在：{}", // 386
     "不能移动、改名或删除 Rove 自己", // 387
     "右键菜单不可用：请重启 Rove（可执行文件已被移动或删除）", // 388
     "没有可放置的位置", // 389
@@ -865,7 +865,7 @@ pub const EN: &[&str] = &[
     "Low memory mode",
     "Release index memory while resident in the tray; waking up takes a moment longer",
     "Open target location",
-    "This shortcut's target no longer exists: {}",
+    "The target no longer exists: {}",
     "Rove can't move, rename or delete itself",
     "Context menu unavailable: restart Rove (its executable was moved or deleted)",
     "Nowhere to drop",

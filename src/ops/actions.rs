@@ -42,6 +42,23 @@ pub struct ActionEntry {
     pub builtin: bool,
 }
 
+/// 沿用旧 id，快捷方式和符号链接共用开关、排序和图标。
+pub const OPEN_TARGET_ID: &str = "builtin.open_shortcut_target";
+
+/// 只对单个快捷方式或符号链接显示。快照缺失或索引没有链接属性时，由菜单子进程确认。
+pub fn show_link_target<'a>(
+    paths: &[PathBuf],
+    lookup: impl FnOnce(&Path) -> Option<&'a crate::fs::FileEntry>,
+) -> Option<bool> {
+    let [path] = paths else { return Some(false) };
+    let entry = lookup(path)?;
+    if !entry.is_dir && entry.ext == "lnk" {
+        Some(true)
+    } else {
+        entry.is_symlink
+    }
+}
+
 /// 「压缩到zip」的动作 id（压缩软件关联项，静默建包）。
 pub const ARCHIVE_ADD_ID: &str = "builtin.archive_add";
 /// 「添加到压缩文件」的动作 id：弹压缩软件自己的打包界面（调压缩等级等）。
@@ -369,7 +386,7 @@ pub fn archive_actions(tool: Option<&crate::sys::archive::Tool>) -> Vec<ActionEn
 ///
 /// 这些项全部由系统菜单提供，隐藏它们改用设置页的关键词过滤，
 /// 不再需要单独开关；启动时从 actions.toml 里清掉历史残留。
-pub const RETIRED_BUILTINS: &[&str] = &[
+const RETIRED_BUILTINS: &[&str] = &[
     "builtin.open",
     "builtin.sendto",
     "builtin.delete",
@@ -544,17 +561,16 @@ pub fn builtin_actions() -> Vec<ActionEntry> {
             group: "".into(),
             builtin: true,
         },
-        // 「打开目标位置」紧跟「批量重命名」：只对**单个** `.lnk` 出现 ——
-        // 快捷方式本身没有「内容」，用户点它往往是想去它指向的那个东西。
+        // 符号链接可以是任意扩展名的文件或目录，显隐由 show_link_target 判断。
         ActionEntry {
-            id: "builtin.open_shortcut_target".into(),
+            id: OPEN_TARGET_ID.into(),
             label: "打开目标位置".into(),
             tool: "".into(),
             program: "".into(),
             args: "".into(),
             working_dir: "".into(),
-            target: "file".into(),
-            extensions: vec!["lnk".into()],
+            target: "any".into(),
+            extensions: vec![],
             enabled: true,
             group: "".into(),
             builtin: true,
@@ -648,11 +664,7 @@ pub fn builtin_actions() -> Vec<ActionEntry> {
 
 impl ActionEntry {
     /// 该动作是否适用于当前选中集。
-    /// 「这一项是文件还是文件夹」优先由调用方给的快照回答。
-    ///
-    /// `is_dir_of` 返回 `None` 表示快照里没有这一项（搜索结果、虚拟视图等），
-    /// 这时才退回磁盘查询 —— `is_dir()` / `is_file()` 是真正的磁盘访问，
-    /// 网络路径上可能卡几秒，而右键菜单是在界面线程上构建的。
+    /// 菜单在界面线程构建，不能在快照缺失时查盘。类型未知就跳过依赖类型的动作。
     pub fn matches_selection(
         &self,
         paths: &[PathBuf],
@@ -663,13 +675,10 @@ impl ActionEntry {
         };
         // 「编辑」：内置扩展名 ∪ 用户在设置页追加的扩展名。
         if self.id == EDIT_ACTION_ID {
-            if is_dir_of(first).unwrap_or_else(|| first.is_dir()) {
+            if is_dir_of(first) != Some(false) {
                 return false;
             }
-            let ext = first
-                .extension()
-                .map(|e| e.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
+            let ext = ext_lower(first);
             if ext.is_empty() {
                 return false;
             }
@@ -679,15 +688,10 @@ impl ActionEntry {
                 || self.extensions.iter().any(|e| e.eq_ignore_ascii_case(&ext));
         }
         // 压缩软件关联项：没探测到程序就不进菜单（设置页里仍可编辑/更新）。
-        if is_archive_action(&self.id) && self.program.is_empty() {
-            return false;
-        }
         if is_archive_action(&self.id) {
-            let ext_of = |p: &Path| {
-                p.extension()
-                    .map(|e| e.to_string_lossy().to_lowercase())
-                    .unwrap_or_default()
-            };
+            if self.program.is_empty() {
+                return false;
+            }
             let listed = |ext: &str, exts: &[String]| {
                 exts.iter().any(|e| e.eq_ignore_ascii_case(ext))
             };
@@ -697,10 +701,12 @@ impl ActionEntry {
                 // 压缩：文件和文件夹都收（文件夹本身没有扩展名，永远算「不是压缩包」），
                 // 只要选中项里还有能压的东西就露出来。
                 return paths.iter().any(|p| {
-                    if is_dir_of(p).unwrap_or_else(|| p.is_dir()) {
-                        return true;
+                    match is_dir_of(p) {
+                        Some(true) => return true,
+                        None => return false,
+                        Some(false) => {}
                     }
-                    let ext = ext_of(p);
+                    let ext = ext_lower(p);
                     if self.extensions.is_empty() {
                         !packed(&ext)
                     } else {
@@ -709,37 +715,28 @@ impl ActionEntry {
                 });
             }
             // 解压类只认压缩包文件（分卷的各卷也算，挑卷交给 extractable_archives）。
-            let is_dir = is_dir_of(first).unwrap_or_else(|| first.is_dir());
-            if is_dir {
+            if is_dir_of(first) != Some(false) {
                 return false;
             }
             if !self.extensions.is_empty() {
-                return listed(&ext_of(first), &self.extensions);
+                return listed(&ext_lower(first), &self.extensions);
             }
             return paths
                 .iter()
-                .any(|p| !is_dir_of(p).unwrap_or_else(|| p.is_dir()) && is_archive_file(p));
+                .any(|p| is_archive_file(p) && is_dir_of(p) == Some(false));
         }
         let want_dir = match self.target.as_str() {
             "file" => false,
             "dir" => true,
             _ => return true,
         };
-        // 快照优先，查不到才查盘。
-        let is_dir = is_dir_of(first).unwrap_or_else(|| first.is_dir());
-        if want_dir {
-            return is_dir;
-        }
-        if is_dir {
+        if is_dir_of(first) != Some(want_dir) {
             return false;
         }
-        if self.extensions.is_empty() {
+        if want_dir || self.extensions.is_empty() {
             return true;
         }
-        let ext = first
-            .extension()
-            .map(|e| e.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
+        let ext = ext_lower(first);
         self.extensions.iter().any(|e| e.eq_ignore_ascii_case(&ext))
     }
 }
@@ -2118,10 +2115,9 @@ tool = "winrar"
         assert_eq!(out, "\"C:/a.txt\" \"C:/b.txt\"");
     }
 
-    /// 右键菜单判断「适用对象」时先用已加载的条目快照，查不到才查盘。
+    /// 右键菜单只用已加载的快照；未知类型不能当成文件，也不能在界面线程查盘。
     #[test]
-    fn target_matching_prefers_loaded_snapshot() {
-        // 用肯定不存在的路径：退回磁盘那一步必须答「不是文件夹」。
+    fn target_matching_uses_only_loaded_snapshot() {
         let dir = PathBuf::from("D:\\rove-no-such-dir-42");
         let file = PathBuf::from("D:\\rove-no-such-dir-42\\a.txt");
         // 内置动作里没有 target = file 的项，这里自己造一条最小动作。
@@ -2144,10 +2140,12 @@ tool = "winrar"
         assert!(d.matches_selection(std::slice::from_ref(&dir), |_| Some(true)));
         // 快照说是文件 → 不显示（不会再去 stat 一次盘）。
         assert!(!d.matches_selection(std::slice::from_ref(&dir), |_| Some(false)));
-        // 快照没有这一项 → 退回磁盘：两个路径都不存在，is_dir() = false。
+        // 即使磁盘上是目录，也不应该回退到同步探测。
+        assert!(!d.matches_selection(&[std::env::temp_dir()], |_| None));
         assert!(!d.matches_selection(std::slice::from_ref(&dir), |_| None));
 
         let mut f = pick("file");
+        assert!(!f.matches_selection(std::slice::from_ref(&file), |_| None));
         assert!(!f.matches_selection(std::slice::from_ref(&file), |_| Some(true)));
         assert!(f.matches_selection(std::slice::from_ref(&file), |_| Some(false)));
         // 扩展名过滤照旧生效。
@@ -2265,18 +2263,26 @@ tool = "winrar"
         assert_eq!(ids[batch + 3], "builtin.send_to_desktop");
     }
 
-    /// 「打开目标位置」只认 `.lnk`，而且必须**单选**（多选时菜单里不该出现）。
     #[test]
-    fn open_shortcut_target_only_for_single_lnk() {
-        let actions = builtin_actions();
-        let entry = actions
-            .iter()
-            .find(|a| a.id == "builtin.open_shortcut_target")
-            .expect("打开目标位置项不见了");
-        let not_dir = |_: &Path| Some(false);
-        assert!(entry.matches_selection(&[PathBuf::from(r"C:\a.lnk")], not_dir));
-        assert!(entry.matches_selection(&[PathBuf::from(r"C:\a.LNK")], not_dir));
-        assert!(!entry.matches_selection(&[PathBuf::from(r"C:\a.txt")], not_dir));
-        assert!(!entry.matches_selection(&[PathBuf::from(r"C:\folder")], not_dir));
+    fn open_target_only_for_one_shortcut_or_symlink() {
+        let action = builtin_actions().into_iter().find(|a| a.id == OPEN_TARGET_ID).unwrap();
+        let visible = |name: &str, dir, symlink| {
+            let paths = [PathBuf::from(name)];
+            let mut entry = crate::fs::FileEntry::from_path(&paths[0], dir, 0, None, false);
+            entry.is_symlink = symlink;
+            assert!(action.matches_selection(&paths, |_| Some(dir)));
+            show_link_target(&paths, |_| Some(&entry))
+        };
+        assert_eq!(visible("a.LNK", false, Some(false)), Some(true));
+        assert_eq!(visible("indexed.LNK", false, None), Some(true));
+        assert_eq!(show_link_target(&["missing.lnk".into()], |_| None), None);
+        assert_eq!(visible("folder.lnk", true, Some(false)), Some(false));
+        for dir in [false, true] {
+            assert_eq!(visible("a.txt", dir, Some(true)), Some(true));
+            assert_eq!(visible("noext", dir, Some(false)), Some(false));
+            assert_eq!(visible("index-hit", dir, None), None);
+        }
+        assert_eq!(show_link_target(&[], |_| None), Some(false));
+        assert_eq!(show_link_target(&["a.lnk".into(), "b.lnk".into()], |_| None), Some(false));
     }
 }

@@ -820,12 +820,11 @@ mod imp {
 
     /// 快捷方式的「目标 + 自带参数 + 起始位置」。
     ///
-    /// `shortcut_target` 只要目标路径；拖到 `.lnk` 上要用它打开时，自带的参数
+    /// 「打开目标位置」只要目标路径；拖到 `.lnk` 上要用它打开时，自带的参数
     /// 和起始位置也得一起带过去（否则 `code.exe --new-window` 这类链接会走样）。
     pub fn shortcut_launch_info(link_path: &Path) -> Result<(PathBuf, String, Option<PathBuf>), String> {
         let bits = read_shortcut(link_path)?;
-        let workdir = bits.workdir.filter(|d| !d.as_os_str().is_empty());
-        Ok((bits.target, bits.args, workdir))
+        Ok((bits.target, bits.args, bits.workdir))
     }
 
     /// 显示 Shell 条目的「属性」对话框。
@@ -868,14 +867,51 @@ mod imp {
         shell_launch_with(exe, &args, None)
     }
 
-    /// 解出快捷方式（`.lnk`）指向的目标路径。
-    ///
-    /// 会碰磁盘 + COM（网络盘上的 .lnk 解析还能卡住），调用方必须放到后台线程上。
-    /// 目标不存在时**不报错**：`GetPath` 照样能拿到记录的路径，由调用方去判断
-    /// 「到底还在不在」，这样坏快捷方式也能给用户一句「目标已不存在」而不是
-    /// 一个 COM 错误码。
-    pub fn shortcut_target(link_path: &Path) -> Result<PathBuf, String> {
-        Ok(read_shortcut(link_path)?.target)
+    /// 后台解析「打开目标位置」：返回直接目标及该条目是否还在。符号链接即使
+    /// 叫 *.lnk 也不按快捷方式打开；A → B → 失效目标时仍然能选中 B。
+    pub fn link_target(link: &Path) -> Result<(PathBuf, bool), String> {
+        let target = if is_shortcut(link)
+            && !std::fs::symlink_metadata(link).map_err(|e| e.to_string())?.is_symlink()
+        {
+            read_shortcut(link)?.target
+        } else {
+            std::fs::read_link(link)
+                .and_then(|stored| symlink_target_path(link, &stored))
+                .map_err(|e| e.to_string())?
+        };
+        let exists = match std::fs::symlink_metadata(&target) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.to_string()),
+        };
+        Ok((target, exists))
+    }
+
+    /// 相对目标以链接所在目录为基准；Windows 的 read_link 还可能返回扩展路径。
+    /// 转成列表使用的盘符 / UNC 写法，保留不能去前缀的卷 GUID 等特殊路径。
+    pub(super) fn symlink_target_path(link: &Path, target: &Path) -> std::io::Result<PathBuf> {
+        let path = link.parent().unwrap_or(Path::new("")).join(target);
+        if let Some(rest) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+            // 扩展前缀去掉后，普通 Win32 路径可能被截断或指向不同的条目。
+            if rest.encode_utf16().count() >= 260
+                || rest.split('\\').any(|part| part.ends_with(['.', ' ']))
+            {
+                return Ok(path);
+            }
+            let plain = if let Some(share) = rest.strip_prefix(r"UNC\") {
+                PathBuf::from(format!(r"\\{share}"))
+            } else if rest.as_bytes().get(1) == Some(&b':') {
+                PathBuf::from(rest)
+            } else {
+                return Ok(path);
+            };
+            // 例如 DOS 设备名，规范化后不一定仍是原来的文件。
+            if std::path::absolute(&plain).is_ok_and(|p| p.as_os_str() == plain.as_os_str()) {
+                return Ok(plain);
+            }
+            return Ok(path);
+        }
+        std::path::absolute(path)
     }
 
     /// 快捷方式里记的三样东西：目标、自带参数、起始位置。
@@ -1286,7 +1322,7 @@ mod imp {
     ) -> Result<usize, String> {
         Err("创建快捷方式仅在 Windows 支持".into())
     }
-    pub fn shortcut_target(_link_path: &Path) -> Result<PathBuf, String> {
+    pub fn link_target(_link_path: &Path) -> Result<(PathBuf, bool), String> {
         Err("解析快捷方式仅在 Windows 支持".into())
     }
     /// 非 Windows 没有「拖到程序上用程序打开」这套，一律不认。
@@ -1305,6 +1341,78 @@ pub use imp::*;
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn symlink_target_is_relative_to_its_own_parent_and_uses_list_paths() {
+        let link = Path::new(r"C:\资料\链接\别名.txt");
+        for (stored, expected) in [
+            (r"..\真实 目录\原件.txt", r"C:\资料\真实 目录\原件.txt"),
+            (r".\本地目录", r"C:\资料\链接\本地目录"),
+            (r"D:\别处\目录", r"D:\别处\目录"),
+            (r"\\?\D:\别处\目标.lnk", r"D:\别处\目标.lnk"),
+            (r"\\?\UNC\server\share\目标", r"\\server\share\目标"),
+            (r"\\?\D:\资料\目标.", r"\\?\D:\资料\目标."),
+            (r"\\?\D:\带空格 \目标", r"\\?\D:\带空格 \目标"),
+            (r"\\?\Volume{abc}\目标", r"\\?\Volume{abc}\目标"),
+        ] {
+            let target = imp::symlink_target_path(link, Path::new(stored)).unwrap();
+            assert_eq!(target, Path::new(expected), "{stored}");
+            assert_eq!(target.parent(), Path::new(expected).parent());
+        }
+        let long = PathBuf::from(format!(r"\\?\D:\{}目标", r"长目录\".repeat(80)));
+        assert_eq!(imp::symlink_target_path(link, &long).unwrap(), long);
+    }
+
+    /// 目录联接走同一条 read_link 路径，且不要求开发者模式或管理员权限。
+    #[test]
+    fn link_target_stops_at_a_dangling_directory_link() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("rove-link-chain-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let dir = root.join("links");
+        fs::create_dir(&dir).unwrap();
+        let make_link = |name: &str, target: &str| {
+            let output = std::process::Command::new("cmd.exe")
+                .current_dir(&dir)
+                .args(["/d", "/c", "mklink", "/j", name, target])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        make_link("middle", "missing");
+        make_link("alias.lnk", "middle");
+        let alias = dir.join("alias.lnk");
+        let middle = dir.join("middle");
+        assert_eq!(link_target(&alias).unwrap(), (middle.clone(), true));
+        assert_eq!(link_target(&middle).unwrap(), (dir.join("missing"), false));
+
+        let entries = crate::fs::dir::try_list_directory(&dir).unwrap();
+        assert_eq!(entries.len(), 2);
+        for entry in entries {
+            assert!(entry.is_dir && entry.is_symlink == Some(true));
+            assert!(entry.dir_size_loaded && entry.dir_size_deferred);
+        }
+        // 补回目标。递归搜索和体积统计都不该把联接的内容再算一遍。
+        fs::create_dir(dir.join("missing")).unwrap();
+        fs::write(dir.join(r"missing\alias-child"), b"1234").unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let size = crate::fs::dir::calculate_dir_size(&middle, &stop);
+        let mut scan = crate::search::index::DeepScan::new(&root, "alias");
+        let mut hits = Vec::new();
+        while !scan.is_done() {
+            hits.extend(scan.next_batch(10));
+        }
+        assert_eq!(hits.len(), 2, "目标中的文件只能通过真实目录命中一次");
+        let hit = hits.iter().find(|h| h.entry.path == alias).unwrap();
+        assert!(hit.entry.is_dir && hit.entry.is_symlink == Some(true));
+        assert!(hits.iter().any(|h| h.entry.path == dir.join(r"missing\alias-child")));
+        let local = crate::search::jump::search("alias", Some(&dir));
+        assert!(local.iter().any(|h| h.path == alias && h.is_local));
+        fs::remove_dir(alias).unwrap();
+        fs::remove_dir(middle).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(size, (0, true), "不能把联接的目标算进体积");
+    }
 
     /// 真建一个 `.lnk` 再解回目标路径：验证 COM 那条链是通的。
     #[test]
@@ -1325,14 +1433,16 @@ mod tests {
                     .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
             })
             .expect("找不到生成的 .lnk");
-        let got = shortcut_target(&link).expect("解析快捷方式");
+        let (got, exists) = link_target(&link).expect("解析快捷方式");
+        assert!(exists);
         assert_eq!(
             got.to_string_lossy().to_lowercase(),
             target.to_string_lossy().to_lowercase()
         );
-        // 目标删掉之后仍然要能解析出路径（由上层判断「已不存在」）。
+        // 目标删掉之后仍然要能解析出路径，给出明确的缺失提示。
         std::fs::remove_file(&target).expect("删目标");
-        let gone = shortcut_target(&link).expect("目标不在也要解析出来");
+        let (gone, exists) = link_target(&link).expect("目标不在也要解析出来");
+        assert!(!exists);
         assert_eq!(
             gone.to_string_lossy().to_lowercase(),
             target.to_string_lossy().to_lowercase()

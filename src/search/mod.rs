@@ -788,6 +788,35 @@ pub fn highlight_parts(
     split_highlight(name, &ranges)
 }
 
+/// 索引、跳转历史和 Slint 平台都是进程单例。只重跑当前用例，在子进程里换
+/// 配置、缓存和临时目录，既不读写用户历史，也不影响并行测试的环境变量。
+#[cfg(test)]
+pub(crate) fn isolated_test(run: impl FnOnce(&std::path::Path)) {
+    use std::{env, fs, process, thread};
+    const CHILD: &str = "ROVE_SEARCH_TEST_DIR";
+    if let Some(dir) = env::var_os(CHILD) {
+        run(std::path::Path::new(&dir));
+        return;
+    }
+    let thread = thread::current();
+    let test = thread.name().unwrap();
+    let dir = env::temp_dir().join(format!("rove-{}-{}", process::id(), test.replace(':', "-")));
+    fs::create_dir(&dir).unwrap();
+    let output = process::Command::new(env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, &dir)
+        .env("APPDATA", &dir)
+        .env("LOCALAPPDATA", &dir)
+        .env("TEMP", &dir)
+        .env("TMP", &dir)
+        .output();
+    fs::remove_dir_all(&dir).unwrap();
+    let output = output.unwrap();
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("1 passed"), "隔离测试失败：{test}\n{stdout}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

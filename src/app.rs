@@ -463,12 +463,6 @@ static FOCUS_LOGGED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 ///
 /// 打开文件必然伴随一串失焦/获焦（外部程序起来拿焦点，用户回来又还给我们），
 /// 那属于正常流程，不该被下面的抖动看门狗报成 `!!`。
-/// 「搜索与索引」看板：是否有任何磁盘被纳管（全部关掉 = 索引范围内一片空白）。
-///
-/// 由 `sync_search_stats(true)` 枚举驱动器时顺手更新；1s 轮询只读这个标记，
-/// 不重复枚举驱动器（`list_drives` 要查容量，不便宜）。
-static SEARCH_NO_DRIVES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// 外部程序打开文件后的豁免窗口（ms）：这段时间内 `[focus]` 变化属正常流程。
 static EXTERNAL_OPEN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -567,7 +561,32 @@ enum MenuScope {
     Background,
 }
 
-/// 目录列举请求。
+/// 菜单子进程启动后用户仍能切页、改选，甚至再次右键。回投不能借用下一次右键的目标。
+struct MenuRequest {
+    page_id: u64,
+    scope: Option<MenuScope>,
+    anchor: Option<PathBuf>,
+}
+
+#[cfg(windows)]
+impl MenuRequest {
+    fn is_current(self: &std::sync::Arc<Self>, latest: &std::sync::Weak<Self>, state: &AppState) -> bool {
+        if !std::sync::Weak::ptr_eq(latest, &std::sync::Arc::downgrade(self))
+            || self.page_id != state.active().active().page_id
+        {
+            return false;
+        }
+        match &self.scope {
+            // 复制、删除等动作复用快捷键逻辑，操作的是此刻可见的选择集。
+            Some(MenuScope::Selection(paths)) => {
+                !state.settings_open && *paths == state.active().active().selected_paths()
+            }
+            Some(MenuScope::Background) => !state.settings_open,
+            None => true,
+        }
+    }
+}
+
 /// 类型筛选下拉里的一行（Rust 侧）。文案是给人看的类型名，
 /// `keys` 是它的真实筛选键集合（`dir` / 小写扩展名 / `noext`）。
 #[derive(Clone)]
@@ -593,26 +612,60 @@ struct ListResult {
     pane: usize,
     generation: u64,
     entries: Vec<FileEntry>,
+    dir_mtime: Option<SystemTime>,
     /// 列举本身失败了（权限 / 掉线的共享 / 路径已删），`entries` 一定是空的。
     /// 与「目录真的是空的」必须分开处理：以前两者长得一模一样，「此文件夹为空」
     /// 就是一次网络抖动留下的假象，而且再也不会自己恢复。
     failed: bool,
 }
 
-/// 地址栏路径校验的后台结果。
-///
-/// `exists()` 在网络盘 / WSL 共享上能卡好几秒，所以真正的校验放在后台线程，
-/// 结果回到 poll_timer 再决定「导航」还是「提示路径不存在」。
+/// 地址栏和「打开目标位置」共用一个待处理请求。新请求替换接收端，旧线程即使
+/// 晚返回，也不会导航到另一页、覆盖新提示或把结果投给重建后的窗口。
 struct PathProbe {
-    /// 请求序号：用户连按几次回车时只认最后一次。
-    seq: u64,
-    /// 用户输入的原文（错误提示里显示它，而不是展开变量后的路径）。
-    label: String,
-    /// 发起时当前面板所在的目录。结果回来时如果已经不在那儿了，
-    /// 说明用户自己换过目录，这次回车就别再硬拽他走。
-    from: Option<PathBuf>,
-    /// Ok = 可用目录，Err = 不可用。
-    outcome: Result<PathBuf, ()>,
+    page_id: u64,
+    rx: Receiver<PathOutcome>,
+}
+
+enum PathOutcome {
+    Open(PathBuf),
+    OpenFile(PathBuf),
+    Reveal(PathBuf),
+    MissingPath(String),
+    MissingTarget(PathBuf),
+    Failed(String),
+}
+
+impl PathProbe {
+    fn new(state: &AppState, rx: Receiver<PathOutcome>) -> Self {
+        Self {
+            page_id: state.active().active().page_id,
+            rx,
+        }
+    }
+
+    fn still_here(&self, state: &AppState) -> bool {
+        // 索引就绪时同词补查会换掉 generation，但不应吞掉刚刚双击的结果。
+        !state.settings_open && self.page_id == state.active().active().page_id
+    }
+}
+
+impl PathOutcome {
+    fn for_link(link: &Path) -> Self {
+        match crate::sys::shell::link_target(link) {
+            Err(e) => Self::Failed(e),
+            Ok((target, false)) => Self::MissingTarget(target),
+            Ok((target, true)) => Self::location(target),
+        }
+    }
+
+    fn location(target: PathBuf) -> Self {
+        // 盘符根可以在「此电脑」选中；共享根和卷 GUID 根在那里没有对应行。
+        if target.parent().is_none() && !is_drive_root(&target) {
+            Self::Open(target)
+        } else {
+            Self::Reveal(target)
+        }
+    }
 }
 
 /// 深度搜索请求：在目录子树中递归查找匹配项（文件夹视图搜索）。
@@ -645,6 +698,35 @@ struct DeepResult {
     scanned: usize,
 }
 
+/// 全盘查询和盘符列举共用全局唯一的列表代号，回填时不依赖哪一栏正聚焦。
+struct GlobalResult {
+    generation: u64,
+    entries: Vec<FileEntry>,
+    fields: Vec<crate::search::PinyinFields>,
+    total: usize,
+}
+
+impl GlobalResult {
+    /// 返回是否需要重绘当前标签。关栏、换词、导航后原代号即失效。
+    fn apply(self, state: &mut AppState) -> bool {
+        for (ti, tab) in state.tabs.iter_mut().enumerate() {
+            let Some(pane) = tab.panes.iter_mut().find(|p| p.generation == self.generation) else {
+                continue;
+            };
+            if !pane.in_global_search() {
+                return false;
+            }
+            pane.entries = self.entries;
+            pane.invalidate_pinyin();
+            pane.pinyin_cache = self.fields;
+            pane.search_total = (pane.entries.len() < self.total).then_some(self.total);
+            pane.rebuild_display();
+            return ti == state.active_tab;
+        }
+        false
+    }
+}
+
 /// 拼音缓存的后台计算结果（大目录里同步算要十几到几十毫秒）。
 ///
 /// `seq` 对不上（期间条目换了 / 又被重新排序）就整批丢弃：缓存与 `entries`
@@ -652,6 +734,7 @@ struct DeepResult {
 struct PinyinJobResult {
     tab_id: u32,
     pane: usize,
+    generation: u64,
     seq: u64,
     fields: Vec<crate::search::PinyinFields>,
 }
@@ -659,6 +742,7 @@ struct PinyinJobResult {
 /// 文件夹体积统计请求（一批 = 当前列表中的全部子文件夹 + 各自的修改时间）。
 struct DirSizeRequest {
     tab_id: u32,
+    pane: usize,
     generation: u64,
     /// 待计算目录及其列举时的修改时间（用于缓存命中校验）。
     dirs: Vec<(PathBuf, Option<SystemTime>)>,
@@ -668,6 +752,7 @@ struct DirSizeRequest {
 /// 文件夹体积统计结果（算完一个回传一个，不攒批）。
 struct DirSizeResult {
     tab_id: u32,
+    pane: usize,
     generation: u64,
     path: PathBuf,
     size: u64,
@@ -1188,6 +1273,43 @@ fn spawn_dir_signal_factory(
         });
 }
 
+/// 同一会话、同一种探测至多一个在途。线程只发原始数据，不捕获设置或窗口；
+/// 会话结束时接收端随 App 销毁，不会把结果送进下一次打开的窗口。
+#[derive(Default)]
+struct BackgroundRead<T> {
+    pending: Option<Receiver<T>>,
+    value: Option<T>,
+}
+
+impl<T: Send + 'static> BackgroundRead<T> {
+    fn request(&mut self, read: impl FnOnce() -> T + Send + 'static) {
+        if self.pending.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some(rx);
+        spawn_detached(move || {
+            let _ = tx.send(read());
+        });
+    }
+
+    fn poll(&mut self) -> bool {
+        let Some(rx) = &self.pending else { return false };
+        match rx.try_recv() {
+            Ok(data) => {
+                self.pending = None;
+                self.value = Some(data);
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending = None;
+                false
+            }
+        }
+    }
+}
+
 /// 侧栏后台探测的一批系统数据：盘符容量 / 回收站统计 / 网络位置。
 ///
 /// 这几项全是系统调用（`GetVolumeInformationW` + `GetDiskFreeSpaceExW`、
@@ -1375,8 +1497,9 @@ pub struct App {
     sidebar_rects: std::rc::Rc<
         std::cell::RefCell<std::collections::HashMap<String, (f32, f32, f32, f32)>>,
     >,
-    /// 当前右键菜单的作用范围（结果回投时用它决定作用于谁）。
-    menu_scope: Option<MenuScope>,
+    /// 只认最后一次菜单请求；实际选择快照由该次回调持有，菜单结束即可释放。
+    #[cfg(windows)]
+    latest_menu: std::sync::Weak<MenuRequest>,
     /// 本次右键按下所在行的路径（多选时「打开文件所在位置」/「在资源管理器中显示」
     /// 优先作用于它，而不是选中集的第一项）。
     menu_anchor_path: Option<PathBuf>,
@@ -1578,9 +1701,9 @@ pub struct App {
     /// 空白处上一次单击的 (时刻, x, y, 窗格)：两次够近才算双击 → 回上一级。
     /// 带上窗格是防「左栏点一下、右栏点一下」被误判成双击。
     blank_click: Option<(std::time::Instant, f32, f32, usize)>,
-    /// 索引还没加载时敲下的那次全盘搜索。加载完成后由轮询定时器补跑，
-    /// 不依赖“索引就绪”那条通知 —— 通知只要漏一次，用户就只看到空列表。
-    pending_global_search: Option<String>,
+    /// 每栏只保留最新查询，单个后台任务串行查映射，避免连续输入堆起多个全盘扫描。
+    pending_global_search: Vec<(u64, String)>,
+    global_search_rx: Option<(u64, Receiver<GlobalResult>)>,
     /// 已经做过「列宽自适应」的目录键，按栏记录（左 0 / 右 1）。
     /// 每个目录只在打开时算一次，避免滚动 / 刷新时反复重算导致列宽跳动。
     /// 必须按栏分：两栏可能在不同目录，共用一个键会让切焦点时用另一栏的内容
@@ -1709,15 +1832,18 @@ pub struct App {
     /// 状态栏那条「发现新版本…」的原文。点状态栏时拿它判断该跳关于页
     /// 还是复制文本：其它任务反馈一律复制，只有这一条是导航。
     update_notice: String,
-    /// 搜索页三个列表模型上一次下发的内容。
+    /// 盘符和文件头独立探测：一个慢盘不能阻止缓存统计刷新。
+    search_drives: BackgroundRead<Vec<(DriveInfo, bool)>>,
+    search_cache: BackgroundRead<Option<crate::search::index::CacheMeta>>,
+    /// 搜索页列表模型上一次下发的内容。
     ///
     /// `sync_settings` 会被很频繁地调用（切换子页、索引就绪、拨开关…）。每次都
     /// `set_*(ModelRc::new(...))` 等于把模型整体换掉：卡片高度按条目数重算、布局
     /// 重排。页面刚建出来那一帧被这么一撞，上面几张卡片就会排到视口外面（真机
     /// 复现过：顶部「建 NTFS 目录总表」和「索引状态」两张卡不见了）。内容没变就
     /// 不要动模型。
-    last_search_drives: std::cell::RefCell<Vec<String>>,
-    last_search_custom: std::cell::RefCell<Vec<String>>,
+    last_search_drives: Vec<SettingsDriveItem>,
+    last_search_custom: Vec<SharedString>,
     /// actions.toml 驱动的右键动作（内置动作开关 + 自定义）。
     actions: Vec<crate::ops::actions::ActionEntry>,
     /// 缩略图 LRU 缓存（Key 包含 mtime/size，防止旧图）。
@@ -1732,6 +1858,7 @@ pub struct App {
     last_tabs_sig: std::cell::Cell<u64>,
     /// 上次打印内存明细的时刻（`ROVE_LOG=2` 节流 2 秒）。
     last_mem_log: Option<std::time::Instant>,
+    mem_log: BackgroundRead<()>,
     /// 失败负缓存（本会话内不再重试）。
     ///
     /// 有上限：长会话翻遍一堆没有缩略图的目录（压缩包、字体、系统文件）
@@ -1757,16 +1884,12 @@ pub struct App {
     /// 拼音缓存后台计算通道（大目录避免 UI 线程卡顿）。
     pinyin_tx: Sender<PinyinJobResult>,
     pinyin_rx: Receiver<PinyinJobResult>,
-    /// 地址栏路径校验通道（后台 stat，避免网络路径卡住界面线程）。
-    path_probe_tx: Sender<PathProbe>,
-    path_probe_rx: Receiver<PathProbe>,
-    /// 最近一次路径校验的序号，用于丢弃过期结果。
-    path_probe_seq: u64,
+    path_probe: Option<PathProbe>,
     /// 文件夹体积异步统计通道（独立 worker 线程逐个递归计算并回传）。
     dir_size_tx: Sender<DirSizeRequest>,
     dir_size_rx: Receiver<DirSizeResult>,
-    /// 当前一批统计任务的取消开关：切换目录/刷新时置位即可中断前序任务。
-    dir_size_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// 分屏两栏各自的统计取消开关；刷新一栏不应停止另一栏的任务。
+    dir_size_stop: [Option<std::sync::Arc<std::sync::atomic::AtomicBool>>; 2],
     /// 当前活动目录的文件系统递归监听器（随当前目录切换重建）。
     active_watcher: Option<crate::fs::DirWatcher>,
     /// 文件变更事件通道：worker 线程 -> 主线程 poll_timer 消费。
@@ -1880,7 +2003,6 @@ impl App {
             }
         }
         let keymap = crate::ops::keymap::Keymap::new(&config.shortcuts);
-        let (path_probe_tx, path_probe_rx) = mpsc::channel::<PathProbe>();
         let (sidebar_probe_tx, sidebar_probe_req_rx) = mpsc::channel::<u64>();
         let (sidebar_probe_out_tx, sidebar_probe_rx) = mpsc::channel::<SidebarProbe>();
         spawn_sidebar_probe(sidebar_probe_req_rx, sidebar_probe_out_tx);
@@ -1962,7 +2084,8 @@ impl App {
             sidebar_rects: std::rc::Rc::new(std::cell::RefCell::new(
                 std::collections::HashMap::new(),
             )),
-            menu_scope: None,
+            #[cfg(windows)]
+            latest_menu: std::sync::Weak::new(),
             menu_anchor_path: None,
             last_left_press_row: None,
             pending_single_click: None,
@@ -2041,7 +2164,8 @@ impl App {
             pending_row_menu: None,
             pending_row_menu_at: None,
             pending_activate: None,
-            pending_global_search: None,
+            pending_global_search: Vec::new(),
+            global_search_rx: None,
             autofit_key: [None, None],
             cur_col_widths: [
                 crate::config::DEFAULT_COLUMN_WIDTHS,
@@ -2053,16 +2177,16 @@ impl App {
             list_geom: (-1.0, 0, -1.0, false, -1.0, -1.0, 0, -1.0),
             update_items: Vec::new(),
             update_notice: String::new(),
-            last_search_drives: std::cell::RefCell::new(Vec::new()),
-            last_search_custom: std::cell::RefCell::new(Vec::new()),
+            search_drives: BackgroundRead::default(),
+            search_cache: BackgroundRead::default(),
+            last_search_drives: Vec::new(),
+            last_search_custom: Vec::new(),
             menu_depth: 0,
             recording_shortcut: None,
-            path_probe_tx,
-            path_probe_rx,
-            path_probe_seq: 0,
+            path_probe: None,
             dir_size_tx,
             dir_size_rx,
-            dir_size_stop: None,
+            dir_size_stop: [None, None],
             active_watcher: None,
             watch_tx,
             watch_rx,
@@ -2076,6 +2200,7 @@ impl App {
             thumb_pending: HashSet::new(),
             last_tabs_sig: std::cell::Cell::new(0),
             last_mem_log: None,
+            mem_log: BackgroundRead::default(),
             thumb_failed: HashSet::new(),
             thumb_failed_order: VecDeque::new(),
             thumb_needs_refresh: false,
@@ -2906,8 +3031,8 @@ impl App {
             .collect();
         let is_active_tab = tab_index == self.state.active_tab;
         let tab = &mut self.state.tabs[tab_index];
-        if tab.panes[result.pane].generation != result.generation {
-            return; // 过期结果
+        if tab.panes.get(result.pane).is_none_or(|p| p.generation != result.generation) {
+            return; // 导航已过期，或分屏已关闭。
         }
         // 读失败：保留上一次的列表（不能把好好的内容清成「此文件夹为空」），
         // 记下标记，等用户切回这个标签时 retry_failed_panes 补一次。
@@ -3048,7 +3173,7 @@ impl App {
                     .as_millis();
                 ms1 == ms2
             };
-            for entry in entries.iter_mut().filter(|e| e.is_dir) {
+            for entry in entries.iter_mut().filter(|e| e.is_dir && !e.dir_size_deferred) {
                 // 昂贵系统目录：不入队扫描，直接呈现 "—"
                 if is_expensive_system_dir(&entry.path) {
                     entry.dir_size_loaded = true;
@@ -3384,12 +3509,8 @@ impl App {
         // 否则该目录在 dir_mtimes 里没有条目，下一次轮询（约几十 ms 后）会判定“已变化”，
         // 立即再全量列举一遍 —— 表现日志里就是每次导航/重命名后都出现两条同样的
         // request_listing + list_result。网络路径不参与轮询，无需记录。
-        if let Some(p) = listed_path.as_ref() {
-            if !crate::fs::dir::is_remote_path(p) {
-                if let Ok(m) = std::fs::symlink_metadata(p).and_then(|m| m.modified()) {
-                    self.dir_mtimes.insert(p.clone(), m);
-                }
-            }
+        if let (Some(p), Some(mtime)) = (&listed_path, result.dir_mtime) {
+            self.dir_mtimes.insert(p.clone(), mtime);
         }
         // 记录最近目录（仅当前聚焦面板才写入）。
         if listed_is_active {
@@ -3481,7 +3602,8 @@ impl App {
 
         // ---- 异步统计子文件夹体积 ----
         // 命中缓存则瞬时填入（mtime 严格一致才算），仅未命中/已变动的目录提交后台。
-        if let Some(current_path) = self.state.tabs[tab_index].panes[result.pane].path.as_ref() {
+        let listed = &self.state.tabs[tab_index].panes[result.pane];
+        if let Some(current_path) = listed.path.as_ref().filter(|_| is_active_tab) {
             // ⑥ 网络路径防护：UNC 路径（\\server\share）与映射网络驱动器（Z:\）
             // 都不自动递归，避免拖垮内网 IO。
             let is_net = crate::fs::dir::is_remote_path(current_path);
@@ -3493,72 +3615,45 @@ impl App {
             }
 
             if !is_net {
-                // 停掉上一批未完成的计算任务，避免旧结果回灌当前视图
-                if let Some(old_stop) = self.dir_size_stop.take() {
+                // 只取消这一栏的上一批任务，另一栏可能还在统计不同目录。
+                if let Some(old_stop) = self.dir_size_stop[result.pane].take() {
                     old_stop.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
 
-                // 收集未命中缓存的目录（第 2 步回填时已标记 dir_size_loaded）。
-                let mut missing_dirs: Vec<(PathBuf, Option<SystemTime>)> = Vec::new();
-                {
-                    let tab = &mut self.state.tabs[tab_index];
-                    for entry in tab.active_mut().entries.iter_mut().filter(|e| e.is_dir) {
-                        if !entry.dir_size_loaded {
-                            missing_dirs.push((entry.path.clone(), entry.modified));
-                        }
-                    }
-                }
+                // 必须从本次列举的栏取条目，不能扫描聚焦栏的全盘搜索结果。
+                let missing_dirs: Vec<_> = listed.entries.iter()
+                    .filter(|e| e.is_dir && !e.dir_size_loaded && !e.dir_size_deferred)
+                    .map(|e| (e.path.clone(), e.modified))
+                    .collect();
 
-                // 有缓存命中且是当前标签时，先刷一遍 UI 让旧值立即显现
-                if tab_index == self.state.active_tab {
-                    self.visible_cache = None;
-                    self.visible_cache_right = None;
-                    self.refresh_visible_rows();
-                }
-
-                // 2. 仅对未命中或 mtime 已变动的目录派发后台统计
                 if !missing_dirs.is_empty() {
                     dirsize_trace(format!(
                         "cache MISS x{} -> dispatch background scan",
                         missing_dirs.len()
                     ));
                     let new_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    self.dir_size_stop = Some(new_stop.clone());
+                    self.dir_size_stop[result.pane] = Some(new_stop.clone());
 
-                    let tab = &self.state.tabs[tab_index];
                     let _ = self.dir_size_tx.send(DirSizeRequest {
-                        tab_id: tab.id,
-                        generation: tab.active().generation,
+                        tab_id: result.tab_id,
+                        pane: result.pane,
+                        generation: result.generation,
                         dirs: missing_dirs,
                         stop: new_stop,
                     });
                 }
 
                 // ---- 文件变更监听：对当前活动目录递归监听整棵子树 ----
-                if let Some(path) = self.state.tabs[tab_index].active().path.clone() {
-                    let is_net = crate::fs::dir::is_remote_path(&path);
-                    if tab_index == self.state.active_tab && !is_net {
-                        // 若当前已有监听器、监听的正是该路径、**而且线程还活着**，
-                        // 直接复用。线程可能在盘被弹出 / 目录被删 / 网络断开时悄悄
-                        // 退出，那时结构体还在，不查存活就会一直以为「在监听」，
-                        // 结果是目录体积再也不更新。
-                        let already_watching = self
-                            .active_watcher
-                            .as_ref()
-                            .map(|w| w.path == path && w.is_alive())
-                            .unwrap_or(false);
-                        if !already_watching && self.active_watcher.is_some() {
-                            crate::logv!("[watch] 监听线程已退出，重建：{:?}", path);
-                        }
-
-                        if !already_watching {
-                            // 重建监听器：旧 watcher 在 drop 时自动关闭句柄，杀掉旧线程
-                            self.active_watcher =
-                                crate::fs::DirWatcher::start(&path, self.watch_tx.clone());
-                            self.pending_invalidated_subdirs.clear();
-                            self.last_watch_event = None;
-                            dirsize_trace(format!("watcher started on {}", path.display()));
-                        }
+                if listed_is_active {
+                    // 盘被弹出或目录被删时监听线程可能已退出，不能只比较路径。
+                    let already_watching = self.active_watcher.as_ref()
+                        .is_some_and(|w| w.path == *current_path && w.is_alive());
+                    if !already_watching {
+                        self.active_watcher =
+                            crate::fs::DirWatcher::start(current_path, self.watch_tx.clone());
+                        self.pending_invalidated_subdirs.clear();
+                        self.last_watch_event = None;
+                        dirsize_trace(format!("watcher started on {}", current_path.display()));
                     }
                 }
             }
@@ -3965,6 +4060,7 @@ impl App {
         struct Job {
             tab_id: u32,
             pane: usize,
+            generation: u64,
             seq: u64,
             names: Vec<String>,
         }
@@ -3987,6 +4083,7 @@ impl App {
                 jobs.push(Job {
                     tab_id: tab.id,
                     pane: pi,
+                    generation: pane.generation,
                     seq: pane.pinyin_seq,
                     names: pane.entries.iter().map(|e| e.name.clone()).collect(),
                 });
@@ -3996,6 +4093,7 @@ impl App {
             let tx = self.pinyin_tx.clone();
             let tab_id = job.tab_id;
             let pane = job.pane;
+            let generation = job.generation;
             let seq = job.seq;
             let spawned = std::thread::Builder::new()
                 .name("rove-pinyin".into())
@@ -4015,6 +4113,7 @@ impl App {
                     let _ = tx.send(PinyinJobResult {
                         tab_id,
                         pane,
+                        generation,
                         seq,
                         fields,
                     });
@@ -4049,6 +4148,9 @@ impl App {
                 return;
             };
             // 只有"同一世代的结算"才清标记：过期结果不能把新一轮的标记清掉。
+            if pane.generation != result.generation {
+                return;
+            }
             if pane.pinyin_pending == Some(result.seq) {
                 pane.pinyin_pending = None;
             }
@@ -4118,11 +4220,15 @@ impl App {
             result.done
         );
         let Some(tab_index) = self.state.tab_by_id(result.tab_id) else {
+            self.cancel_deep(&result);
             return;
         };
         let tab = &mut self.state.tabs[tab_index];
         let deep_is_active = result.pane == tab.active_pane;
-        let pane = &mut tab.panes[result.pane];
+        let Some(pane) = tab.panes.get_mut(result.pane) else {
+            self.cancel_deep(&result);
+            return;
+        };
         if pane.generation != result.generation || pane.deep_generation != result.deep_generation {
             logv!(
                 "[deep] drop stale gen pane={}/{} dgen={}/{} n={}",
@@ -4276,16 +4382,20 @@ impl App {
         // 局部借用块：写入条目并顺带取出选中态，块结束即释放借用，
         // 避免与下方 self.* 重绘调用冲突。
         let is_selected = {
-            let tab = &mut self.state.tabs[tab_index];
-            if tab.active_mut().generation != result.generation {
+            let Some(pane) = self.state.tabs[tab_index].panes.get_mut(result.pane) else {
+                return;
+            };
+            if pane.generation != result.generation {
                 return;
             }
-            if let Some(entry) = tab.active_mut().entries.iter_mut().find(|e| e.path == result.path) {
-                entry.size = result.size;
-                entry.dir_size_partial = result.partial;
-                entry.dir_size_loaded = true;
-            }
-            tab.active_mut().selection.contains(&result.path)
+            // 同一目录刷新不换代号；旧任务不能覆盖刚替换成链接或文件的同名条目。
+            let Some(entry) = pane.entries.iter_mut().find(|e| {
+                e.path == result.path && e.is_dir && !e.dir_size_deferred && e.modified == result.mtime
+            }) else { return };
+            entry.size = result.size;
+            entry.dir_size_partial = result.partial;
+            entry.dir_size_loaded = true;
+            pane.selection.contains(&result.path)
         };
 
         if tab_index == self.state.active_tab {
@@ -4622,11 +4732,16 @@ fn spawn_list_worker(rx: Receiver<ListRequest>, tx: Sender<ListResult>) {
                             }
                         }
                     };
+                    // 本地路径也可能经由联接指向慢盘，时间戳和列举一起在后台取。
+                    let dir_mtime = req.path.as_deref()
+                        .filter(|p| !failed && !fs::dir::is_virtual_path(p) && !fs::dir::is_remote_path(p))
+                        .and_then(|p| std::fs::symlink_metadata(p).ok()?.modified().ok());
                     let _ = tx.send(ListResult {
                         tab_id: req.tab_id,
                         pane: req.pane,
                         generation: req.generation,
                         entries,
+                        dir_mtime,
                         failed,
                     });
                 });
@@ -4765,11 +4880,6 @@ fn spawn_deep_worker(rx: Receiver<DeepRequest>, tx: Sender<DeepResult>) {
                         }
                     }
                     let query = req.query.trim().to_lowercase();
-                    if req.want == 0 {
-                        // 取消：结果已经过期，直接丢掉当前扫描。
-                        active = None;
-                        continue;
-                    }
                     if query.is_empty() || req.root.as_os_str().is_empty() {
                         let _ = tx.send(DeepResult {
                             tab_id: req.tab_id,
@@ -4792,7 +4902,7 @@ fn spawn_deep_worker(rx: Receiver<DeepRequest>, tx: Sender<DeepResult>) {
                 let Some((req, scan)) = active.as_mut() else {
                     continue;
                 };
-                let batch = scan.next_batch(crate::search::index::DEEP_BATCH);
+                let batch = scan.next_batch(req.want);
                 let done = scan.is_done();
                 let capped = scan.hit_cap();
                 // 空批次不能每次都送：一个五百万条目的盘里命中很稀，扫完两万个
@@ -4857,6 +4967,7 @@ fn spawn_dir_size_worker(rx: Receiver<DirSizeRequest>, tx: Sender<DirSizeResult>
                     }
                     let sent = tx.send(DirSizeResult {
                         tab_id: req.tab_id,
+                        pane: req.pane,
                         generation: req.generation,
                         path: dir,
                         size: sz,
@@ -5393,6 +5504,7 @@ mod tests {
             size_text: "10 B".into(),
             modified_text: "2024-01-01 00:00".into(),
             is_dir: false,
+            can_drop: false,
             is_hidden: false,
             selected: false,
             cut: false,
@@ -6036,6 +6148,146 @@ mod tests {
         assert!(!is_drive_root(std::path::Path::new("\\server\\share")));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn link_location_opens_share_roots_but_reveals_drives_and_children() {
+        for path in [r"\\server\share", r"\\server\share\", r"\\?\Volume{abc}\"] {
+            assert!(matches!(PathOutcome::location(path.into()), PathOutcome::Open(p) if p == Path::new(path)));
+        }
+        for path in [r"D:\", r"D:\dir", r"\\server\share\child"] {
+            assert!(matches!(PathOutcome::location(path.into()), PathOutcome::Reveal(p) if p == Path::new(path)));
+        }
+    }
+
+    #[test]
+    fn path_probe_is_bound_to_its_search_page_tab_and_pane() {
+        let mut state = AppState::new(None, SortState::default());
+        state.active_mut().active_mut().set_filter_from_search("old");
+        let probe = PathProbe::new(&state, mpsc::channel().1);
+        assert!(probe.still_here(&state));
+        state.active_mut().active_mut().generation = crate::state::next_listing_generation();
+        assert!(probe.still_here(&state), "同页补查不能取消路径探测");
+        state.active_mut().active_mut().set_filter_from_search("new");
+        assert!(!probe.still_here(&state));
+        state.active_mut().active_mut().set_filter_from_search("old");
+        assert!(!probe.still_here(&state), "改回相同搜索词也不能恢复旧请求");
+        let probe = PathProbe::new(&state, mpsc::channel().1);
+        state.active_mut().active_mut().set_type_filter(vec!["dir".into()]);
+        assert!(!probe.still_here(&state));
+        state.active_mut().active_mut().jump_to(0);
+        state.active_mut().active_mut().set_filter_from_search("");
+        assert!(!probe.still_here(&state));
+
+        let probe = PathProbe::new(&state, mpsc::channel().1);
+        state.settings_open = true;
+        assert!(!probe.still_here(&state));
+        state.settings_open = false;
+        let tab = state.active_mut();
+        tab.panes.push(crate::state::PaneState::new(None, SortState::default()));
+        tab.active_pane = 1;
+        assert!(!probe.still_here(&state));
+        let right = PathProbe::new(&state, mpsc::channel().1);
+        state.active_mut().panes[1] = crate::state::PaneState::new(None, SortState::default());
+        assert!(!right.still_here(&state), "重开的同路径右栏不能收到旧结果");
+        state.new_tab(None, SortState::default());
+        assert!(!probe.still_here(&state));
+    }
+
+    #[test]
+    fn global_search_does_not_leave_the_previous_page_actionable() {
+        let mut state = AppState::new(None, SortState::default());
+        let pane = state.active_mut().active_mut();
+        let seed = |pane: &mut crate::state::PaneState| {
+            pane.entries = vec![crate::fs::dir::test_entry("alpha.txt", false, 1)];
+            pane.display = vec![0];
+            pane.pinyin_cache = vec![crate::search::pinyin_fields("alpha.txt")];
+            pane.selection.insert(pane.entries[0].path.clone());
+            pane.search_total = Some(50);
+        };
+        pane.set_filter_from_search("alpha");
+        seed(pane);
+        pane.set_filter_from_search("alpha");
+        assert_eq!(pane.selected_paths().len(), 1, "同词补查保留可见结果");
+        assert_eq!(pane.stats(), (0, 1, 1, 1));
+        pane.set_filter_from_search("beta");
+        assert!(pane.selected_paths().is_empty());
+        assert_eq!(pane.stats(), (0, 0, 0, 0), "状态栏不能计入上一页的选择");
+        assert!(pane.pinyin_cache.is_empty());
+        assert_eq!(pane.search_total, None);
+        let search_page = pane.history_index;
+        pane.navigate(Some(PathBuf::from(r"C:\other")));
+        seed(pane);
+        pane.jump_to(search_page);
+        assert!(pane.in_global_search());
+        assert!(pane.entries.is_empty() && pane.display.is_empty());
+        assert_eq!(pane.stats(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn global_result_only_updates_the_requesting_list() {
+        let mut state = AppState::new(None, SortState::default());
+        let tab = state.active_mut();
+        tab.panes.push(crate::state::PaneState::new(None, SortState::default()));
+        tab.panes[1].set_filter_from_search("alpha");
+        let generation = tab.panes[1].generation;
+        let result = || GlobalResult {
+            generation,
+            entries: vec![crate::fs::dir::test_entry("alpha.txt", false, 1)],
+            fields: vec![crate::search::pinyin_fields("alpha.txt")],
+            total: 7,
+        };
+        assert!(result().apply(&mut state));
+        assert!(state.active().panes[0].entries.is_empty());
+        let right = &mut state.active_mut().panes[1];
+        assert_eq!(right.display, [0]);
+        assert_eq!(right.search_total, Some(7));
+        assert_eq!(right.pinyin_cache.len(), 1);
+        right.generation = crate::state::next_listing_generation();
+        assert!(!result().apply(&mut state));
+        state.active_mut().panes.truncate(1);
+        assert!(!result().apply(&mut state));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn menu_callback_cannot_borrow_a_later_selection_or_page() {
+        use std::sync::Arc;
+        let mut state = AppState::new(None, SortState::default());
+        let pane = state.active_mut().active_mut();
+        pane.entries = vec![crate::fs::dir::test_entry("old", false, 1), crate::fs::dir::test_entry("new", false, 1)];
+        pane.display = vec![0, 1];
+        pane.selection.insert(pane.entries[0].path.clone());
+        let request = Arc::new(MenuRequest {
+            page_id: pane.page_id,
+            scope: Some(MenuScope::Selection(pane.selected_paths())),
+            anchor: None,
+        });
+        let latest = Arc::downgrade(&request);
+        assert!(request.is_current(&latest, &state));
+        let next = Arc::new(MenuRequest { page_id: request.page_id, scope: None, anchor: None });
+        assert!(!request.is_current(&Arc::downgrade(&next), &state));
+        let pane = state.active_mut().active_mut();
+        pane.selection.clear();
+        pane.selection.insert(pane.entries[1].path.clone());
+        assert!(!request.is_current(&latest, &state));
+        state.new_tab(None, SortState::default());
+        assert!(!next.is_current(&Arc::downgrade(&next), &state));
+    }
+
+    #[test]
+    fn linked_folder_is_not_a_literal_drop_destination() {
+        let mut entry = crate::fs::dir::test_entry("alias.lnk", true, 0);
+        assert_eq!(drop_kind(&entry), DropKind::Directory);
+        entry.is_symlink = Some(true);
+        assert_eq!(drop_kind(&entry), DropKind::Blocked);
+        // 目录链接即使带有 .lnk 后缀，也不能被当作程序或普通快捷方式。
+        assert!(!can_drop_on(&entry));
+        entry.is_dir = false;
+        entry.is_symlink = Some(false);
+        assert_eq!(drop_kind(&entry), DropKind::File);
+        assert!(can_drop_on(&entry));
+    }
+
     #[test]
     fn drag_gesture_none_when_no_pending() {
         assert!(drag_gesture_paths(&None, 10.0, 10.0).is_none());
@@ -6204,14 +6456,14 @@ mod tests {
 /// 因此可以安全地借用 `SESSION` 中的 `App`。
 ///
 /// 相比定时器轮询：零空转开销，且就绪与刷新落在同一事件循环 tick。
-pub(crate) fn on_index_ready() {
+pub(crate) fn on_index_ready(count: usize) {
     if let Some(app) = SESSION.with(|slot| slot.borrow().clone()) {
         let mut app = app.borrow_mut();
         app.refresh_after_index_ready();
         // 无论是否重查都同步一次状态栏：把「全盘索引构建中...」摘掉。
         app.sync_status();
         // 设置页「重新扫描驱动器」留下的「正在重新扫描…」在此换成完成信息。
-        app.finish_index_rescan();
+        app.finish_index_rescan(count);
         // 不是「重新扫描」触发的建库（首次全盘搜索 / 空闲重扫）：状态栏空着时
         // 也要把「提权被拒」补一句，否则用户只看到「索引挺慢」。
         // 先取走：留着的话下一轮重建会被误认成本轮的说明。
@@ -6219,13 +6471,9 @@ pub(crate) fn on_index_ready() {
         if build_note == crate::search::index::NOTE_ELEVATION_DECLINED
             && app.ui.get_status_job().is_empty()
         {
-            let count = crate::search::index::try_shared()
-                .and_then(|i| i.try_read().ok().map(|g| g.len()))
-                .unwrap_or(0)
-                .to_string();
             app.set_status_job(app.trf(
                 "索引重建完成：{} 项（未获管理员授权，本次为普通扫描）",
-                &[count],
+                &[count.to_string()],
             ));
         }
         // 设置页「搜索与索引」正在前台：立即刷新看板，无需等下一次轮询。
@@ -6237,7 +6485,7 @@ pub(crate) fn on_index_ready() {
     }
     // 吸附窗正在输入：索引到位后补刷一次，让它出现「全盘文件夹」那一轨。
     // 必须在 `app` 借用之外调用（`SESSION` 与 `JUMP` 是两套状态，别叠着借）。
-    if jump_query_active() {
+    if jump_searching() {
         jump_refresh();
     }
 }
@@ -6984,35 +7232,25 @@ impl App {
         }
     }
 
-    /// 全局拼音秒搜：查询后台索引，结果写入当前标签（此电脑视图）。
-    /// 结果 = FileEntry（文件/文件夹），双击沿用 open_path 行为。
-    /// 查询写入 tab.filter：驱动 rebuild_display 排序，并为行高亮提供查询词。
+    /// 只派工，不在输入回调里等待索引写锁、缺页读盘或遍历数百万行。
     fn run_global_search(&mut self, query: &str) {
-        use crate::search::index::shared;
-        // 空查询：恢复「此电脑」的驱动器列表。
+        let pane_index = self.state.active().active_pane;
         if query.trim().is_empty() {
-            let drives = list_drives();
-            let entries: Vec<FileEntry> =
-                drives.iter().map(FileEntry::drive).collect();
-            let n = entries.len();
-            let tab = self.state.active_mut();
-            tab.active_mut().entries = entries;
-            tab.active_mut().invalidate_pinyin();
-            tab.active_mut().filter.clear();
-            tab.active_mut().search_total = None;
-            tab.active_mut().display = (0..n).collect();
+            // 先用侧栏快照恢复「此电脑」，再由原列举线程核对盘符。
+            let pane = self.state.active_mut().active_mut();
+            pane.generation = crate::state::next_listing_generation();
+            pane.entries = self.drives.iter().map(FileEntry::drive).collect();
+            pane.invalidate_pinyin();
+            pane.filter.clear();
+            pane.search_total = None;
+            pane.rebuild_display();
+            self.reload_pane(self.state.active_tab, pane_index);
             return;
         }
-        // 索引还没加载（启动不再预热）：交给后台线程读盘，先把这次查询记下来，
-        // 加载完成后补跑（见 `run_pending_global_search`）—— 输入不会卡住。
-        // 「没加载」与「正在构建」要分开：构建中照旧直接查已有的部分结果
-        // （最后会由「索引就绪」补查一次），只有真的没加载才去读盘。
+        self.queue_global_search(pane_index, query.trim());
+        crate::search::index::touch();
         if !crate::search::index::has_data() && !crate::search::index::is_building() {
             logln!("index: first global search -> lazy load {query:?}");
-            self.pending_global_search = Some(query.to_string());
-            // 这次搜索同样是「在用索引」，得刷空闲计时：不刷的话懒加载刚装回来
-            // 就被 15 秒后的卸载判定当成「已经空闲五分钟」再卸一次。
-            crate::search::index::touch();
             // 读盘（首次搜索 / 读日志追赶）要几百毫秒到几秒：状态栏说一句，
             // 否则文件区一片空白，看起来像「搜完了、没这个文件」。
             // 已经有任务在跑时不抢那一行（复制进度比这个重要）。
@@ -7024,98 +7262,75 @@ impl App {
             crate::search::index::warm_up_async();
             return;
         }
-        self.pending_global_search = None;
-        self.clear_index_loading_status();
-        crate::search::index::touch();
-        // 「用到才刷」：顺手看一眼索引有多旧，过期就在后台补一轮。没人搜就
-        // 不碰硬盘 —— 大盘上整盘扫描是实打实的噪音，按时间硬扫不合适。
         crate::search::index::refresh_if_stale(self.config.search_idle_rescan_minutes);
-        let index = shared();
-        let Ok(guard) = index.read() else {
-            // 降级：索引锁被写线程占着（极少见，读锁几乎不会抢不到）。这一轮就别
-            // 查了 —— 搜索框里的词还在，40ms 轮询的补查会再跑一次。
-            logv!("[search] 放弃本轮查询：索引读锁拿不到 query={query:?}");
-            return;
-        };
-        let limit = self.config.search_max_results.clamp(50, 10000);
-        let result = guard.search(query, limit);
-        let total = result.total;
-        let entries: Vec<FileEntry> = result
-            .hits
-            .into_iter()
-            .map(|h| FileEntry::from_path(&h.path, h.is_dir, 0, None, false))
-            .collect();
-        let shown = entries.len();
-        // 「搜索少了几条」这类反馈没有现场只能猜：把每次查询的命中数记一行，
-        // 出问题时能直接看出是「索引里没有」还是「匹配没做对」。
-        logv!("[search] global {query:?} -> {shown}/{total} hits");
-        let tab = self.state.active_mut();
-        // 在途的「列举此电脑」结果必须先作废：它一到就会命中 `apply_list_result` 里
-        // 「path.is_none() → filter.clear()」那一段，把刚搜出来的结果连同搜索词一起冲掉
-        // （真机：搜完 → 进设置页 → 关掉，文件区闪回「此电脑」的驱动器列表，之后再点
-        // 一下才又跑出结果；`ROVE_SEARCH` 预置搜索时同样会在 0.1 秒后被打回驱动器列表）。
-        // generation 一加，那次结果就被当成过期结果丢弃，搜索态不再被它踩。
-        //
-        // 顺手把 loading 关掉：被丢掉的那次结果不会再回来清这个标记，否则标签上会
-        // 一直转圈。
-        tab.active_mut().generation += 1;
-        tab.active_mut().loading = false;
-        // 同理把「等列举回来再恢复滚动」也解掉：那次被作废的列举不会再来清它，
-        // 挂着的话 `on_file_scroll_changed` 会把用户之后的每次滚动都当假回调丢掉，
-        // 虚拟窗口停在搜索时的位置 —— 往下滚就是一片空白（真机：搜索后滚轮滚到
-        // 中途，后面全没渲染）。
-        tab.active_mut().pending_scroll_restore = false;
-        tab.active_mut().entries = entries;
-        tab.active_mut().invalidate_pinyin();
-        tab.active_mut().filter = query.to_string();
-        // 命中数超过展示上限时记录总数，供状态栏提示截断。
-        tab.active_mut().search_total = (shown < total).then_some(total);
-        tab.active_mut().rebuild_display();
     }
 
-    /// 索引加载完成后补跑那次「当时还没加载完」的全盘搜索。
-    ///
-    /// 为什么不全靠“索引就绪通知”：那条通知是异步投递的，漏一次用户看到的
-    /// 就是「首次搜索没有结果，得再敲一下才出来」。这里由 40ms 轮询直接看
-    /// 状态，最多晚 40ms；与通知重复触发时只是多跑一次同样的查询。
+    fn queue_global_search(&mut self, pane_index: usize, query: &str) {
+        let pane = &mut self.state.active_mut().panes[pane_index];
+        self.pending_global_search.retain(|(gen, _)| *gen != pane.generation);
+        // 作废在途的盘符列举和旧查询，但同词补查不能打断刚发起的路径探测。
+        pane.generation = crate::state::next_listing_generation();
+        pane.loading = false;
+        pane.pending_scroll_restore = false;
+        pane.pinyin_pending = None;
+        self.pending_global_search.push((pane.generation, query.to_owned()));
+    }
+
+    /// 40ms 主轮询合并结果；后台查询期间即使切到另一栏，也回填原来的页面。
     fn run_pending_global_search(&mut self) {
-        let Some(query) = self.pending_global_search.clone() else {
+        if let Some((_, rx)) = &self.global_search_rx {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    logln!("!! 全盘搜索线程未返回结果");
+                    None
+                }
+            };
+            self.global_search_rx = None;
+            if result.is_some_and(|r| r.apply(&mut self.state)) {
+                self.visible_cache = None;
+                self.visible_cache_right = None;
+                self.sync_file_list();
+                self.sync_status();
+            }
+        }
+        if self.pending_global_search.is_empty() {
             return;
-        };
-        // 等的这段时间里用户把搜索框清空 / 切走了：不再等了，状态栏那句话也撤掉。
-        let still_wanted = {
-            let tab = self.state.active();
-            tab.panes[0].path.is_none() && !tab.panes[0].filter.is_empty()
-        };
-        if !still_wanted {
-            self.pending_global_search = None;
+        }
+        self.pending_global_search.retain(|(gen, _)| {
+            self.state.tabs.iter().flat_map(|t| &t.panes).any(|p| p.generation == *gen && p.in_global_search())
+        });
+        let ready = crate::search::index::has_data();
+        let building = crate::search::index::is_building();
+        if ready || building || self.pending_global_search.is_empty() || !self.state.active().active().in_global_search() {
             self.clear_index_loading_status();
+        }
+        if !ready && !building {
             return;
         }
-        if !crate::search::index::has_data() {
-            return;
-        }
-        self.pending_global_search = None;
-        let (is_root, filter) = {
-            let tab = self.state.active();
-            (tab.active().path.is_none(), tab.active().filter.trim().to_string())
-        };
-        // 用户已经离开「此电脑」或者又改了搜索词：这一条过期了，丢掉。
-        if !is_root || filter != query {
-            return;
-        }
-        logln!("index: run pending global search {query:?}");
-        self.run_global_search(&query);
-        self.visible_cache = None;
-        self.visible_cache_right = None;
-        self.sync_file_list();
-        self.sync_status();
+        let Some((generation, query)) = self.pending_global_search.pop() else { return };
+        let limit = self.config.search_max_results.clamp(50, 10000);
+        let (tx, rx) = mpsc::channel();
+        self.global_search_rx = Some((generation, rx));
+        spawn_detached(move || {
+            let index = crate::search::index::shared();
+            let Ok(guard) = index.read() else { return };
+            let result = guard.search(&query, limit);
+            drop(guard);
+            let total = result.total;
+            logv!("[search] global {query:?} -> {}/{total} hits", result.hits.len());
+            let (entries, fields) = result.hits.into_iter().map(|h| {
+                (FileEntry::from_path(&h.path, h.is_dir, 0, None, false), h.fields)
+            }).unzip();
+            let _ = tx.send(GlobalResult { generation, entries, fields, total });
+        });
     }
 
     /// 长时间没做全盘搜索：把索引内存还给系统（磁盘缓存保留）。
     fn maybe_unload_index(&mut self) {
         // 有一次搜索还在等索引加载：这时候卸载等于把它掐掉。
-        if self.pending_global_search.is_some() {
+        if !self.pending_global_search.is_empty() || self.global_search_rx.is_some() {
             return;
         }
         // 吸附窗正在搜：它依赖索引里的文件夹那一轨，别在人家搜的时候清空。
@@ -7144,24 +7359,14 @@ impl App {
     /// 背景：索引是后台增量填充的，构建中搜索只会命中已扫完的磁盘
     /// （实测 275 → 302 条）。没有这一步，用户必须手动清空再输入才能拿到全量。
     fn refresh_after_index_ready(&mut self) {
-        let (is_root, query) = {
-            let tab = self.state.active();
-            (tab.active().path.is_none(), tab.active().filter.trim().to_string())
-        };
-        // 仅全局搜索需要补全：目录视图走的是本地过滤 + 深度搜索，与索引无关。
-        if !is_root || query.is_empty() {
-            return;
+        for pi in 0..self.state.active().panes.len() {
+            let pane = &self.state.active().panes[pi];
+            if pane.in_global_search() {
+                let query = pane.filter.trim().to_string();
+                logln!("index ready: re-query global search {query:?}");
+                self.queue_global_search(pi, &query);
+            }
         }
-        logln!("index ready: re-query global search {query:?}");
-        // 这次补查和 `run_pending_global_search` 是两条路，已经查了就别让
-        // 40ms 轮询再查一遍（同一句话扫两遍十几万条，纯浪费）。
-        self.pending_global_search = None;
-        self.run_global_search(&query);
-        // 必须清虚拟列表缓存，否则列表命中旧窗口不重渲染（只有状态栏会变）。
-        self.visible_cache = None;
-        self.visible_cache_right = None;
-        self.sync_file_list();
-        self.sync_status();
     }
 
     /// 全盘索引构建状态：`Some(true)` 已就绪 / `Some(false)` 正在构建 /
@@ -7202,7 +7407,7 @@ impl App {
     ///
     /// 只在状态栏仍然挂着那句提示时才覆盖：扫描期间用户可能已做过别的操作，
     /// 那些结果比这条通知更该留在右下角。
-    fn finish_index_rescan(&mut self) {
+    fn finish_index_rescan(&mut self, count: usize) {
         if !self.index_rescan_status {
             return;
         }
@@ -7216,12 +7421,6 @@ impl App {
         if self.ui.get_status_job() != scanning {
             return;
         }
-        // 条数：先试内存里的（不许阻塞界面），拿不到写锁就退回读缓存文件头
-        // ——监视器正在应用变更时写锁可能刚好被占着，那几微秒不该报成 0 项。
-        let count = crate::search::index::try_shared()
-            .and_then(|i| i.try_read().ok().map(|g| g.len()))
-            .or_else(|| crate::search::index::cache_meta().map(|m| m.count))
-            .unwrap_or(0);
         let note = crate::search::index::take_build_note();
         logln!("index: manual rescan finished, {count} entries (note={note})");
         if note == crate::search::index::NOTE_ELEVATION_DECLINED {
@@ -7246,7 +7445,7 @@ impl App {
         let can_paste = clipboard::has_file_list() || self.recycle_clipboard_fresh();
         self.ui.set_can_paste(can_paste);
         let tab = self.state.active();
-        let (dirs, files, selected_size) = tab.active().stats();
+        let (dirs, files, selected, selected_size) = tab.active().stats();
         let total = tab.active().display.len();
         let en = !i18n::is_chinese(&self.config.language);
         let mut left = if en {
@@ -7288,7 +7487,6 @@ impl App {
             });
         }
         self.ui.set_status_left(left.into());
-        let selected = tab.active().selection_count();
         let right = if selected == 0 {
             String::new()
         } else if selected_size > 0 {
@@ -8165,8 +8363,18 @@ impl App {
             crate::search::index::has_data(),
             crate::search::index::is_building(),
         );
-        let index_ready = has_data && !building && self.pending_global_search.is_none();
-        if index_ready {
+        // 右栏或其他标签仍在查，不能把已经查完的空列表也写成「正在读取」。
+        let waiting = |pane: &crate::state::PaneState| {
+            pane.in_global_search()
+                && (!has_data
+                    || building
+                    || self.pending_global_search.iter().any(|(g, _)| *g == pane.generation)
+                    || self.global_search_rx.as_ref().is_some_and(|(g, _)| *g == pane.generation))
+        };
+        let panes = &self.state.active().panes;
+        let waiting_left = waiting(&panes[0]);
+        let waiting_right = panes.get(1).is_some_and(waiting);
+        if !waiting_left && !waiting_right {
             if self.empty_text_suppressed {
                 self.empty_text_suppressed = false;
                 logv!("[status] 索引已就绪：恢复文件区空态文案");
@@ -8181,21 +8389,10 @@ impl App {
             } else {
                 self.tr("正在读取全盘索引…")
             };
-            let (root0, filter0, root1, filter1) = {
-                let tab = self.state.active();
-                (
-                    tab.panes[0].path.is_none(),
-                    !tab.panes[0].filter.is_empty(),
-                    tab.panes.get(1).is_some_and(|p| p.path.is_none()),
-                    tab.panes
-                        .get(1)
-                        .is_some_and(|p| !p.filter.is_empty()),
-                )
-            };
-            if root0 && filter0 {
+            if waiting_left {
                 self.ui.set_file_empty_text(text.clone());
             }
-            if root1 && filter1 {
+            if waiting_right {
                 self.ui.set_file_empty_text_right(text.clone());
             }
             if !self.empty_text_suppressed {
@@ -10404,6 +10601,7 @@ impl App {
                                 .into_owned()
                                 .into(),
                             is_dir: entry.is_dir,
+                            can_drop: can_drop_on(entry),
                             is_hidden: entry.is_hidden,
                             // 此电脑视图：extra 形如「77.5 GB / 851 GB」，只留剩余容量。
                             size_text: if computer_view {
@@ -10603,6 +10801,7 @@ impl App {
                     size_text: p.size_text.clone(),
                     modified_text: modified_text.clone(),
                     is_dir: p.is_dir,
+                    can_drop: p.can_drop,
                     is_hidden: p.is_hidden,
                     selected: p.selected,
                     cut: p.cut,
@@ -10640,12 +10839,7 @@ impl App {
                     dir_path: dir_path_text(&p.path_text).into(),
                     path: p.path_text,
                     is_dir: p.is_dir,
-                    // 虚线框 / 整行高亮按「能不能放」判断：目录之外，拖到程序上
-                    // 也是合法落点（用它打开这些文件），所以 exe / 脚本也要亮。
-                    // `thumb_path` 是真实路径（`path_text` 是显示用的字符串）。
-                    can_drop: p.is_dir
-                        || crate::sys::shell::is_launch_program(&p.thumb_path)
-                        || crate::sys::shell::is_shortcut(&p.thumb_path),
+                    can_drop: p.can_drop,
                     is_hidden: p.is_hidden,
                     size_text: p.size_text,
                     modified_text,
@@ -10832,6 +11026,9 @@ impl App {
                 ));
             } else {
                 tab.panes.truncate(1);
+                if let Some(stop) = self.dir_size_stop[1].take() {
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 tab.is_split = false;
                 tab.active_pane = 0;
             }
@@ -11161,6 +11358,7 @@ struct RowStamp {
     size_text: SharedString,
     modified_text: SharedString,
     is_dir: bool,
+    can_drop: bool,
     is_hidden: bool,
     selected: bool,
     cut: bool,
@@ -11291,6 +11489,7 @@ struct PreRow {
     grid_lines: GridLines,
     path_text: SharedString,
     is_dir: bool,
+    can_drop: bool,
     is_hidden: bool,
     size_text: SharedString,
     type_text: SharedString,
@@ -12691,37 +12890,27 @@ impl App {
             .any(|d| d.letter == letter && d.drive_type == crate::fs::drives::DriveType::Network)
     }
 
+    /// 在普通列表和深搜结果中查找条目快照（不碰磁盘）。
+    fn loaded_entry(&self, path: &Path) -> Option<&FileEntry> {
+        let pane = self.state.active().active();
+        pane.entries.iter().chain(&pane.deep_entries).find(|e| e.path == path)
+    }
+
     /// 用**已加载的列表**判断某项是不是目录（不碰磁盘）。
     ///
     /// 右键菜单、固定到快速访问都要判断这个；原来直接 `is_dir()`，命中掉线的
     /// 网络盘会把界面线程卡住。返回 None = 这条路径不在当前列表里（比如从侧栏
     /// 发起的操作），调用方按「不知道」处理。
     fn loaded_is_dir(&self, path: &Path) -> Option<bool> {
-        let pane = self.state.active().active();
-        pane.entries
-            .iter()
-            .find(|e| e.path == path)
-            .map(|e| e.is_dir)
-            // 搜索结果里的条目不在 entries 而在 deep_entries，同样带着 is_dir。
-            .or_else(|| {
-                pane.deep_entries
-                    .iter()
-                    .find(|e| e.path == path)
-                    .map(|e| e.is_dir)
-            })
+        self.loaded_entry(path).map(|e| e.is_dir)
     }
 
     /// 右键菜单里 Rove 自己那一部分（Shell 项之外）——直接产出原生菜单节点。
     ///
     /// Files 视图完全由 actions.toml（含内置动作）驱动，按 `group` 字段组织
     /// 一级项与二级子菜单；空白处菜单是固定的一组。
-    /// `shell_present`：本次菜单挂了 Shell 项，那些已经由系统提供的动作就不再重复输出。
     #[cfg(windows)]
-    fn build_app_nodes(
-        &self,
-        target: &MenuScope,
-        shell_present: bool,
-    ) -> Vec<crate::sys::menu::MenuNode> {
+    fn build_app_nodes(&self, target: &MenuScope) -> Vec<crate::sys::menu::MenuNode> {
         use crate::sys::menu::MenuNode;
         let item = |key: &str, label: &str, enabled: bool| MenuNode::Item {
             key: key.to_string(),
@@ -12729,7 +12918,6 @@ impl App {
             enabled,
             checked: false,
         };
-        let dup = |id: &str| shell_present && Self::is_shell_duplicate(id);
         // 压缩关联项的标签里带 `{name}`（如 `解压到"{name}"\`）：随选中项实时替换。
         let action_label = |a: &crate::ops::actions::ActionEntry,
                             paths: &[std::path::PathBuf]| {
@@ -12769,7 +12957,7 @@ impl App {
                     item(CMD_SELECT_ALL, self.tr("全选").as_str(), true),
                     item(CMD_INVERT_SELECTION, self.tr("反选").as_str(), true),
                     // 视图 / 排序是全局状态，回收站条目走同一套 sort_entries 与
-                    // 行模型；`view:` / `sort:` 的分发也在 menu_scope 检查之前。
+                    // 行模型；`view:` / `sort:` 的分发也在作用域检查之前。
                     MenuNode::Submenu {
                         label: self.tr("视图").to_string(),
                         enabled: true,
@@ -12786,6 +12974,23 @@ impl App {
 
         match target {
             MenuScope::Selection(paths) => {
+                use crate::ops::actions::{show_link_target, OPEN_TARGET_ID};
+                let show_target = show_link_target(paths, |p| self.loaded_entry(p));
+                let action_node = |id: &str, label: String| {
+                    let node = MenuNode::Item {
+                        key: format!("act:{id}"),
+                        label,
+                        enabled: true,
+                        checked: false,
+                    };
+                    if let (OPEN_TARGET_ID, None, [path]) = (id, show_target, paths.as_slice()) {
+                        return MenuNode::IfLink {
+                            path: path.clone(),
+                            item: Box::new(node),
+                        };
+                    }
+                    node
+                };
                 let mut nodes: Vec<MenuNode> = Vec::new();
                 // 「打开文件所在位置」只在搜索结果里有意义：搜索页的条目来自
                 // 任意目录，需要跳回所在目录；普通目录里当前路径就是所在目录，
@@ -12836,17 +13041,11 @@ impl App {
                     // stat 网络路径会卡住界面线程（整个窗口未响应）。
                     .filter(|a| {
                         a.enabled
+                            && (a.id != OPEN_TARGET_ID || show_target != Some(false))
+                            // 重命名（行内编辑）和编辑一次只处理一个条目。
+                            && !(matches!(a.id.as_str(), "builtin.rename" | "builtin.edit")
+                                && paths.len() != 1)
                             && a.matches_selection(paths, |p| self.loaded_is_dir(p))
-                            && !dup(&a.id)
-                            // 重命名一次只改一个条目（行内编辑），「打开目标位置」
-                            // 也一样：都是单条目操作，多选时直接不出现，比留一个
-                            // 点不动的灰项干净。
-                            && !(matches!(
-                                a.id.as_str(),
-                                "builtin.rename"
-                                    | "builtin.open_shortcut_target"
-                                    | "builtin.edit"
-                            ) && paths.len() != 1)
                     })
                 {
                     if !groups.contains_key(&a.group) {
@@ -12856,28 +13055,7 @@ impl App {
                 }
 
                 for a in groups.remove("").unwrap_or_default() {
-                    let mut label = action_label(a, paths);
-                    let enabled = true;
-                    // 终端：非目录时改标签。判断用已加载的条目表，
-                    // 不在界面线程上 stat（网络路径的 is_dir() 会卡住）。
-                    if a.id == "builtin.terminal" {
-                        let first_is_dir = paths
-                            .first()
-                            .and_then(|p| self.loaded_is_dir(p))
-                            .unwrap_or(false);
-                        label = if first_is_dir {
-                            self.tr("在此处打开终端")
-                        } else {
-                            self.tr("在终端中打开")
-                        }
-                        .to_string();
-                    }
-                    nodes.push(MenuNode::Item {
-                        key: format!("act:{}", a.id),
-                        label,
-                        enabled,
-                        checked: false,
-                    });
+                    nodes.push(action_node(&a.id, action_label(a, paths)));
                 }
 
                 for g in order.iter().filter(|g| !g.is_empty()) {
@@ -12887,12 +13065,7 @@ impl App {
                         enabled: true,
                         children: children
                             .into_iter()
-                            .map(|a| MenuNode::Item {
-                                key: format!("act:{}", a.id),
-                                label: action_label(a, paths),
-                                enabled: true,
-                                checked: false,
-                            })
+                            .map(|a| action_node(&a.id, action_label(a, paths)))
                             .collect(),
                     });
                 }
@@ -12922,12 +13095,7 @@ impl App {
                         compress_sep = true;
                     }
                     pushed_compress |= compress;
-                    packed.push(MenuNode::Item {
-                        key: format!("act:{}", a.id),
-                        label: action_label(a, paths),
-                        enabled: true,
-                        checked: false,
-                    });
+                    packed.push(action_node(&a.id, action_label(a, paths)));
                 }
                 if !packed.is_empty() {
                     nodes.push(MenuNode::Separator);
@@ -13094,31 +13262,15 @@ impl App {
             }
             // 「系统菜单」关着：一次都不去请求 Shell 菜单（也就不给外壳扩展
             // 执行的机会），右键只显示 Rove 自己的内建项。
-            let mut native_target = if self.config.system_menu {
+            let native_target = if self.config.system_menu {
                 self.shell_menu_target(&target)
             } else {
                 crate::sys::menu::Target::AppOnly
             };
-            // 系统菜单刚把菜单线程拖死过：这次只弹 Rove 自己的项。
-            // 卡死的源头是第三方外壳扩展（一直在 `QueryContextMenu` 里不出来），
-            // 不请它上场就不会再卡，代价是暂时没有「打开方式 / 发送到」这些系统项。
-            if crate::sys::menu::shell_unhealthy() && !matches!(native_target, crate::sys::menu::Target::AppOnly) {
-                logln!("[menu] 系统菜单刚卡过，本次只显示 Rove 自己的菜单项");
-                native_target = crate::sys::menu::Target::AppOnly;
-            }
-            let shell_present = !matches!(native_target, crate::sys::menu::Target::AppOnly);
-            let nodes = self.build_app_nodes(&target, shell_present);
-            // 系统菜单卡死时要立刻退成「只含 Rove 自己项」的那一套。两套都在
-            // UI 线程一次算好交过去 —— 退回是菜单模块自己做的（1 秒看门狗），
-            // 那时再来问 UI 线程就太晚了。
-            let fallback = if shell_present {
-                self.build_app_nodes(&target, false)
-            } else {
-                Vec::new()
-            };
+            let nodes = self.build_app_nodes(&target);
             // Shift + 右键 = 扩展动词（「以管理员身份运行」这类）。
             let extended = key_down(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT as i32);
-            if !self.open_native_menu(native_target.clone(), nodes, fallback, extended) {
+            if !self.open_native_menu(native_target, nodes, extended, Some(target.clone())) {
                 logln!("[menu] 原生菜单不可用，本次右键被忽略");
                 // 菜单全靠 --menu-host 子进程，起不来时不能再默默无反应：
                 // 最常见的成因是可执行文件被移走/删掉（current_exe() 会变成死路径）。
@@ -13174,26 +13326,14 @@ impl App {
     }
 
 
-    /// 与 Shell 菜单重复的自定义动作（仅在挂了 Shell 项时跳过）。
-    ///
-    /// 内置动作已经不再包含标准命令；这里只是防止用户手写 actions.toml 时
-    /// 用旧 id 把「打开 / 属性」之类的项重复加一遍。
-    ///
-    /// 复制/剪切不在其中：系统的 copy 在我们这儿不可用（写进去的 CF_HDROP 读不到），
-    /// 所以这两个始终用 Rove 自己的内置动作（还能给剪切态加变淡效果）。
-    #[cfg(windows)]
-    fn is_shell_duplicate(id: &str) -> bool {
-        crate::ops::actions::RETIRED_BUILTINS.contains(&id)
-    }
-
-    /// 弹出原生菜单。返回 false 表示原生菜单线程不可用（菜单线程起不来）。
+    /// 弹出原生菜单。返回 false 表示菜单子进程未启动。
     #[cfg(windows)]
     fn open_native_menu(
-        &self,
+        &mut self,
         target: crate::sys::menu::Target,
         nodes: Vec<crate::sys::menu::MenuNode>,
-        fallback: Vec<crate::sys::menu::MenuNode>,
         extended: bool,
+        scope: Option<MenuScope>,
     ) -> bool {
         let owner = get_window_hwnd(&self.ui).unwrap_or(0);
         let mut hide_keywords = self.config.context_menu_hide.clone();
@@ -13208,10 +13348,17 @@ impl App {
             hide_keywords,
             extended,
         };
-        let sink: crate::sys::menu::Sink = std::sync::Arc::new(|action| {
-            let _ = slint::invoke_from_event_loop(move || handle_native_menu_action(action));
+        let request = std::sync::Arc::new(MenuRequest {
+            page_id: self.state.active().active().page_id,
+            scope,
+            anchor: self.menu_anchor_path.take(),
         });
-        crate::sys::menu::open(target, nodes, fallback, options, owner, sink)
+        self.latest_menu = std::sync::Arc::downgrade(&request);
+        let sink: crate::sys::menu::Sink = std::sync::Arc::new(move |action| {
+            let request = request.clone();
+            let _ = slint::invoke_from_event_loop(move || handle_native_menu_action(&request, action));
+        });
+        crate::sys::menu::open(target, nodes, options, owner, sink)
     }
 
 }
@@ -13552,6 +13699,10 @@ impl App {
         {
             return;
         }
+        self.mem_log.poll();
+        if self.mem_log.pending.is_some() {
+            return;
+        }
         self.last_mem_log = Some(now);
         let where_txt = self
             .state
@@ -13569,7 +13720,6 @@ impl App {
                     .map(|g| (g.len(), g.heap_bytes, g.ready))
             })
             .unwrap_or((0, 0, false));
-        let disk = crate::search::index::cache_file_size().unwrap_or(0);
         let mut tab_count = 0usize;
         let mut pane_count = 0usize;
         let mut entry_total = 0usize;
@@ -13589,32 +13739,39 @@ impl App {
             }
         }
         let (ws, priv_bytes) = crate::sys::mem::usage().unwrap_or((0, 0));
-        crate::logv!(
-            "[mem] {where_txt} | 进程 工作集 {:.1}MB / 私有 {:.1}MB | 索引 {} 条 映射 {:.1}MB（就绪={} 磁盘 {:.1}MB） | 缩略图 {} 张 {:.1}MB（负缓存 {}） | 标签 {} 个 / 窗格 {}，条目共 {} 拼音共 {} 深度 {} | 滚动记忆 {} 历史 {} 页",
-            ws as f64 / (1024.0 * 1024.0),
-            priv_bytes as f64 / (1024.0 * 1024.0),
-            idx_entries,
-            idx_heap as f64 / (1024.0 * 1024.0),
-            idx_ready,
-            disk as f64 / (1024.0 * 1024.0),
-            self.thumb_cache.len(),
-            self.thumb_cache_bytes as f64 / (1024.0 * 1024.0),
-            self.thumb_failed.len(),
-            tab_count,
-            pane_count,
-            entry_total,
-            pinyin_total,
-            deep_total,
-            memo_total,
-            history_total,
-        );
+        let thumbs = self.thumb_cache.len();
+        let thumb_bytes = self.thumb_cache_bytes;
+        let failed = self.thumb_failed.len();
+        self.mem_log.request(move || {
+            let disk = crate::search::index::cache_file_size().unwrap_or(0);
+            crate::logv!(
+                "[mem] {where_txt} | 进程 工作集 {:.1}MB / 私有 {:.1}MB | 索引 {idx_entries} 条 映射 {:.1}MB（就绪={idx_ready} 磁盘 {:.1}MB） | 缩略图 {thumbs} 张 {:.1}MB（负缓存 {failed}） | 标签 {tab_count} 个 / 窗格 {pane_count}，条目共 {entry_total} 拼音共 {pinyin_total} 深度 {deep_total} | 滚动记忆 {memo_total} 历史 {history_total} 页",
+                ws as f64 / (1024.0 * 1024.0),
+                priv_bytes as f64 / (1024.0 * 1024.0),
+                idx_heap as f64 / (1024.0 * 1024.0),
+                disk as f64 / (1024.0 * 1024.0),
+                thumb_bytes as f64 / (1024.0 * 1024.0),
+            );
+        });
     }
 
-    /// 搜索索引看板指标：优先 `try_read`，绝不在 UI 线程阻塞等待构建写锁。
-    ///
-    /// `with_drives` 为 false 时只刷新高频指标（条目数 / 大小 / 状态），
-    /// 避免周期刷新重建驱动器模型打断悬停高亮与开关动画。
-    fn sync_search_stats(&self, with_drives: bool) {
+    /// 40ms 收取后台快照。硬件结果不带选中状态或文案，应用时才看最新配置。
+    fn poll_search_stats(&mut self) {
+        let drives = self.search_drives.poll();
+        let cache = self.search_cache.poll();
+        if !(drives || cache) || !self.state.settings_open
+            || self.state.settings_subpage != crate::state::SettingsSubpage::SearchAndIndex
+        {
+            return;
+        }
+        if drives {
+            self.push_search_drives();
+        }
+        self.push_search_metrics(false);
+    }
+
+    /// 刷新高频指标，不重建驱动器模型。拿不到锁时保留上一帧，不误报为已释放。
+    fn push_search_metrics(&mut self, request_cache: bool) {
         let snapshot = crate::search::index::try_shared().and_then(|i| {
             i.try_read()
                 .ok()
@@ -13624,14 +13781,18 @@ impl App {
 
         let en = !i18n::is_chinese(&self.config.language);
         let building = crate::search::index::is_building();
-        // 索引没在内存里（从没建过 / 空闲释放了）：数字从**缓存文件头**里读。
-        // 看板只负责展示，不能为了显示漂亮就把几十兆索引映射进来，更不该因此
-        // 让空闲释放失效 —— 那时内存里没有映射，页面照样要说清「有多少条、
-        // 上次什么时候建的」。
-        let cache = if is_ready { None } else { crate::search::index::cache_meta() };
-
-        // 一个磁盘都没纳管：索引范围本来就是空的，别报成绿色「已就绪」。
-        let no_drives = SEARCH_NO_DRIVES.load(std::sync::atomic::Ordering::Relaxed);
+        let no_drives = self.search_drives.value.is_some()
+            && !self.last_search_drives.iter().any(|d| d.indexed);
+        if !no_drives && snapshot.is_none() && crate::search::index::has_data() {
+            return;
+        }
+        // 看板只读文件头，不预热索引。内存索引接手后作废未完成的旧缓存读取。
+        if is_ready || building {
+            self.search_cache = BackgroundRead::default();
+        } else if request_cache && !no_drives {
+            self.search_cache.request(crate::search::index::cache_meta);
+        }
+        let cache = self.search_cache.value.as_ref().and_then(Option::as_ref);
         // 「已释放」状态要用蓝色（正常）而不是警告橙：单独一个标志告诉界面。
         let released = !no_drives && !is_ready && !building && cache.is_some();
         self.ui.set_search_released(released);
@@ -13673,6 +13834,9 @@ impl App {
                     .map(|t| format_ago(t, en))
                     .unwrap_or_else(|| self.tr("未记录").to_string()),
             )
+        } else if self.search_cache.value.is_none() && self.search_cache.pending.is_some() {
+            // 首帧还不知道缓存存不存在，别先误报一次「索引未构建」。
+            (self.tr("正在读取…"), 0, 0, self.tr("未记录").to_string())
         } else {
             (
                 self.tr("索引未构建"),
@@ -13681,34 +13845,29 @@ impl App {
                 self.tr("未记录").to_string(),
             )
         };
-        self.ui.set_search_ready(is_ready);
+        self.ui.set_search_ready(!no_drives && is_ready);
         self.ui.set_search_status_text(status_text);
         self.ui.set_search_items_count(format!("{count_text}").into());
         // 这张卡显示的是**索引文件大小**：索引映射在磁盘上的定长记录，
         // 真正驻留多少页由系统按需决定（远小于文件）。
         self.ui.set_search_size_text(fs::format_size_bytes(size_bytes).into());
         self.ui.set_search_last_scan_time(last_scan.into());
+    }
 
-        if !with_drives {
-            return;
-        }
-
-        // 纳管驱动器列表（仅固定驱动器）。
+    fn push_search_drives(&mut self) {
+        let Some(drives) = &self.search_drives.value else { return };
+        let en = !i18n::is_chinese(&self.config.language);
         let mut drive_items = Vec::new();
         let mut enabled_count = 0;
-        for d in fs::list_drives()
-            .into_iter()
-            .filter(|d| matches!(d.drive_type, fs::drives::DriveType::Fixed))
-        {
+        for (d, is_ssd) in drives {
             let letter = d.letter.to_string();
-            let is_indexed = !self.config.search_excluded_drives.contains(&letter);
-            let is_ssd = is_ssd_drive(d.letter);
+            let is_indexed = !self.config.search_excluded_drives.iter().any(|e| e.eq_ignore_ascii_case(&letter));
             if is_indexed {
                 enabled_count += 1;
             }
             drive_items.push(SettingsDriveItem {
                 letter: letter.into(),
-                label: d.label.into(),
+                label: d.label.as_str().into(),
                 total_space: if en {
                     format!("Total {}", fs::format_size_bytes(d.total_bytes))
                 } else {
@@ -13716,22 +13875,38 @@ impl App {
                 }
                 .into(),
                 indexed: is_indexed,
-                is_ssd,
+                is_ssd: *is_ssd,
             });
         }
-        SEARCH_NO_DRIVES.store(enabled_count == 0, std::sync::atomic::Ordering::Relaxed);
         self.ui.set_search_drives_count(enabled_count);
-        let drive_sig: Vec<String> = drive_items
-            .iter()
-            .map(|d| format!("{}|{}|{}", d.letter, d.indexed, d.is_ssd))
-            .collect();
-        // 判定值先落到局部变量：条件里借用、块内再借可变引用，真机会撞
-        // 「RefCell already borrowed」。
-        let drives_changed = *self.last_search_drives.borrow() != drive_sig;
-        if drives_changed {
-            *self.last_search_drives.borrow_mut() = drive_sig;
+        if self.last_search_drives != drive_items {
+            self.last_search_drives = drive_items.clone();
             self.ui
                 .set_search_drives(ModelRc::new(VecModel::from(drive_items)));
+        }
+    }
+
+    /// 每秒只刷指标；切入看板或改设置时才更新驱动器和排除项。
+    fn sync_search_stats(&mut self, with_drives: bool) {
+        if !self.state.settings_open {
+            return;
+        }
+        if with_drives {
+            self.search_drives.request(|| {
+                fs::list_drives().into_iter()
+                    .filter(|d| matches!(d.drive_type, fs::drives::DriveType::Fixed))
+                    .map(|d| {
+                        let ssd = is_ssd_drive(d.letter);
+                        (d, ssd)
+                    })
+                    .collect()
+            });
+            // 改开关立即用已有硬件快照重画，不能等下次设备探测才翻转。
+            self.push_search_drives();
+        }
+        self.push_search_metrics(true);
+        if !with_drives {
+            return;
         }
 
         // 排除列表：先是用户自定义的路径 / 通配符，后面是目录名（默认是系统 /
@@ -13744,10 +13919,8 @@ impl App {
             .chain(self.config.search_excluded_dir_names.iter())
             .map(|p| p.as_str().into())
             .collect();
-        let custom_sig: Vec<String> = custom.iter().map(|s| s.to_string()).collect();
-        let custom_changed = *self.last_search_custom.borrow() != custom_sig;
-        if custom_changed {
-            *self.last_search_custom.borrow_mut() = custom_sig;
+        if self.last_search_custom != custom {
+            self.last_search_custom = custom.clone();
             self.ui
                 .set_search_custom_exclusions(ModelRc::new(VecModel::from(custom)));
         }
@@ -14324,7 +14497,7 @@ impl App {
     }
 
     /// 同步设置页数据到 UI。
-    fn sync_settings(&self) {
+    fn sync_settings(&mut self) {
         use crate::state::SettingsSubpage;
         let current = self.state.settings_subpage;
 
@@ -14541,13 +14714,10 @@ impl App {
 
     /// 工具栏 ▦ 按钮：原生下拉菜单切换视图模式。
     fn open_view_picker(&mut self) {
-        // 视图切换不依赖选中项，菜单目标给个空白处兜底。
-        self.menu_anchor_path = None;
-        self.menu_scope = Some(MenuScope::Background);
         #[cfg(windows)]
         {
             let nodes = self.view_menu_nodes();
-            if !self.open_native_menu(crate::sys::menu::Target::AppOnly, nodes, Vec::new(), false) {
+            if !self.open_native_menu(crate::sys::menu::Target::AppOnly, nodes, false, None) {
                 logln!("[menu] 原生菜单不可用，视图下拉被忽略");
             }
         }
@@ -14615,6 +14785,8 @@ impl App {
         // 地址栏命令：输入 `cmd` 回车 = 在当前目录打开终端
         // （与右键菜单「在此处打开终端」同一条实现）。
         if is_address_bar_command(trimmed) {
+            // 命令不切换页面，但一样取代上一次尚未完成的导航。
+            self.path_probe = None;
             self.open_terminal_here();
             return;
         }
@@ -14631,34 +14803,62 @@ impl App {
         // 在界面线程上就是整窗未响应（和启动终端同一个坑）。
         // `\\host` 不是文件系统路径（GetFileAttributes 打不开），但能列出共享，
         // 所以不能拿 exists() 卡它 —— 这条规则同样在后台判断。
-        self.path_probe_seq += 1;
-        let seq = self.path_probe_seq;
         let label = trimmed.to_string();
-        let from = self.state.active().active().path.clone();
-        let tx = self.path_probe_tx.clone();
-        let probe_path = p.clone();
-        let spawned = std::thread::Builder::new()
+        self.start_path_probe(move || {
+            if crate::fs::dir::is_unc_server_root(&p) || p.exists() {
+                PathOutcome::Open(p)
+            } else {
+                PathOutcome::MissingPath(label)
+            }
+        });
+    }
+
+    fn start_path_probe(&mut self, work: impl FnOnce() -> PathOutcome + Send + 'static) {
+        // 开始前已经输入的搜索词先落地，只有后续编辑才应取消本次请求。
+        if self.pending_search.is_some() {
+            self.flush_pending_search();
+        }
+        let (tx, rx) = mpsc::channel();
+        self.path_probe = Some(PathProbe::new(&self.state, rx));
+        if let Err(e) = std::thread::Builder::new()
             .name("rove-path-probe".into())
             .spawn(move || {
-                let ok = probe_path.exists() || crate::fs::dir::is_unc_server_root(&probe_path);
-                let outcome = if ok { Ok(probe_path) } else { Err(()) };
-                // 接收端已销毁（退出中）时忽略即可。
-                let _ = tx.send(PathProbe {
-                    seq,
-                    label,
-                    from,
-                    outcome,
-                });
-            });
-        if spawned.is_err() {
-            // 极端情况：线程都建不起来。退回同步校验 —— 宁可慢一点，
-            // 也不能让回车彻底没反应。
-            logln!("!! 路径校验线程创建失败，退回同步校验");
-            if p.exists() || crate::fs::dir::is_unc_server_root(&p) {
-                self.navigate_active(Some(p));
-            } else {
-                self.set_status_job(self.trf("路径不存在：{}", &[trimmed.to_string()]));
+                let _ = tx.send(work());
+            })
+        {
+            self.path_probe = None;
+            self.set_status_job(self.trf("打开失败：{}", &[e.to_string()]));
+        }
+    }
+
+    fn poll_path_probe(&mut self) {
+        let Some(probe) = &self.path_probe else { return };
+        // 防抖期内新搜索词还没写进面板，不能等到导航时再结算它。
+        if self.pending_search.is_some() || !probe.still_here(&self.state) {
+            self.path_probe = None;
+            return;
+        }
+        let result = match probe.rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.path_probe = None;
+                logln!("!! 路径校验线程未返回结果");
+                return;
             }
+        };
+        self.path_probe = None;
+        match result {
+            PathOutcome::Open(path) => self.navigate_active(Some(path)),
+            PathOutcome::OpenFile(path) => self.open_file(&path),
+            PathOutcome::Reveal(target) => {
+                self.navigate_active_reveal(target.parent().map(Path::to_path_buf), Some(target));
+            }
+            PathOutcome::MissingPath(label) => self.set_status_job(self.trf("路径不存在：{}", &[label])),
+            PathOutcome::MissingTarget(target) => {
+                self.set_status_job(self.trf("目标已不存在：{}", &[target.display().to_string()]));
+            }
+            PathOutcome::Failed(e) => self.set_status_job(self.trf("打开失败：{}", &[e])),
         }
     }
 
@@ -15472,7 +15672,7 @@ impl App {
                 self.staging_tray_enabled(),
             ),
         ];
-        if !self.open_native_menu(crate::sys::menu::Target::AppOnly, nodes, Vec::new(), false) {
+        if !self.open_native_menu(crate::sys::menu::Target::AppOnly, nodes, false, None) {
             logln!("!! 侧栏显隐菜单弹不出来");
         }
     }
@@ -15534,7 +15734,7 @@ impl App {
             item(format!("netloc:edit:{}", entry.path), self.tr("编辑").as_str()),
             item(format!("netloc:unpin:{}", entry.path), self.tr("取消固定").as_str()),
         ];
-        self.open_native_menu(crate::sys::menu::Target::AppOnly, nodes, Vec::new(), false);
+        self.open_native_menu(crate::sys::menu::Target::AppOnly, nodes, false, None);
     }
 
     #[cfg(not(windows))]
@@ -15571,7 +15771,7 @@ impl App {
                 checked: false,
             }]
         };
-        self.open_native_menu(crate::sys::menu::Target::AppOnly, nodes, Vec::new(), false);
+        self.open_native_menu(crate::sys::menu::Target::AppOnly, nodes, false, None);
     }
 
     #[cfg(not(windows))]
@@ -15615,7 +15815,7 @@ impl App {
                 index + 1 < total,
             ),
         ];
-        self.open_native_menu(crate::sys::menu::Target::AppOnly, nodes, Vec::new(), false);
+        self.open_native_menu(crate::sys::menu::Target::AppOnly, nodes, false, None);
     }
 
     #[cfg(not(windows))]
@@ -16721,7 +16921,12 @@ impl App {
         // set-selection-offsets 用 UTF-8 字节偏移，rfind('.') 正是字节索引；
         // 开头点（.gitignore）和末尾点都不算扩展名，与 clamp_file_name 同口径。
         // 偏移必须按输入框里那一份文本算（显示形式可能多出选择符）。
-        let stem_end = if path.is_dir() {
+        // 只信已加载的条目快照，不在 UI 线程跟随目录链接查盘；新建文件/文件夹
+        // 尚未进列表时用扩展名作无阻塞的保守判断（两者的选择范围仍然一致）。
+        let is_dir = self
+            .loaded_is_dir(path)
+            .unwrap_or_else(|| path.extension().is_none());
+        let stem_end = if is_dir {
             -1
         } else {
             match shown.rfind('.') {
@@ -16835,7 +17040,6 @@ impl App {
         } else {
             self.shell_new_watch = None;
         }
-        self.menu_scope = Some(MenuScope::Background);
         self.deferred_bg_menu = Some(MenuScope::Background);
         // 行内右键挂起的那份也作废：两种菜单不可能同时算数。
         self.pending_row_menu = None;
@@ -16881,7 +17085,6 @@ impl App {
         }
         self.menu_anchor_path = Some(path);
         let target = MenuScope::Selection(self.state.active().active().selected_paths());
-        self.menu_scope = Some(target.clone());
         self.visible_cache = None;
         self.visible_cache_right = None;
         self.refresh_visible_rows();
@@ -16936,10 +17139,11 @@ impl App {
 
     /// 打开选中项。
     fn open_selection(&mut self) {
-        let paths = self.state.active().active().selected_paths();
-        if let Some(path) = paths.first() {
-            let path = path.clone();
-            self.open_path(&path);
+        let pane = self.state.active().active();
+        if let Some(index) = (0..pane.display.len()).find(|&i| {
+            pane.display_entry(i).is_some_and(|e| pane.selection.contains(&e.path))
+        }) {
+            self.activate_row(index);
         }
     }
 
@@ -17086,7 +17290,7 @@ impl App {
 
 impl App {
     /// 执行右键菜单动作。
-    fn run_menu_action(&mut self, id: &str) {
+    fn run_menu_action(&mut self, id: &str, request: &MenuRequest) {
         // 0. 侧栏网络位置的编辑/删除（不依赖文件选择）
         if let Some(rest) = id.strip_prefix("netloc:") {
             if let Some(path) = rest.strip_prefix("edit:") {
@@ -17164,12 +17368,10 @@ impl App {
         }
 
         // 2. 需要操作目标的常规文件动作
-        let Some(target) = self.menu_scope.clone() else {
+        let Some(target) = request.scope.clone() else {
             return;
         };
         // actions.toml 驱动的动作。
-        // 标准命令（打开 / 打开方式 / 重命名 / 删除 / 属性 / 发送到）由系统菜单提供，
-        // 不再有 `act:builtin.*` 的菜单分支；它们的实现函数仍在快捷键路径上使用。
         if let Some(action_id) = id.strip_prefix("act:") {
             match action_id {
                 "builtin.copy_path" => {
@@ -17201,51 +17403,11 @@ impl App {
                     }
                     return;
                 }
-                "builtin.open_shortcut_target" => {
-                    // 只对单个 .lnk 出现（菜单层已按扩展名 + 单选过滤）。
-                    // 解析要碰磁盘 + COM，网络盘上的快捷方式还能卡住，所以整个
-                    // 过程放到后台线程，结果回事件循环再导航。
-                    if let MenuScope::Selection(paths) = &target {
-                        if let Some(link) = paths.first().cloned() {
-                            spawn_detached(move || {
-                                // 存在性判断也得碰磁盘（目标可能在断开的网络盘上），
-                                // 和解析一起在后台做完，别在界面线程上 stat。
-                                let resolved = crate::sys::shell::shortcut_target(&link).map(|t| {
-                                    let exists = t.exists();
-                                    (t, exists)
-                                });
-                                let _ = slint::invoke_from_event_loop(move || {
-                                    let Some(app) = SESSION.with(|slot| slot.borrow().clone())
-                                    else {
-                                        return;
-                                    };
-                                    let mut app = app.borrow_mut();
-                                    let msg = match resolved {
-                                        Err(e) => Some(app.trf("打开失败：{}", &[e])),
-                                        Ok((target, exists)) => {
-                                            if !exists {
-                                                Some(app.trf(
-                                                    "这个快捷方式的目标已不存在：{}",
-                                                    &[target.display().to_string()],
-                                                ))
-                                            } else {
-                                                let dir =
-                                                    target.parent().map(std::path::Path::to_path_buf);
-                                                app.navigate_active_reveal(
-                                                    dir,
-                                                    Some(target.clone()),
-                                                );
-                                                None
-                                            }
-                                        }
-                                    };
-                                    if let Some(msg) = msg {
-                                        app.set_status_job(msg);
-                                    }
-                                });
-                            });
-                        }
-                    }
+                crate::ops::actions::OPEN_TARGET_ID => {
+                    let MenuScope::Selection(paths) = target else { return };
+                    let [link] = paths.as_slice() else { return };
+                    let link = link.clone();
+                    self.start_path_probe(move || PathOutcome::for_link(&link));
                     return;
                 }
                 "builtin.batch_rename" => {
@@ -17609,8 +17771,8 @@ impl App {
                 if let MenuScope::Selection(paths) = &target {
                     // 多选时优先定位「鼠标右键所在的那一行」，而不是选中集里
                     // 按显示顺序排第一的那个（否则定位到別的文件去了）。
-                    let chosen = self
-                        .menu_anchor_path
+                    let chosen = request
+                        .anchor
                         .clone()
                         .filter(|a| paths.contains(a))
                         .or_else(|| paths.first().cloned());
@@ -17645,8 +17807,8 @@ impl App {
             CMD_REVEAL_EXPLORER => {
                 if let MenuScope::Selection(paths) = &target {
                     // 同上：多选时优先右键对应文件。
-                    let chosen = self
-                        .menu_anchor_path
+                    let chosen = request
+                        .anchor
                         .clone()
                         .filter(|a| paths.contains(a))
                         .or_else(|| paths.first().cloned());
@@ -17677,49 +17839,16 @@ impl App {
         }
     }
 
-    /// 打开文件/目录。
-    fn open_path(&mut self, path: &Path) {
-        // 网络 / WSL 共享上的 stat 能卡十几秒，而这里跑在 UI 线程上：
-        // 一卡就整条消息循环停住（连托盘图标都会「未响应」）。
-        // 远端路径一律丢后台问，回来再投递；本地盘 stat 是微秒级，保持同步。
-        if crate::fs::dir::is_remote_path(path) {
-            let path = path.to_path_buf();
-            spawn_detached(move || {
-                let is_dir = std::fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false);
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(app) = SESSION.with(|slot| slot.borrow().clone()) else {
-                        return;
-                    };
-                    let mut app = app.borrow_mut();
-                    if is_dir {
-                        app.navigate_active(Some(path));
-                    } else {
-                        note_external_open();
-                        if let Err(e) = crate::sys::shell::shell_open(&path) {
-                            crate::logal!("!! open {:?} failed: {}", path, e);
-                            let msg = app.trf("打开失败：{}", &[e.to_string()]);
-                            app.set_status_job(msg);
-                        }
-                    }
-                });
-            });
-            return;
-        }
-        let is_dir = std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false);
-        if is_dir {
-            self.navigate_active(Some(path.to_path_buf()));
-        } else {
-            // 打开外部程序前后的失焦/获焦是正常流程，别让抖动看门狗报成异常。
-            note_external_open();
-            if let Err(e) = crate::sys::shell::shell_open(path) {
-                crate::logal!("!! open {:?} failed: {}", path, e);
-                self.set_status_job(self.trf("打开失败：{}", &[e.to_string()]));
-            }
+    fn open_file(&mut self, path: &Path) {
+        // 打开外部程序前后的失焦/获焦是正常流程，别让抖动看门狗报成异常。
+        note_external_open();
+        if let Err(e) = crate::sys::shell::shell_open(path) {
+            crate::logal!("!! open {:?} failed: {}", path, e);
+            self.set_status_job(self.trf("打开失败：{}", &[e.to_string()]));
         }
     }
 
-    /// 激活行（双击 / Enter）：普通路径按类型打开；
-    /// 回收站视图下还原到原位置。
+    /// 激活行（双击 / Enter）：按列表类型打开；回收站里只看属性。
     fn activate_row(&mut self, index: usize) {
         let Some(entry) = self.state.active().active().display_entry(index).cloned() else {
             return;
@@ -17733,7 +17862,20 @@ impl App {
             }
             return;
         }
-        self.open_path(&entry.path);
+        self.path_probe = None;
+        if entry.is_symlink != Some(false) {
+            // 目录链接可能断开或指向文件；跟随链接的类型核对必须在后台完成。
+            let path = entry.path;
+            self.start_path_probe(move || match std::fs::metadata(&path) {
+                Ok(m) if m.is_dir() => PathOutcome::Open(path),
+                Ok(_) => PathOutcome::OpenFile(path),
+                Err(e) => PathOutcome::Failed(e.to_string()),
+            });
+        } else if entry.is_dir {
+            self.navigate_active(Some(entry.path));
+        } else {
+            self.open_file(&entry.path);
+        }
     }
 
     /// 内部「回收站剪贴板」此刻还有效吗？
@@ -19313,7 +19455,6 @@ impl App {
                 // 要优先定位它，而不是选中集里按显示顺序排第一的那个。
                 self.menu_anchor_path = Some(path.clone());
                 let target = MenuScope::Selection(self.state.active().active().selected_paths());
-                self.menu_scope = Some(target.clone());
                 // 只有选中集真的变了才重建行模型：重建会把光标下这个 TouchArea
                 // 换掉，Slint 随即把本次手势判成 Cancel，抬手事件就等不到了 ——
                 // 大幅滚动后（行模型本来就整批变）最容易撞上，表现是「右键文件
@@ -19761,13 +19902,13 @@ impl App {
                     panes.get(1).and_then(|p| p.path.clone()),
                 ]
             };
-            let pane_rows: [Vec<(bool, PathBuf)>; 2] = {
+            let pane_rows = {
                 let panes = &self.state.active().panes;
-                let mut snap: [Vec<(bool, PathBuf)>; 2] = [Vec::new(), Vec::new()];
+                let mut snap = [Vec::new(), Vec::new()];
                 for (i, pane) in panes.iter().take(2).enumerate() {
                     let mut di = 0usize;
                     while let Some(e) = pane.display_entry(di) {
-                        snap[i].push((e.is_dir, e.path.clone()));
+                        snap[i].push((drop_kind(e), e.path.clone()));
                         di += 1;
                     }
                 }
@@ -19831,7 +19972,7 @@ impl App {
                 .pane_rows
                 .iter()
                 .flatten()
-                .filter(|(is_dir, p)| !*is_dir && crate::sys::shell::is_shortcut(p))
+                .filter(|(kind, p)| *kind == DropKind::File && crate::sys::shell::is_shortcut(p))
                 .map(|(_, p)| p.clone())
                 .filter(|p| lnk_needs_probe(p, &cached_links))
                 .take(200)
@@ -20209,10 +20350,14 @@ impl App {
                 .panes
                 .get(target_pane)
                 .and_then(|pane| pane.display_entry(target_row as usize))
-                .filter(|e| e.is_dir)
-                .map(|e| e.path.clone());
-            if let Some(dir) = hit_dir {
-                target_dir = dir;
+                .filter(|e| e.is_dir);
+            if let Some(entry) = hit_dir {
+                if drop_kind(entry) == DropKind::Blocked {
+                    // 不退回当前目录：那会把文件搬到用户未指定的位置。
+                    self.set_status_job(self.tr("请先进入目标文件夹"));
+                    return;
+                }
+                target_dir = entry.path.clone();
                 dropped_on_dir = true;
             }
         }
@@ -20773,6 +20918,7 @@ fn setup_timers(app: &Rc<RefCell<App>>) {
     if let Some(app) = SESSION.with(|slot| slot.borrow().clone()) {
         if let Ok(mut app) = app.try_borrow_mut() {
             app.run_pending_global_search();
+            app.poll_search_stats();
         }
     }
 
@@ -20970,23 +21116,7 @@ fn setup_timers(app: &Rc<RefCell<App>>) {
                         }
                     }
                 }
-                // 地址栏路径校验结果：只认最后一次回车，且用户中途没换过目录。
-                while let Ok(probe) = app.path_probe_rx.try_recv() {
-                    if probe.seq != app.path_probe_seq {
-                        continue;
-                    }
-                    let still_here =
-                        app.state.active().active().path.as_ref() == probe.from.as_ref();
-                    match probe.outcome {
-                        Ok(path) if still_here => app.navigate_active(Some(path)),
-                        // 用户已经在别的目录里翻文件了，别把他拽回来。
-                        Ok(_) => {}
-                        Err(()) => {
-                            let label = probe.label;
-                            app.set_status_job(app.trf("路径不存在：{}", &[label]));
-                        }
-                    }
-                }
+                app.poll_path_probe();
 
                 // 侧栏后台探测结果（盘符容量 / 回收站 / 网络位置）：应用到内存并重绘。
                 loop {
@@ -21165,10 +21295,6 @@ fn setup_timers(app: &Rc<RefCell<App>>) {
                             let (tab_id, tab_generation) = {
                                 let tab = app.state.active();
                                 for d in &dirs_to_rescan {
-                                    // 严禁重算推迟目录（如 C:\Windows、System Volume Information）
-                                    if is_expensive_system_dir(&d) {
-                                        continue;
-                                    }
                                     // 单目录重算冷却：距上次不足 2.5s 则跳过，避免密集轰炸磁盘
                                     if let Some(last) = app.last_rescan_times.get(d) {
                                         if last.elapsed()
@@ -21177,9 +21303,10 @@ fn setup_timers(app: &Rc<RefCell<App>>) {
                                             continue;
                                         }
                                     }
-                                    if let Some(entry) =
-                                        tab.active().entries.iter().find(|e| &e.path == d && e.is_dir)
-                                    {
+                                    // 与首次列举一致：系统目录、目录链接都不递归统计。
+                                    if let Some(entry) = tab.active().entries.iter().find(|e| {
+                                        &e.path == d && e.is_dir && !e.dir_size_deferred
+                                    }) {
                                         rescan_reqs.push((entry.path.clone(), entry.modified));
                                         dirsize_trace(format!(
                                             "watcher invalidate & rescan: {}",
@@ -21195,15 +21322,14 @@ fn setup_timers(app: &Rc<RefCell<App>>) {
                                 for (p, _) in &rescan_reqs {
                                     app.last_rescan_times.insert(p.clone(), now);
                                 }
-                                let new_stop = std::sync::Arc::new(
-                                    std::sync::atomic::AtomicBool::new(false),
-                                );
-                                app.dir_size_stop = Some(new_stop.clone());
+                                let pane = app.state.active().active_pane;
+                                let stop = app.dir_size_stop[pane].get_or_insert_default().clone();
                                 let _ = app.dir_size_tx.send(DirSizeRequest {
                                     tab_id,
+                                    pane,
                                     generation: tab_generation,
                                     dirs: rescan_reqs,
-                                    stop: new_stop,
+                                    stop,
                                 });
                             }
                         }
@@ -22134,7 +22260,6 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
                 path.display(),
                 app.state.active().active().selection.len()
             );
-            app.menu_scope = Some(target.clone());
             app.visible_cache = None;
             app.visible_cache_right = None;
             app.refresh_visible_rows();
@@ -23982,6 +24107,34 @@ fn reset_pointer_press(ui: &MainWindow) {
     }
 }
 
+/// 联接显示为目录，但其盘符、父子关系都不能代表实际目标，不能按字面路径
+/// 决定跨盘复制或同盘移动。高亮、拖拽卡片和松手时共用这一条规则。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropKind {
+    File,
+    Directory,
+    Blocked,
+}
+
+fn drop_kind(entry: &FileEntry) -> DropKind {
+    if !entry.is_dir {
+        DropKind::File
+    } else if entry.is_symlink == Some(false) {
+        DropKind::Directory
+    } else {
+        DropKind::Blocked
+    }
+}
+
+fn can_drop_on(entry: &FileEntry) -> bool {
+    match drop_kind(entry) {
+        DropKind::File => crate::sys::shell::is_launch_program(&entry.path)
+            || crate::sys::shell::is_shortcut(&entry.path),
+        DropKind::Directory => true,
+        DropKind::Blocked => false,
+    }
+}
+
 /// 一次「投递出去」的拖出请求：由 UI 线程填好，窗口过程里消费。
 ///
 /// 为什么要投递：`DoDragDrop` 只要是在 winit 的事件回调里调用，OLE 模态循环里
@@ -24004,7 +24157,7 @@ struct PendingDrag {
     crumb_count: usize,
     tab_start: usize,
     pane_dirs: [Option<PathBuf>; 2],
-    pane_rows: [Vec<(bool, PathBuf)>; 2],
+    pane_rows: [Vec<(DropKind, PathBuf)>; 2],
     /// 动词（复制 / 移动 / 删除）：卡片上单独上色。
     verb_copy: String,
     /// 拖到暂存盘上松手 = 收进暂存盘，卡片用这个动词。
@@ -24450,8 +24603,9 @@ fn run_pending_drag() {
                         target = None;
                     }
                 } else if pane < 2 {
-                    match pane_rows[pane].get(idx.max(0) as usize) {
-                        Some((true, path)) if idx >= 0 => {
+                    match pane_rows[pane].get(idx as usize) {
+                        Some((DropKind::Blocked, _)) => target = None,
+                        Some((DropKind::Directory, path)) => {
                             target = Some(path.clone());
                             if pane == 0 {
                                 hover_index = idx;
@@ -24460,9 +24614,8 @@ fn run_pending_drag() {
                             }
                         }
                         // 拖的就是这个程序本身：用它打开它自己没有意义，当成没有落点。
-                        Some((false, path))
-                            if idx >= 0
-                                && drag_srcs
+                        Some((DropKind::File, path))
+                            if drag_srcs
                                     .iter()
                                     .any(|src| crate::fs::dir::same_path_loose(src, path)) =>
                         {
@@ -24470,7 +24623,7 @@ fn run_pending_drag() {
                         }
                         // `.lnk` 指向**文件夹**：直接当文件夹落点（卡片写「移动到 xx」），
                         // 与 `process_external_drop` 第 1b / 3 步的判定保持一致。
-                        Some((false, path)) if idx >= 0 && lnk_target_folder(path).is_some() => {
+                        Some((DropKind::File, path)) if lnk_target_folder(path).is_some() => {
                             target = lnk_target_folder(path);
                             if pane == 0 {
                                 hover_index = idx;
@@ -24480,7 +24633,7 @@ fn run_pending_drag() {
                         }
                         // 回收站来源不认「用程序打开」：交出去的是 `$R` 存储路径，
                         // 目标程序拿到的根本不是原名文件。当作普通行 → 落到该目录。
-                        Some((false, path)) if idx >= 0 && !drag_from_recycle => {
+                        Some((DropKind::File, path)) if !drag_from_recycle => {
                             match launch_of(path) {
                                 Some(program) => {
                                     launch_row = Some(path.clone());
@@ -26086,18 +26239,25 @@ pub fn start_ui_watchdog() {
 /// 这里**不能**在刚拿到结果时就同步执行——它会从后台线程被调度过来，
 /// 只靠 SESSION 取 App，不存在借用冲突。
 #[cfg(windows)]
-pub(crate) fn handle_native_menu_action(action: crate::sys::menu::MenuAction) {
+fn handle_native_menu_action(request: &std::sync::Arc<MenuRequest>, action: crate::sys::menu::MenuAction) {
     use crate::sys::menu::MenuAction;
     let Some(app) = SESSION.with(|slot| slot.borrow().clone()) else {
         return;
     };
     let mut app = app.borrow_mut();
     crate::logv!("[menu] 动作 {:?}", action);
+    // Shell 已经自行执行的任务仍要成对收尾。其余动作不得跨请求、跨页面或跨选择执行。
+    if !matches!(action, MenuAction::ShellOpBegin | MenuAction::ShellOpEnd)
+        && !request.is_current(&app.latest_menu, &app.state)
+    {
+        crate::logv!("[menu] 忽略已过期的菜单结果");
+        return;
+    }
     match action {
-        MenuAction::App(key) => app.run_menu_action(&key),
+        MenuAction::App(key) => app.run_menu_action(&key, request),
         MenuAction::Rename => {
             // Shell 的「重命名」回到应用内的就地重命名（不弹系统小窗）。
-            if let Some(MenuScope::Selection(paths)) = app.menu_scope.clone() {
+            if let Some(MenuScope::Selection(paths)) = &request.scope {
                 if paths.len() == 1 {
                     let path = paths[0].clone();
                     app.begin_rename(&path);
@@ -26106,7 +26266,7 @@ pub(crate) fn handle_native_menu_action(action: crate::sys::menu::MenuAction) {
         }
         // Shell 的「打开 / 在新窗口中打开」：文件夹回应用内导航，
         // 不要跳去资源管理器。
-        MenuAction::Navigate(dir) => app.open_path(&dir),
+        MenuAction::Navigate(dir) => app.navigate_active(Some(dir)),
         MenuAction::ShellOpBegin => {
             // 与自带任务共用同一个闸门：Shell 的确认/进度框只对自己的线程模态，
             // 不拦住的话回车会穿透到 Rove（Shift+Delete 那个坑）。
@@ -26181,18 +26341,43 @@ pub(crate) fn clear_global_focus() {
 // 现在窗口、被吸附的对话框、几何、界面语言全部搬到进程级的 `JUMP` 里：
 // 会话有没有、主窗口开没开都不影响它，主窗口只负责它自己的东西。
 
+struct JumpRequest {
+    hwnd: usize,
+    generation: u64,
+    query: String,
+}
+
+impl JumpRequest {
+    fn search(&self) -> Vec<crate::search::jump::JumpHit> {
+        // 空词只看历史；有词时每次重取根目录，用户可能在原生对话框里换过位置。
+        #[cfg(windows)]
+        let root = if self.query.is_empty() {
+            None
+        } else {
+            crate::sys::dialog_jump::extract_current_folder(self.hwnd as _)
+        };
+        #[cfg(not(windows))]
+        let root: Option<PathBuf> = None;
+        logv!("[rove:dialog_jump] refresh q={:?} root={root:?}", self.query);
+        crate::search::jump::search(&self.query, root.as_deref())
+    }
+}
+
 /// 吸附窗常驻状态（进程级，不随会话销毁）。
 struct JumpState {
     window: DialogJumpWindow,
-    /// 被吸附的对话框 HWND + 当时目录（`None` 表示当前没有吸附目标）。
-    target: Option<(usize, Option<PathBuf>)>,
+    target: Option<usize>,
+    generation: u64,
+    query: String,
+    pending: bool,
+    workers: Vec<Receiver<(JumpRequest, Vec<crate::search::jump::JumpHit>)>>,
     /// 最近一次吸附几何 (x, y, w, placement)，供结果数 / 焦点变化时重新锚定。
     geom: Option<(i32, i32, i32, String)>,
     /// 界面语言快照：会话销毁后就没有 App 可以问了。
     language: String,
     /// 后台常驻时的索引空闲卸载定时器（见 `init_dialog_jump`）。
     /// 必须存在这里：`slint::Timer` 一析构就停，放局部变量等于从没启动。
-    unload_timer: slint::Timer,
+    _unload_timer: slint::Timer,
     /// 上一次吸附到的对话框 HWND（0 = 还没吸附过）。
     ///
     /// `target` 在收起时会被清掉，所以它答不了「这次和上次是不是同一个对话框」。
@@ -26203,16 +26388,63 @@ struct JumpState {
 
 thread_local! {
     static JUMP: RefCell<Option<JumpState>> = const { RefCell::new(None) };
+    // 主窗口关到托盘后仍能收结果。没有查询时不空转。
+    static JUMP_POLL: Timer = Timer::default();
 }
 
-/// 吸附窗输入框里是否有内容（有内容才值得等全盘索引那一轨）。
-///
-/// 注意这个判据**只管「要不要补刷」**，不能拿来决定「索引能不能放掉」：
-/// 吸附窗隐藏时输入框里的文字是刻意保留的（`hide_dialog_jump` 不清空），
-/// 用它当「正在使用索引」会让一句早就不用了的搜索词把索引钉在内存里，
-/// 托盘常驻时尤其明显。释放一律用 [`jump_searching`]。
-fn jump_query_active() -> bool {
-    with_jump(|state| !state.window.get_query().is_empty()).unwrap_or(false)
+impl JumpState {
+    fn new(window: DialogJumpWindow, language: &str, unload_timer: Timer) -> Self {
+        Self {
+            window,
+            target: None,
+            generation: 0,
+            query: String::new(),
+            pending: false,
+            workers: Vec::new(),
+            geom: None,
+            language: language.to_string(),
+            _unload_timer: unload_timer,
+            last_hwnd: 0,
+        }
+    }
+
+    fn set_target(&mut self, target: Option<usize>) {
+        self.target = target;
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = false;
+        self.query.clear();
+    }
+
+    /// 同一轮输入只派最后一个词。留一个并发位置给新词，免得慢共享挡住下一次
+    /// 搜索；同时限制总线程数，避免连打几十个字时把索引扫几十遍。
+    fn poll(&mut self) -> Option<(JumpRequest, Vec<crate::search::jump::JumpHit>)> {
+        let mut result = None;
+        self.workers.retain(|rx| match rx.try_recv() {
+            Ok((req, hits)) => {
+                if Some(req.hwnd) == self.target && req.generation == self.generation && req.query == self.query {
+                    result = Some((req, hits));
+                }
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => true,
+            Err(mpsc::TryRecvError::Disconnected) => false,
+        });
+        if self.pending && self.workers.len() < 2 {
+            self.pending = false;
+            let req = JumpRequest {
+                hwnd: self.target?,
+                generation: self.generation,
+                query: self.query.clone(),
+            };
+            let (tx, rx) = mpsc::channel();
+            self.workers.push(rx);
+            spawn_detached(move || {
+                let hits = req.search();
+                let _ = tx.send((req, hits));
+            });
+        }
+        result
+    }
 }
 
 /// 吸附窗**正显示着**且输入框里有内容：真的在用索引那一轨。
@@ -26221,10 +26453,8 @@ fn jump_query_active() -> bool {
 /// 销毁通知（对方进程直接退出、hook 被系统丢掉），那样 `target` 会一直留着，
 /// 索引就永远等不到卸载 —— 内存一直不还。窗口已经藏起来，就不该再算在用。
 fn jump_searching() -> bool {
-    with_jump(|state| {
-        !state.window.get_query().is_empty() && state.window.window().is_visible()
-    })
-    .unwrap_or(false)
+    with_jump(|state| state.window.clone_strong())
+        .is_some_and(|window| !window.get_query().is_empty() && window.window().is_visible())
 }
 
 /// 只读/可变访问吸附窗状态；未初始化（非 Windows 或初始化失败）时返回 None。
@@ -26239,7 +26469,9 @@ pub(crate) fn set_jump_language(language: &str) {
 
 /// 主题变了：吸附窗独立的 Theme 全局也要跟着换。
 fn set_jump_theme(theme: ThemeChoice) {
-    with_jump(|state| apply_theme_to(&state.window.global::<Theme>(), resolve_theme(theme)));
+    if let Some(window) = with_jump(|state| state.window.clone_strong()) {
+        apply_theme_to(&window.global::<Theme>(), resolve_theme(theme));
+    }
 }
 
 /// 主题变了：把**独立组件树**的窗口也刷一遍（主窗口之外还有吸附窗、批量重命名）。
@@ -26316,76 +26548,63 @@ fn spawn_history_prune() {
     });
 }
 
-/// 重算吸附窗候选列表，并按结果数重新锚定窗口位置。
-///
-/// 铁律：**持着 JUMP 借用时绝不回调进 Slint**。set_results / show / hide /
-/// invoke_clear_query 都可能同步派发 Slint 回调（例如 clear-query 立刻触发
-/// text-changed），那时再借 JUMP 就是 RefCell 二次借用 → 进程 abort。
-/// 所以先算出结果、释放借用，再动 UI。
-///
-/// 搜索根目录**每次都从对话框重新提取**：用户完全可能自己换过目录（点侧栏、
-/// 敲地址栏、退回上级），缓存旧根目录会让结果继续停在旧范围内。
+/// 输入回调只登记最新请求。换词马上摘掉旧模型，不能在结果回来前按回车跳错目录。
+/// set_results / show / hide / invoke_clear_query 都可能重入，必须先放掉 JUMP 借用。
 fn jump_refresh() {
-    let snapshot = with_jump(|state| {
-        #[cfg(windows)]
-        let root = state.target.as_ref().and_then(|(hwnd, _)| {
-            crate::sys::dialog_jump::extract_current_folder(*hwnd as _)
-        });
-        #[cfg(not(windows))]
-        let root: Option<PathBuf> = None;
-        // 吸附窗的「全盘文件夹」那一轨也吃这份索引。索引是按需加载的，
-        // 这里既然用户在搜，就顺手让它去读（幂等；读完 `on_index_ready`
-        // 会回来补刷一次结果）。
-        if !state.window.get_query().is_empty() {
-            crate::search::index::touch();
-            if !crate::search::index::has_data() {
-                logv!("[jump] 索引未加载，为吸附窗检索触发加载");
-            }
-            crate::search::index::warm_up_async();
-        }
-        let hits = if state.window.get_query().is_empty() {
-            let mut hits = crate::search::jump::search("", None);
-            with_current_dir_pin(&mut hits, &state.language);
-            Some(hits)
-        } else {
-            logv!(
-                "[rove:dialog_jump] refresh q={:?} root={:?}",
-                state.window.get_query(),
-                root
-            );
-            Some(crate::search::jump::search(
-                &state.window.get_query(),
-                root.as_deref(),
-            ))
-        };
-        hits.map(jump_results_model)
-    })
-    .flatten();
-    if let Some(model) = snapshot {
-        with_jump(|state| state.window.set_results(model));
+    let Some(window) = with_jump(|s| s.window.clone_strong()) else { return };
+    let query = window.get_query();
+    let Some(changed) = with_jump(|s| {
+        s.target?;
+        let changed = s.query != query.as_str();
+        s.query = query.to_string();
+        s.generation = s.generation.wrapping_add(1);
+        s.pending = true;
+        Some(changed)
+    }).flatten() else { return };
+    if !query.is_empty() {
+        crate::search::index::touch();
+        crate::search::index::warm_up_async();
     }
-    // bottom 吸附时窗口高度随结果数变化，需重新锚定底边：
-    // bottom 延迟一轮（等 Slint 完成 height 重算后原子锚定），top 立即执行。
+    if changed {
+        window.set_results(ModelRc::default());
+        window.set_selected_index(0);
+    }
+    JUMP_POLL.with(|timer| {
+        if !timer.running() {
+            timer.start(TimerMode::Repeated, Duration::from_millis(40), jump_poll);
+        }
+    });
+    // 聚焦、失焦及清空模型都会改变高度，不能等慢查询完成才锚定。
     #[cfg(windows)]
-    {
-        // 对话框可能在我们不知道的时候挪过 / 变过大小（用户拖过、失败跳转改过
-        // 地址栏）：每次都按**现在**的几何锚定；窗口已经没了才退回缓存的那份。
-        let geom = with_jump(|state| match state.target.as_ref() {
-            Some((hwnd, _)) => crate::sys::dialog_jump::dialog_geom(*hwnd as _),
-            None => None,
-        })
-        .flatten()
-        .or_else(|| with_jump(|state| state.geom.clone()).flatten());
-        if let Some((gx, gy, gw, gplacement)) = geom {
-            if gplacement == "bottom" {
-                reposition_bottom_next_tick(gx, gy, gw, gplacement);
-            } else {
-                with_jump(|state| {
-                    position_jump_window(&state.window, gx, gy, gw, &gplacement)
-                });
-            }
-        }
+    reanchor_jump(false);
+}
+
+fn jump_poll() {
+    // 焦点补查可能正好在鼠标按下一条候选时完成。不要在松手前拆掉该行，
+    // 否则 Slint 的 clicked 收不到这次点击。换词时仍由 jump_refresh 立即清空。
+    let Some(window) = with_jump(|s| s.window.clone_strong()) else { return };
+    if window.get_mouse_left_pressed() {
+        return;
     }
+    let Some((result, idle)) = with_jump(|s| {
+        let result = s.poll().map(|(req, hits)| (s.language.clone(), req, hits));
+        (result, !s.pending && s.workers.is_empty())
+    }) else { return };
+    if idle {
+        JUMP_POLL.with(Timer::stop);
+    }
+    let Some((language, req, mut hits)) = result else { return };
+    if window.get_query().as_str() != req.query {
+        return;
+    }
+    if req.query.is_empty() {
+        with_current_dir_pin(&mut hits, &language);
+    }
+    let last = hits.len().saturating_sub(1) as i32;
+    window.set_selected_index(window.get_selected_index().clamp(0, last));
+    window.set_results(jump_results_model(hits));
+    #[cfg(windows)]
+    reanchor_jump(false);
 }
 
 /// 建好吸附窗并接线。进程内只做一次（见 `run()`），与主窗口生命周期无关。
@@ -26394,36 +26613,19 @@ pub(crate) fn init_dialog_jump(language: &str, theme: ThemeChoice) {
     // 吸附窗是独立的组件树，主题全局要单独下发一次（否则深色下它是白的）。
     apply_theme_to(&window.global::<Theme>(), resolve_theme(theme));
     window.set_mouse_left_pressed(false);
-    JUMP.with(|slot| {
-        *slot.borrow_mut() = Some(JumpState {
-            window: window.clone_strong(),
-            target: None,
-            geom: None,
-            language: language.to_string(),
-            unload_timer: slint::Timer::default(),
-            last_hwnd: 0,
-        });
+    // 后台常驻时没有主窗口的空闲轮询，吸附窗自己看着点。
+    let unload_timer = Timer::default();
+    unload_timer.start(TimerMode::Repeated, Duration::from_secs(60), || {
+        if SESSION.with(|slot| slot.borrow().is_some()) || jump_searching() {
+            return;
+        }
+        let idle = crate::search::index::idle_for();
+        if idle.is_some_and(|d| d >= Duration::from_secs(INDEX_UNLOAD_IDLE_MINS * 60)) {
+            crate::search::index::unload();
+        }
     });
-
-    // 后台常驻（没有主窗口）时没人跑空闲卸载：吸附窗自己看着点。
-    // 主窗口在的时候由 `App::maybe_unload_index` 负责，这里直接让路。
-    // 两条路共用同一个「上一次真正搜索」的时间戳：**5 分钟没搜就卸载**。
-    with_jump(|state| {
-        state
-            .unload_timer
-            .start(slint::TimerMode::Repeated, Duration::from_secs(60), || {
-                if SESSION.with(|slot| slot.borrow().is_some()) || jump_searching() {
-                    return;
-                }
-                if crate::search::index::is_building() {
-                    return;
-                }
-                let idle = crate::search::index::idle_for();
-                if idle.is_some_and(|d| d >= Duration::from_secs(INDEX_UNLOAD_IDLE_MINS * 60)) {
-                    crate::search::index::unload();
-                }
-            });
-    });
+    let state = JumpState::new(window.clone_strong(), language, unload_timer);
+    JUMP.with(|slot| *slot.borrow_mut() = Some(state));
 
     // 输入变化（含程序化清空）：重算候选。
     window.on_text_changed(move |_query| jump_refresh());
@@ -26442,15 +26644,15 @@ pub(crate) fn init_dialog_jump(language: &str, theme: ThemeChoice) {
     window.on_focus_changed(|| {
         // 展开/收起只取决于输入框焦点，而吸附窗本身不抢焦点：这条日志是
         // 「点了没展开 / 没点就展开了」唯一能看到的东西。
-        let focused = with_jump(|state| state.window.get_input_focused()).unwrap_or(false);
+        let focused = with_jump(|s| s.window.clone_strong()).is_some_and(|w| w.get_input_focused());
         logv!("[rove:dialog_jump] 输入框焦点={}", focused);
         slint::Timer::single_shot(std::time::Duration::from_millis(0), jump_refresh);
     });
 
     // 选中一条：把路径写进原生对话框并确认（不依赖会话）。
     window.on_item_activated(|path| {
-        let target = with_jump(|state| state.target.clone()).flatten();
-        let Some((hwnd, _)) = target else {
+        let target = with_jump(|s| Some((s.target?, s.window.clone_strong(), s.query.clone()))).flatten();
+        let Some((hwnd, window, query)) = target else {
             logln!(
                 "!! [rove:dialog_jump] 点选被忽略：当前没有吸附目标（{}），先隐藏吸附窗",
                 path
@@ -26458,6 +26660,10 @@ pub(crate) fn init_dialog_jump(language: &str, theme: ThemeChoice) {
             hide_dialog_jump();
             return;
         };
+        // 鼠标按下和松开之间可能换了词或目标；不接受旧行发来的激活。
+        if window.get_query().as_str() != query || !window.get_results().iter().any(|row| row.path == path) {
+            return;
+        }
         // 对话框可能已经关掉 / 被重建（跳转后 DirectUI 会重建，旧句柄作废）。
         // 继续往失效句柄写字符串只会静默失败，用户会觉得「点了没反应」。
         #[cfg(windows)]
@@ -26499,8 +26705,7 @@ pub(crate) fn init_dialog_jump(language: &str, theme: ThemeChoice) {
             }
         }
         // 清空输入必须放在释放借用之后：它会同步触发 text-changed。
-        with_jump(|state| state.window.clone_strong())
-            .map(|window| window.invoke_clear_query());
+        window.invoke_clear_query();
     });
 
     // 吸附窗是独立 Window，主窗口的 winit 钩子收不到它的鼠标事件；单独挂一个，
@@ -26619,22 +26824,21 @@ fn jump_window_hwnd(window: &slint::Window) -> Option<windows_sys::Win32::Founda
     None
 }
 
-/// 在下一轮事件循环里对 bottom 吸附窗做原子重定位。
-///
-/// 必须延后一轮：设置 `results` 后 `content-height` 尚未重新计算，立即读到的还是旧高度，
-/// 会导致底边锚定算错。延后到下一轮 Slint 已完成 height 重算，再调 `SetWindowPos` 原子锚定。
-/// 闭包只捕获 `i32/String`（均可 Send），运行时从事件循环线程经 `SESSION` 取 App，
-/// 避免携带 `Weak<RefCell<App>>`（非 Send）跨线程。
+/// bottom 要等 Slint 按 results 重算高度再原子定位。下一拍重新取目标和几何，
+/// 不能把旧坐标带到另一个对话框，或覆盖这期间的移动。
 #[cfg(windows)]
-fn reposition_bottom_next_tick(x: i32, y: i32, w: i32, placement: String) {
-    let _ = slint::invoke_from_event_loop(move || {
-        with_jump(|state| {
-            #[cfg(windows)]
-            position_jump_window(&state.window, x, y, w, &placement);
-            #[cfg(not(windows))]
-            let _ = (x, y, w, &placement);
-        });
-    });
+fn reanchor_jump(deferred: bool) {
+    let Some((hwnd, window, fallback)) = with_jump(|s| {
+        Some((s.target?, s.window.clone_strong(), s.geom.clone()))
+    }).flatten() else { return };
+    let Some((x, y, w, placement)) = crate::sys::dialog_jump::dialog_geom(hwnd as _).or(fallback) else {
+        return;
+    };
+    if placement == "bottom" && !deferred {
+        Timer::single_shot(Duration::ZERO, || reanchor_jump(true));
+    } else {
+        position_jump_window(&window, x, y, w, &placement);
+    }
 }
 
 /// 呼出文件对话框跳转吸附窗，并贴合到对话框边缘。
@@ -26643,7 +26847,6 @@ fn reposition_bottom_next_tick(x: i32, y: i32, w: i32, placement: String) {
 #[cfg(windows)]
 pub(crate) fn show_dialog_jump(
     hwnd: usize,
-    current_dir: Option<PathBuf>,
     x: i32,
     y: i32,
     w: i32,
@@ -26657,7 +26860,7 @@ pub(crate) fn show_dialog_jump(
         // 都会发生的事，那时候清空会把用户打了一半的字抹掉（11 月踩过的坑）。
         let switched = state.last_hwnd != hwnd;
         state.last_hwnd = hwnd;
-        state.target = Some((hwnd, current_dir.clone()));
+        state.set_target(Some(hwnd));
         state.geom = Some((x, y, w, placement.clone()));
         (state.window.clone_strong(), switched)
     }) else {
@@ -26666,17 +26869,19 @@ pub(crate) fn show_dialog_jump(
 
     // 1. 先 show() 让底层 HWND 创建完毕，否则首次呼出时
     //    jump_window_hwnd 拿不到句柄，SetWindowPos 定位会静默失效
+    window.set_results(ModelRc::default());
+    window.set_selected_index(0);
     let _ = window.show();
 
     // level 1：每次弹出都留一条现场（含被吸附窗口的几何），误吸附 / 位置偏移
     // 这类偶发问题只能靠它定位。
     logln!(
-        "[rove:dialog_jump] show dialog={:#x} rect=({},{} w={}) placement={} dir={:?}",
-        hwnd, x, y, w, placement, current_dir
+        "[rove:dialog_jump] show dialog={:#x} rect=({},{} w={}) placement={}",
+        hwnd, x, y, w, placement
     );
 
     // 2. 再定位（此时必然能取到有效 HWND，底边锚定一次到位）
-    with_jump(|state| position_jump_window(&state.window, x, y, w, &placement));
+    position_jump_window(&window, x, y, w, &placement);
 
     // 换了一个对话框才清空输入框（清空会同步派发 text-changed，必须放在
     // 释放 JUMP 借用之后）。
@@ -26704,11 +26909,16 @@ pub(crate) fn show_dialog_jump(
 }
 
 /// 对话框移动时实时跟随更新吸附窗位置与吸附方向。
-#[cfg(windows)]pub(crate) fn update_dialog_jump_position(x: i32, y: i32, w: i32, placement: String) {
-    with_jump(|state| {
+#[cfg(windows)]
+pub(crate) fn update_dialog_jump_position(x: i32, y: i32, w: i32, placement: String) {
+    let window = with_jump(|state| {
+        state.target?;
         state.geom = Some((x, y, w, placement.clone()));
-        position_jump_window(&state.window, x, y, w, &placement);
-    });
+        Some(state.window.clone_strong())
+    }).flatten();
+    if let Some(window) = window {
+        position_jump_window(&window, x, y, w, &placement);
+    }
 }
 
 /// 对话框失焦 / 销毁时自动隐藏吸附窗。
@@ -26722,18 +26932,191 @@ pub(crate) fn hide_dialog_jump() {
         logln!("[rove:dialog_jump] hide（本次是真的在隐藏）");
     }
     let window = with_jump(|state| {
-        state.target = None;
+        state.set_target(None);
         state.geom = None;
         state.window.clone_strong()
     });
     if let Some(window) = window {
         // 先收结果再隐藏：留着焦点的话，下次吸附会「自带」展开历史列表。
+        window.set_mouse_left_pressed(false);
         window.invoke_collapse();
+        window.set_results(ModelRc::default());
         let _ = window.window().hide();
         // 不再 clear_query：防止切换输入法/失焦时清空用户输入。
         // 只有用户真正跳转或主动关闭时才清空。
     }
     crate::sys::dialog_jump::register_jump_window(0);
+}
+
+#[cfg(test)]
+mod search_ui_tests {
+    use super::*;
+    use slint::platform::{self, software_renderer::{MinimalSoftwareWindow, RepaintBufferType}};
+
+    struct Headless;
+
+    impl platform::Platform for Headless {
+        fn create_window_adapter(&self) -> Result<Rc<dyn platform::WindowAdapter>, slint::PlatformError> {
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        }
+    }
+
+    fn until(mut done: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(5), "等待后台结果超时");
+            std::thread::sleep(Duration::from_millis(5));
+            platform::update_timers_and_animations();
+        }
+    }
+
+    fn headless_app() -> App {
+        platform::set_platform(Box::new(Headless)).unwrap();
+        let (watch_tx, watch_rx) = mpsc::channel();
+        App::new(
+            MainWindow::new().unwrap(), Config::default(), JobManager::new(),
+            mpsc::channel().0, mpsc::channel().1, mpsc::channel().0, mpsc::channel().1,
+            mpsc::channel().0, mpsc::channel().0, mpsc::channel().1, watch_tx, watch_rx,
+        )
+    }
+
+    #[test]
+    fn dashboard_reads_off_thread_and_applies_current_settings() {
+        crate::search::isolated_test(|dir| {
+            use crate::search::{index, index_builder::Builder, pinyin_fields};
+            let mut app = headless_app();
+            app.state.open_settings(crate::state::SettingsSubpage::SearchAndIndex, true);
+            let cache = index::cache_path();
+            std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+            let mut builder = Builder::create_at(cache).unwrap();
+            builder.push(index::REC_ROOT, r"C:\Seed", &pinyin_fields("Seed"), true, b'C');
+            builder.finish().unwrap();
+
+            // 慢盘符结果晚于设置变化。测试只注入设备数据，缓存头仍走真实后台读盘。
+            let (drive_tx, drive_rx) = mpsc::channel();
+            app.search_drives.pending = Some(drive_rx);
+            let (ready, locked) = mpsc::channel();
+            let (release, gate) = mpsc::channel();
+            let blocker = std::thread::spawn(move || {
+                let _guard = index::hold_cache_paths();
+                ready.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+            locked.recv().unwrap();
+            let start = Instant::now();
+            app.sync_search_stats(false);
+            app.sync_search_stats(true);
+            app.log_memory_snapshot();
+            eprintln!("dashboard false + true + log (verbose={}) under cache lock: {:?}", log_enabled(2), start.elapsed());
+            assert!(app.search_cache.pending.is_some());
+            assert!(app.search_cache.value.is_none());
+            assert_eq!(app.mem_log.pending.is_some(), log_enabled(2));
+            release.send(()).unwrap();
+            blocker.join().unwrap();
+            until(|| {
+                app.poll_search_stats();
+                app.mem_log.poll();
+                app.search_cache.pending.is_none() && app.mem_log.pending.is_none()
+            });
+            assert!(index::try_shared().is_none(), "看板不应为显示统计加载索引");
+            assert!(app.ui.get_search_released());
+            assert_eq!(app.ui.get_search_items_count().as_str(), "1");
+
+            app.config.language = "en".into();
+            app.config.search_excluded_drives = vec!["c".into()];
+            app.sync_search_stats(true);
+            let drive = DriveInfo {
+                drive_type: fs::drives::DriveType::Fixed, letter: 'C', label: "Test".into(),
+                total_bytes: 4096, free_bytes: 100,
+            };
+            drive_tx.send(vec![(drive, true)]).unwrap();
+            app.poll_search_stats();
+            let row = app.ui.get_search_drives().row_data(0).unwrap();
+            assert!(!row.indexed && row.is_ssd && row.total_space.starts_with("Total "));
+            assert!(app.ui.get_search_no_drives());
+            assert_eq!(app.ui.get_search_items_count().as_str(), "0");
+            assert!(!app.ui.get_search_ready() && !app.ui.get_search_released());
+
+            // 旧文件头已在途；索引就绪后只认内存里的新数字。
+            app.config.search_excluded_drives.clear();
+            app.push_search_drives();
+            index::load_test_dirs(dir, &["Alpha", "Beta"]);
+            app.sync_search_stats(false);
+            app.poll_search_stats();
+            assert!(app.ui.get_search_ready() && !app.ui.get_search_no_drives());
+            assert_eq!(app.ui.get_search_items_count().as_str(), "2");
+            assert!(app.search_cache.pending.is_none());
+        });
+    }
+
+    #[test]
+    fn jump_drops_late_results_without_a_main_window() {
+        crate::search::isolated_test(|dir| {
+            platform::set_platform(Box::new(Headless)).unwrap();
+            crate::search::index::load_test_dirs(dir, &["Alpha", "Beta"]);
+            crate::search::jump::record_history(&dir.join("Recent"));
+            let window = DialogJumpWindow::new().unwrap();
+            let mut state = JumpState::new(window.clone_strong(), "zh", Timer::default());
+            state.set_target(Some(0)); // 空 HWND：不访问任何真实对话框。
+            JUMP.with(|s| *s.borrow_mut() = Some(state));
+            let input = |q: &str| {
+                window.set_query(q.into());
+                jump_refresh();
+            };
+            let first = || window.get_results().row_data(0).map(|row| row.name.to_string());
+            let idle = || !JUMP_POLL.with(Timer::running);
+            input("beta");
+            until(idle);
+            assert_eq!(first().as_deref(), Some("Beta"));
+            // 同词补查不拆掉按下的候选，抬起后仍应继续刷新。
+            window.set_mouse_left_pressed(true);
+            jump_refresh();
+            jump_poll();
+            assert!(with_jump(|s| s.pending).unwrap());
+            assert_eq!(first().as_deref(), Some("Beta"));
+            window.set_mouse_left_pressed(false);
+            until(idle);
+
+            // 旧词等索引锁。新词（空词历史）必须能先回来，且输入回调不等锁。
+            let index = crate::search::index::shared();
+            let (ready, locked) = mpsc::channel();
+            let (release, gate) = mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                let _guard = index.write().unwrap();
+                ready.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+            locked.recv().unwrap();
+            let start = Instant::now();
+            input("a");
+            input("al");
+            input("alpha");
+            eprintln!("three jump_refresh calls under write lock: {:?}", start.elapsed());
+            assert!(first().is_none(), "换词后上一行不可激活");
+            until(|| with_jump(|s| !s.pending && s.workers.len() == 1).unwrap());
+            input("");
+            until(|| first().as_deref() == Some("Recent"));
+            assert!(window.get_results().row_data(0).unwrap().is_history);
+            release.send(()).unwrap();
+            writer.join().unwrap();
+            until(idle);
+            assert_eq!(first().as_deref(), Some("Recent"));
+
+            // 结果已派工但还没回填时隐藏。迟到结果和焦点补刷都不能重开旧列表。
+            input("alpha");
+            jump_poll();
+            hide_dialog_jump();
+            jump_refresh();
+            until(idle);
+            assert!(first().is_none());
+            assert_eq!(window.get_query().as_str(), "alpha");
+            with_jump(|s| s.set_target(Some(0)));
+            jump_refresh();
+            until(idle);
+            assert_eq!(first().as_deref(), Some("Alpha"));
+            JUMP.with(|s| s.take());
+        });
+    }
 }
 
 /// 视图记忆的写盘防抖：连点排序/切视图时不要把 views.json 写上百遍。
@@ -28086,16 +28469,8 @@ fn create_session(
         // 恢复出来的路径可能早就不在了（上次会话里被删 / 改名 / 盘没插）：
         // 后台核对一遍，不存在的那一栏回退到「此电脑」并在状态栏说明。
         app.queue_restore_path_check();
-        // 启动即预热全盘索引：懒加载会让首次搜索撞上冷启动（等待扫描），
-        // 且状态栏空等。shared() 是幂等的（OnceLock），常驻进程重复调用无副作用。
-        //
-        // 位置很关键：它要读十几万条缓存（实测约 300ms），而上面那次
-        // `sync_file_list` 已经把窗格登记给 Shell 了。冷启动时「打开文件所在
-        // 位置」的选中请求就在等这一步，绝不能让它挡在登记之前。
-        // 索引改为**按需加载**：启动不再把几十万条读进内存。
-        // 用不上全盘搜索的人（多数人）不必替它付几十上百兆；第一次搜索或打开
-        // 「搜索与索引」设置页时才在后台读缓存（见 `index::warm_up_async`）。
-        logln!("[boot] index lazy (loads on first global search / index settings page)");
+        // 看板只查文件头，不预热映射。真正搜索时才按需加载。
+        logln!("[boot] index lazy (loads on first global search / dialog jump search)");
         // 启动时窗口还没显示，标签条其实一个像素都没布局（视口宽度为 0），
         // 恢复出来的「当前标签」可能落在可视区外，用户看不到自己在哪一页。
         // 这里只丢一个目标下标，TabBar 内部会等布局落定后补滚
@@ -28120,8 +28495,7 @@ fn create_session(
     }
 
     // `--background`（登录自启动）：只把会话建起来，不显示窗口。
-    // 托盘、文件对话框吸附、全盘索引预热都依赖 SESSION 存在，所以会话照建，
-    // 只是省掉 show() —— 窗口留到用户点托盘 / 双击文件夹 / 再次启动 Rove 时再出现。
+    // 这里省掉 show() —— 窗口留到用户点托盘 / 双击文件夹 / 再次启动 Rove 时再出现。
     // 注意：HWND 登记与无边框拖拽钩子装在 on_winit_window_event 的 RedrawRequested
     // 里，首次 show() 时会补做，所以这里跳过的不是「只做一次」的初始化。
     if START_HIDDEN.with(|flag| flag.replace(false)) {

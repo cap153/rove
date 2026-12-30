@@ -9,10 +9,11 @@
 //! 大盘后面的盘、后面的大片子树压根进不了索引，而界面上一个字都不提示。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::pinyin_fields;
+use crate::fs::entry::is_dir_entry;
 
 /// 内存里的一条索引记录（**测试与兜底**用；正常构建直接流式写盘，不经过它）。
 ///
@@ -134,6 +135,8 @@ pub struct GlobalIndex {
     /// 已映射的只读索引，**一块盘一份**：谁先扫完谁先能用，扫完一块盘就换
     /// 一块盘，不必等整轮扫描结束（大盘上那是几分钟）。
     views: Vec<DriveView>,
+    /// 本轮允许的盘符。旧版合并缓存、待机日志和上一轮迟到的监视事件也要遵守。
+    drive_scope: Option<Vec<u8>>,
     /// 本次运行期间的变更（新建 / 改名 / 删除），不落盘。
     ///
     /// Rove 关着的时候改了什么，监视看不到；那种情况由「索引过期就重扫」兜住
@@ -151,18 +154,17 @@ pub struct GlobalIndex {
 #[derive(Default)]
 struct Delta {
     added: Vec<IndexEntry>,
-    /// 已不存在的路径，键是小写全路径（命中时跳过），值保留原始大小写和
-    /// 「是不是目录」—— 落盘要用原样路径（小写键写下去，读回来连显示路径都会
-    /// 变成小写），是不是目录决定要不要按前缀把子孙一起剔掉。
+    /// 只读基表已失效的路径（也可能已同名重建）。保留原大小写和目录标志供落盘。
+    /// 监视删除事件没有类型，查基表时按路径分段核对所有祖先，不依赖目录标志。
     removed: std::collections::HashMap<String, (PathBuf, bool)>,
     /// `added` 里已有的键集合：批量新建（解压一个包）时逐条 `retain` 是 O(n²)，
     /// 这里先问一句「在不在」，绝大多数情况一次哈希就跳过。
     added_keys: std::collections::HashSet<String>,
-    /// 整个目录被删掉（含子目录）：键是「目录\」形式的小写前缀，命中时按前缀剔。
-    ///
-    /// 关着 Rove 时删掉一个装了上万文件的大目录，日志里只有目录自己那一两条记录，
-    /// 子孙不会各来一条 —— 不按前缀剔，那些路径会一直留在结果里，点了才报「找不到」。
-    removed_prefixes: Vec<String>,
+}
+
+/// `key` 已经规范化；只在分隔符处切片，避免把 `foo2` 当成 `foo` 的子项。
+fn ancestor_keys(key: &str) -> impl Iterator<Item = &str> {
+    key.match_indices('\\').map(move |(i, _)| &key[..i])
 }
 
 impl Delta {
@@ -176,7 +178,6 @@ impl Delta {
         self.added.clear();
         self.removed.clear();
         self.added_keys.clear();
-        self.removed_prefixes.clear();
     }
 }
 
@@ -192,6 +193,16 @@ struct DriveView {
 }
 
 impl GlobalIndex {
+    fn set_scope(&mut self, roots: &[PathBuf]) {
+        let vols: Vec<_> = roots.iter().map(|r| drive_letter_of(r)).collect();
+        let before = self.views.len();
+        self.views.retain(|d| d.vol == 0 || vols.contains(&d.vol));
+        if self.views.len() != before {
+            self.refresh_meta();
+        }
+        self.drive_scope = Some(vols);
+    }
+
     /// 条目数（映射优先，其次构建期条目）。
     pub fn len(&self) -> usize {
         let mapped = if self.views.is_empty() {
@@ -230,6 +241,9 @@ impl GlobalIndex {
             let v = &dv.view;
             for i in 0..v.count {
                 let r = v.rec(i);
+                if dv.vol == 0 && self.drive_scope.as_ref().is_some_and(|vols| !vols.contains(&r[18])) {
+                    continue;
+                }
                 f(Row {
                     view: vi as u32,
                     id: i,
@@ -252,7 +266,7 @@ impl GlobalIndex {
                 vol: drive_letter_of(&e.path),
             });
         }
-        if !self.views.is_empty() || !self.delta.added.is_empty() {
+        if !self.views.is_empty() {
             return;
         }
         for (i, e) in self.entries.iter().enumerate() {
@@ -383,31 +397,21 @@ impl GlobalIndex {
                 scored.push((row.view, row.id, score));
             }
         });
-        scored.sort_by(|a, b| b.2.cmp(&a.2));
-        // 删掉的条目还留在映射区里（那份文件是只读的）：命中之后按路径剔掉。
-        // 只在真的发生过删除时才做这一步，平时一次字符串比较都不多花。
-        if !self.delta.removed.is_empty() || !self.delta.removed_prefixes.is_empty() {
+        // 只读映射中可能还有同名旧条目。以增量为准，不能按得分去重：
+        // 同名目录换成了文件时，旧目录分更高，甚至可能是「只看目录」的唯一命中。
+        if !self.delta.added_keys.is_empty() || !self.delta.removed.is_empty() {
             scored.retain(|(view, id, _)| {
-                let key = norm_key(&self.path_of(*view, *id));
-                if self.delta.removed.contains_key(&key) {
-                    return false;
+                if *view == VIEW_DELTA {
+                    return true;
                 }
-                // 整目录删除：子孙一并剔掉（最多几十条前缀，逐条 starts_with 够快）。
-                !self
-                    .delta
-                    .removed_prefixes
-                    .iter()
-                    .any(|p| key.starts_with(p.as_str()))
+                let key = norm_key(&self.path_of(*view, *id));
+                !self.delta.added_keys.contains(&key)
+                    && !self.delta.removed.contains_key(&key)
+                    && (self.delta.removed.is_empty()
+                        || !ancestor_keys(&key).any(|p| self.delta.removed.contains_key(p)))
             });
         }
-        // 同一条路径只留一行。基础索引里可能还留着它的旧行 —— 典型场景：这个
-        // 文件被删掉（记进删除标记）又原样建回来（记进新增），基础索引里那一行
-        // 从来没被摘掉，于是同一个路径出现两次。
-        if !self.delta.added.is_empty() {
-            let mut seen: std::collections::HashSet<String> =
-                std::collections::HashSet::with_capacity(scored.len());
-            scored.retain(|(view, id, _)| seen.insert(norm_key(&self.path_of(*view, *id))));
-        }
+        scored.sort_by(|a, b| b.2.cmp(&a.2));
         let total = scored.len();
         scored.truncate(limit);
         let hits = scored
@@ -477,13 +481,8 @@ pub(crate) const CACHE_VERSION: u32 = 4;
 static INDEX: std::sync::OnceLock<SharedIndex> = std::sync::OnceLock::new();
 /// 索引里是否已经有可用数据（加载完成 / 构建完成 / 明确是空范围）。
 ///
-/// 与 `ready` 的区别：`ready` 表示「构建完了、结果可信」，卸载后也会置假；
-/// 这个标记专门用来回答「要不要为一次搜索去读盘」，卸载与空范围两种情况
-/// 都不会误判成「需要重新加载」。
+/// 卸载线程在落盘前就撤掉标记，后来的查询会排在 INDEX_WORK 后面重新加载。
 static LOADED: AtomicBool = AtomicBool::new(false);
-/// 是否有构建线程在跑（用于区分「构建中，直接查部分结果」和「没加载，去读盘」）。
-static BUILDING: AtomicBool = AtomicBool::new(false);
-
 /// 本轮重建的附带说明，供界面在完成时补一句（目前只有「提权被拒」一种）。
 ///
 /// 构建线程不能直接碰界面，所以只在这里留一个标记，由界面在建库结束那一拍
@@ -499,11 +498,14 @@ pub fn take_build_note() -> u8 {
     BUILD_NOTE.swap(NOTE_NONE, Ordering::Relaxed)
 }
 
-/// 构建线程退出时清标记。
-struct ClearBuilding;
+/// 只允许当前轮次清掉构建标记。线程未能启动时，闭包被丢弃也会走这里。
+struct ClearBuilding(Arc<AtomicBool>);
 impl Drop for ClearBuilding {
     fn drop(&mut self) {
-        BUILDING.store(false, Ordering::Relaxed);
+        let mut cur = CURRENT_STOP.lock().unwrap_or_else(|e| e.into_inner());
+        if cur.as_ref().is_some_and(|stop| Arc::ptr_eq(stop, &self.0)) {
+            *cur = None;
+        }
     }
 }
 
@@ -517,19 +519,9 @@ static LOADING: AtomicBool = AtomicBool::new(false);
 
 /// 是否有构建线程正在跑。
 pub fn is_building() -> bool {
-    BUILDING.load(Ordering::Relaxed)
+    CURRENT_STOP.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
-/// 构建轮次：新轮次启动会令旧轮次在下次检查时自行退出并丢弃结果。
-static BUILD_EPOCH: AtomicU64 = AtomicU64::new(0);
-
-/// `rebuild()` 正在里面：`shared()` 的首次初始化不要再顺手拉起一轮构建。
-///
-/// 不加这个守卫就会**同时起两轮**：`rebuild()` 先调 `shared()`（缓存过期时它
-/// 自己会 spawn 一轮），紧接着自己又 spawn 一轮。两轮都会去要一次管理员权限，
-/// 后一轮把前一轮顶掉 —— 真机日志里表现为 8ms 内两次 `asking for elevations`、
-/// 两个子进程、其中一个 `cancelled`。在 UAC 会弹窗的机器上就是弹两次。
-static SUPPRESS_AUTOSPAWN: AtomicBool = AtomicBool::new(false);
 /// 把内存里的增量写成一条「待机增量」（让出内存前调用）。
 fn flush_delta_to_disk(w: &mut GlobalIndex) {
     if w.delta.added.is_empty() && w.delta.removed.is_empty() {
@@ -537,20 +529,20 @@ fn flush_delta_to_disk(w: &mut GlobalIndex) {
     }
     let mut changes: Vec<super::usn::Change> =
         Vec::with_capacity(w.delta.added.len() + w.delta.removed.len());
-    for e in &w.delta.added {
-        changes.push(super::usn::Change {
-            path: e.path.clone(),
-            removed: false,
-            is_dir: e.is_dir,
-        });
-    }
-    // 删除项存的是 `键 → (原始路径, 是不是目录)`，这里要写原始路径（小写键
-    // 写下去，读回来连显示路径都会变成小写）。
+    // 先写失效记录，再写当前行。只改大小写时两条的规范化键相同，日志合并会
+    // 保留删除标志和最后的拼写；反过来写会在下次加载时把新名字改回旧大小写。
     for (path, is_dir) in w.delta.removed.values() {
         changes.push(super::usn::Change {
             path: path.clone(),
             removed: true,
             is_dir: *is_dir,
+        });
+    }
+    for e in &w.delta.added {
+        changes.push(super::usn::Change {
+            path: e.path.clone(),
+            removed: false,
+            is_dir: e.is_dir,
         });
     }
     if super::delta_log::append(&changes) {
@@ -575,7 +567,11 @@ pub(super) fn norm_key(path: &Path) -> String {
 ///
 /// 只动增量区，不碰已映射的索引文件 —— 那份是只读的，重建时整块替换。
 pub fn apply_changes(idx: &SharedIndex, changes: Vec<super::watch::Change>) {
-    let changes: Vec<super::usn::Change> = changes
+    apply_usn_changes_on(idx, &watch_delta(changes));
+}
+
+fn watch_delta(changes: Vec<super::watch::Change>) -> Vec<super::usn::Change> {
+    changes
         .into_iter()
         .map(|c| super::usn::Change {
             path: c.path,
@@ -583,8 +579,7 @@ pub fn apply_changes(idx: &SharedIndex, changes: Vec<super::watch::Change>) {
             // 监视只报名字，是文件还是目录由下面的 `stat` 定。
             is_dir: false,
         })
-        .collect();
-    apply_usn_changes_on(idx, &changes);
+        .collect()
 }
 
 /// 把「关着期间的变化」（从变更日志读回来的）并进内存增量。
@@ -612,83 +607,125 @@ fn apply_usn_changes_maybe_mirror(
     if changes.is_empty() {
         return;
     }
+    // 同一批使用同一份配置，读盘和编译通配符都放在取索引写锁之前。
+    let config = crate::config::Config::load();
+    let names = DirNames::from_settings(&config.search_excluded_dir_names);
+    let filter = super::filter::IndexFilter::new(&config.search_excluded_paths);
+    apply_filtered_changes(idx, changes, mirror, &names, &filter);
+}
+
+fn apply_filtered_changes(
+    idx: &SharedIndex,
+    changes: &[super::usn::Change],
+    mirror: bool,
+    excluded: &DirNames,
+    filter: &super::filter::IndexFilter,
+) {
+    let cache = cache_path();
     let Ok(mut w) = idx.write() else {
         return;
+    };
+    let scope = w.drive_scope.clone();
+    // 监视器直接报子项，不像 walk 会先经过每层父目录。待机写盘和回放也要剪枝。
+    let changes = changes.iter().filter(|c| {
+        scope.as_ref().is_none_or(|vols| vols.contains(&drive_letter_of(&c.path)))
+            && !cache.parent().is_some_and(|dir| c.path.starts_with(dir))
+            && !c.path.ancestors().skip(1).any(|dir| {
+                dir.file_name().is_some_and(|name| {
+                    excluded.matches(&name.to_string_lossy()) || filter.is_skipped_dir(dir)
+                })
+            })
+    });
+    let append = || {
+        let keep: Vec<_> = changes.clone().cloned().collect();
+        super::delta_log::append(&keep);
     };
     // 索引让出去了（空闲 / 托盘待机）：增量直接落盘，不在内存里攒 ——
     // 用户明确不要待机时还常驻几 MB。
     if w.views.is_empty() && w.entries.is_empty() {
-        drop(w);
-        let keep: Vec<super::usn::Change> = changes
-            .iter()
-            .filter(|c| {
-                !cache_path()
-                    .parent()
-                    .is_some_and(|dir| c.path.starts_with(dir))
-            })
-            .cloned()
-            .collect();
-        super::delta_log::append(&keep);
+        // 写完再放锁。否则 load_cache 可能在「已决定写盘」和「真正追加」之间
+        // 装好映射并取走日志，刚收到的变更要等下次重载才会可见。
+        append();
         return;
     }
-    let excluded = DirNames::from_config();
     let mut applied = 0usize;
-    for c in changes {
+    let mut has_removal = false;
+    // 有过删除的路径即使已重建，也要核对旧的增量子项。普通文件和联接下面
+    // 不可能有应保留的后代，不再对这些子路径 stat（会穿过联接）。
+    let mut invalidated = std::collections::HashSet::new();
+    let mut leaves = std::collections::HashSet::new();
+    for c in changes.clone() {
         applied += 1;
+        has_removal |= c.removed;
         let key = norm_key(&c.path);
         // 同一路径先摘掉已有的增量行（改名会先报旧名、再报新名）。
-        if w.delta.added_keys.contains(&key) {
+        if w.delta.added_keys.remove(&key) {
             w.delta.added.retain(|e| norm_key(&e.path) != key);
-            w.delta.added_keys.remove(&key);
         }
-        if c.removed {
-            // 只记「确实不在了」的路径：待机期间删掉又建回来的同名文件不能被藏起来。
-            if !super::delta_log::still_exists(&c.path) {
-                w.delta.removed.insert(key.clone(), (c.path.clone(), c.is_dir));
-                if c.is_dir {
-                    // 整目录删除：子孙不会各来一条记录，记一个前缀兜住。
-                    let mut prefix = key;
-                    if !prefix.ends_with('\\') {
-                        prefix.push('\\');
-                    }
-                    if w.delta.removed_prefixes.len() < 512 {
-                        w.delta.removed_prefixes.push(prefix);
-                    }
-                }
-            } else {
-                w.delta.removed.remove(&key);
-            }
-            continue;
-        }
-        // 查一下它还在不在、是不是目录。这里在监视线程上，不是界面线程。
+        // 删除通知到达时可能已经同名重建；一次 stat 同时确定存在性和当前类型。
         let Ok(meta) = std::fs::symlink_metadata(&c.path) else {
-            // 已经又没了（改了名又删）：按删除处理。
+            invalidated.insert(key.clone());
             w.delta.removed.insert(key, (c.path.clone(), c.is_dir));
             continue;
         };
         let Some(name) = c.path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
             continue;
         };
-        let is_dir = meta.is_dir();
-        // 被排除的目录名（node_modules 之类）不值得进索引。
-        if is_dir && excluded.matches(&name) {
-            continue;
+        let is_dir = is_dir_entry(meta.file_type());
+        if c.removed {
+            // 监视器只报名字，不能用新目录的类型推断旧树是否已失效。
+            invalidated.insert(key.clone());
+            w.delta.removed.insert(key.clone(), (c.path.clone(), c.is_dir));
         }
-        // 缓存目录里自己的文件（索引、临时文件）不进增量：它们每分钟都在变，
-        // 而且本来就该在排除名单之外。
-        if cache_path()
-            .parent()
-            .is_some_and(|dir| c.path.starts_with(dir))
-        {
+        if invalidated.contains(&key) {
+            if !is_dir || meta.is_symlink() {
+                leaves.insert(key.clone());
+            } else {
+                leaves.remove(&key);
+            }
+        }
+        if is_dir {
+            // 之前监视只报了名字；这次确定是目录，待机回放也要保留旧树的删除标记。
+            if let Some((_, was_dir)) = w.delta.removed.get_mut(&key) {
+                *was_dir = true;
+            }
+        }
+        // 末段要等真实类型确定：.gitignore 可以是文件，报告.tmp 也可以是目录。
+        let skip = if is_dir {
+            excluded.matches(&name) || filter.is_skipped_dir(&c.path)
+        } else {
+            filter.is_skipped_file(&c.path)
+        };
+        if skip {
+            // 同名文件换成排除目录（或反过来）后，旧基表行也不该再出现。
+            w.delta.removed.insert(key, (c.path.clone(), is_dir));
             continue;
         }
         let fields = pinyin_fields(&name);
-        w.delta.removed.remove(&key);
+        // 同名重建只替换这一行，不撤掉旧树的删除记录；新子项走增量区。
         w.delta.push(IndexEntry {
             path: c.path.clone(),
             name,
             fields,
             is_dir,
+        });
+    }
+    if !invalidated.is_empty() {
+        // 一批只清理一次，监视器只报旧目录名、没有目录标志时同样有效。
+        let delta = &mut w.delta;
+        delta.added.retain(|e| {
+            let key = norm_key(&e.path);
+            if !ancestor_keys(&key).any(|p| invalidated.contains(p)) {
+                return true;
+            }
+            if ancestor_keys(&key).any(|p| leaves.contains(p))
+                || std::fs::symlink_metadata(&e.path).is_err_and(|err| {
+                    matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+                }) {
+                delta.added_keys.remove(&key);
+                return false;
+            }
+            true
         });
     }
     if applied > 0 {
@@ -726,8 +763,8 @@ fn apply_usn_changes_maybe_mirror(
     // 顺手在磁盘上留一份：进程被强杀 / 崩溃时，这份增量就是唯一的记录。
     // 只新增（解压一个包）时 5 秒写一次就够；只要这一批里**有删除**就立刻写 ——
     // 丢一条「某某已删除」，那个文件就会一直留在结果里，点了还打不开。
-    if mirror && (changes.iter().any(|c| c.removed) || mirror_due()) {
-        super::delta_log::append(changes);
+    if mirror && applied > 0 && (has_removal || mirror_due()) {
+        append();
     }
 }
 
@@ -763,10 +800,8 @@ static LOG_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// 正在运行的监视（每盘一棵递归监视）。
 static WATCHERS: Mutex<Option<super::watch::Watchers>> = Mutex::new(None);
 
-/// 开始监视所有已索引的盘（已经在看着就不重复开）。
-pub fn start_watchers() {
-    let Some(idx) = INDEX.get() else { return };
-    let roots = list_roots();
+/// 仅在后台启动；沿用本轮加载或构建时的盘符快照，不重新枚举驱动器。
+fn start_watchers(idx: &SharedIndex, roots: Vec<PathBuf>) {
     if roots.is_empty() {
         return;
     }
@@ -877,15 +912,14 @@ fn covers_all_roots(vols: &[u8], roots: &[PathBuf]) -> bool {
     })
 }
 
-fn cache_covers_roots(idx: &SharedIndex) -> bool {
-    let roots = list_roots();
+fn cache_covers_roots(idx: &SharedIndex, roots: &[PathBuf]) -> bool {
     if roots.is_empty() {
         return true;
     }
     if let Ok(g) = idx.try_read() {
         if !g.views.is_empty() {
             let vols: Vec<u8> = g.views.iter().map(|d| d.vol).collect();
-            return covers_all_roots(&vols, &roots);
+            return covers_all_roots(&vols, roots);
         }
     }
     // 还没映射进内存（刚启动就搜索）：看文件在不在，别为了一个判断把整份索引
@@ -927,18 +961,14 @@ fn is_stale(
         .is_some_and(|elapsed| elapsed >= std::time::Duration::from_secs(minutes as u64 * 60))
 }
 
-/// 下一次构建要不要把**所有**盘都重扫一遍。
-///
-/// 用户手动点「重新扫描驱动器」、改了排除规则、监视丢过事件、增量太大 ——
-/// 这些场合必须全量；而「用户删掉了某一块盘的索引文件」只需要补那一块。
-static FORCE_FULL: AtomicBool = AtomicBool::new(false);
-
-/// 这一轮先尝试用变更日志追赶，追不上再整盘重扫。
-///
-/// 和 `FORCE_FULL` 一样是「下一轮口径」，`spawn_builder` 取走即清。
-static CATCHUP_FIRST: AtomicBool = AtomicBool::new(false);
-/// 这一轮重建是用户点出来的：只有它允许弹权限框（或者装索引服务）。
-static USER_ASKED: AtomicBool = AtomicBool::new(false);
+/// 权限只随本次请求传递，不能被并发的缓存加载或后台补扫取走。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Build {
+    Manual,
+    Full,
+    CatchUp,
+    MissingDrives,
+}
 
 /// 上一次「用到才刷」的时间（见 [`refresh_if_stale`]）。
 static LAST_REFRESH: std::sync::OnceLock<Mutex<Option<std::time::Instant>>> =
@@ -947,55 +977,27 @@ static LAST_REFRESH: std::sync::OnceLock<Mutex<Option<std::time::Instant>>> =
 /// 当前构建线程的停止开关（重新扫描时先置位旧线程）。
 static CURRENT_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 
-/// 获取（必要时懒初始化）全局索引。首次调用会拉起后台构建线程。
+/// 仅后台线程持有：加载、重建、卸载共用缓存文件，旧轮次退出后才允许下一轮接手。
+static INDEX_WORK: Mutex<()> = Mutex::new(());
+
+/// 只分配内存句柄。不能在 OnceLock 内访问磁盘：一旦 LOADED 变真，UI 就可能取句柄。
 pub fn shared() -> SharedIndex {
-    INDEX
-        .get_or_init(|| {
-            let idx: SharedIndex = Arc::new(RwLock::new(GlobalIndex::default()));
-            // 磁盘索引范围被关空（设置里把每个盘的开关都关了）：**不读缓存、也不扫描**。
-            //
-            // 以前这里无条件 `load_cache`，于是「明明关掉了所有盘的索引」进程
-            // 启动后照样把几十上百兆的旧索引读进内存 —— 一条都用不上，纯白占。
-            // 真机反馈过这一条（关掉索引仍近 200 MB），确实是我们没处理好。
-            if list_roots().is_empty() {
-                if let Ok(mut w) = idx.write() {
-                    w.ready = true;
-                    w.heap_bytes = 0;
-                    w.built_at = Some(std::time::SystemTime::now());
-                }
-                LOADED.store(true, Ordering::Relaxed);
-                logln!("index: no drive in scope, skip cache load (0 entries)");
-                let _ = slint::invoke_from_event_loop(|| {
-                    crate::app::on_index_ready();
-                });
-                return idx;
-            }
-            let cached = load_cache(&idx);
-            if cached {
-                // 缓存命中：立即向 UI 发送就绪通知，第一帧即亮绿灯！
-                let _ = slint::invoke_from_event_loop(|| {
-                    crate::app::on_index_ready();
-                });
-                // 校验时效：未超过空闲重扫周期则直接复用，不无端扫盘
-                let fresh = cache_is_fresh(&idx);
-                let covers = cache_covers_roots(&idx);
-                if (!fresh || !covers) && !SUPPRESS_AUTOSPAWN.load(Ordering::SeqCst) {
-                    // 过期（含「上次关闭之后改过东西」）→ 每块盘都得重扫，不能
-                    // 因为十分钟内建过就跳过，那等于把未知变化留着不管。
-                    // 只有「缓存缺了某块盘」才只补缺的。
-                    FORCE_FULL.store(!fresh, Ordering::Relaxed);
-                    // 过期 = 「关着期间可能改过东西」：先按变更日志追一次，
-                    // 追不上再按上面的全量口径扫。
-                    CATCHUP_FIRST.store(!fresh, Ordering::Relaxed);
-                    spawn_builder(idx.clone());
-                }
-            } else if !SUPPRESS_AUTOSPAWN.load(Ordering::SeqCst) {
-                FORCE_FULL.store(true, Ordering::Relaxed);
-                spawn_builder(idx.clone());
-            }
-            idx
-        })
-        .clone()
+    INDEX.get_or_init(|| Arc::new(RwLock::new(GlobalIndex::default()))).clone()
+}
+
+/// 所有盘都关掉时不读、不覆盖旧缓存，也不让旧映射继续出现在搜索结果里。
+fn publish_empty_scope(idx: &SharedIndex) {
+    stop_watchers();
+    if let Ok(mut w) = idx.write() {
+        flush_delta_to_disk(&mut w);
+        *w = GlobalIndex::default();
+        w.set_scope(&[]);
+        w.ready = true;
+        w.built_at = Some(std::time::SystemTime::now());
+    }
+    LOADED.store(true, Ordering::Relaxed);
+    logln!("index: no drive in scope, skip cache load (0 entries)");
+    notify_ready();
 }
 
 /// 按需加载：第一次真正要用索引时才把缓存读进内存（后台线程）。
@@ -1004,52 +1006,52 @@ pub fn shared() -> SharedIndex {
 /// 上百万条时两百多兆 —— 用不上的人不该替它付这笔钱。什么时候要：
 ///
 /// * 用户第一次做全盘搜索（`run_global_search`）；
-/// * 用户打开设置 →「搜索与索引」看板（那里要显示真实条目数）。
+/// * 吸附窗查询全盘文件夹。
 ///
 /// 读盘期间界面照常响应，读完经 `on_index_ready` 通知，正在输入的那次全盘
 /// 搜索会被自动补查一次（`refresh_after_index_ready`），用户感觉不到断档。
 pub fn warm_up_async() {
-    if has_data() || is_building() || LOADING.load(Ordering::Relaxed) {
+    start_loading(ensure_loaded);
+}
+
+/// 卸载可能还在落盘；只让后台线程排队，轮到自己时再确认是否仍要加载。
+fn start_loading(load: impl FnOnce() + Send + 'static) {
+    if has_data() || is_building() || LOADING.swap(true, Ordering::SeqCst) {
         return;
     }
+    let guard = ClearLoading;
     let spawned = std::thread::Builder::new()
         .name("rove-index-load".into())
-        .spawn(ensure_loaded);
+        .spawn(move || {
+            let _guard = guard;
+            let _work = INDEX_WORK.lock().unwrap_or_else(|e| e.into_inner());
+            if !has_data() && !is_building() {
+                load();
+            }
+        });
     if let Err(e) = spawned {
         logln!("!! index: lazy load thread SPAWN FAILED: {e}");
-        // 兜底：线程起不来就同步加载，慢一点也比搜不出东西强。
-        ensure_loaded();
     }
 }
 
-/// 确保索引已经装进内存：缓存命中就把缓存读进来并通知界面，否则拉起后台构建。
-///
-/// 幂等。**不能只靠 `shared()`**：`OnceLock` 初始化过一次之后，即使后来
-/// 被 [`unload`] 清空，`shared()` 也只会把那个空索引原样还回来 —— 那样
-/// 「闲置卸载后再次搜索」就会搜出 0 条。这里每次都按真实状态判断。
-pub fn ensure_loaded() {
-    if has_data() || is_building() {
-        return;
-    }
-    // 同一时刻只允许一个线程在装载：多按几下搜索不该把几十兆读两遍。
-    if LOADING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let _guard = ClearLoading;
+/// 首次加载与闲置卸载后的重载走同一条后台路径。
+fn ensure_loaded() {
     let idx = shared();
-    if has_data() || is_building() {
+    let roots = list_roots();
+    if roots.is_empty() {
+        publish_empty_scope(&idx);
         return;
     }
-    if load_cache(&idx) {
-        notify_ready();
-        // 与首次初始化一致：缓存过期了就顺手重扫，别让用户一直吃旧索引。
-        // 走全量那条路 —— 「十分钟内建过就跳过」的省事做法在这里会把过期
-        // 当成没事，白刷一轮。
-        if !cache_is_fresh(&idx) {
-            refresh_offline();
-        }
-    } else {
-        rebuild_full();
+    if !load_cache(&idx, &roots) {
+        spawn_builder(Build::Full, Some(roots));
+        return;
+    }
+    notify_ready();
+    start_watchers(&idx, roots.clone());
+    if !cache_is_fresh(&idx) {
+        spawn_builder(Build::CatchUp, Some(roots));
+    } else if !cache_covers_roots(&idx, &roots) {
+        spawn_builder(Build::MissingDrives, Some(roots));
     }
 }
 
@@ -1080,10 +1082,11 @@ fn cache_is_fresh(idx: &SharedIndex) -> bool {
     fresh
 }
 
-/// 通知界面「索引可用了」。
+/// 在后台取得本轮条数，避免 UI 一时拿不到读锁就同步遍历所有缓存文件头。
 fn notify_ready() {
-    let _ = slint::invoke_from_event_loop(|| {
-        crate::app::on_index_ready();
+    let count = shared().read().map(|g| g.len()).unwrap_or(0);
+    let _ = slint::invoke_from_event_loop(move || {
+        crate::app::on_index_ready(count);
     });
 }
 
@@ -1095,24 +1098,35 @@ impl Drop for ClearLoading {
     }
 }
 
-/// 索引最近一次被真正使用（全盘搜索 / 吸附窗检索）的时刻。
-///
-/// 空闲卸载只看这一个时间戳：它比「谁来装、谁来卸」更重要 —— 主窗口和
-/// 吸附窗（`--background` 常驻时可能只有它）共用同一份判定。
-static LAST_TOUCH: std::sync::OnceLock<std::sync::Mutex<std::time::Instant>> =
-    std::sync::OnceLock::new();
+/// 只保护时间戳和使用代号，绝不持这把锁等索引或写盘。代号能区分同一时刻的请求。
+#[derive(Default)]
+struct IndexUse {
+    last: Option<std::time::Instant>,
+    generation: u64,
+}
+
+impl IndexUse {
+    fn touch(&mut self) {
+        self.last = Some(std::time::Instant::now());
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// 与 touch 互斥：新查询要么取消本次卸载，要么看到已卸载并排队重载。
+    fn begin_unload(&self, generation: u64, loaded: &AtomicBool) -> bool {
+        self.generation == generation && loaded.swap(false, Ordering::AcqRel)
+    }
+}
+
+static INDEX_USE: Mutex<IndexUse> = Mutex::new(IndexUse { last: None, generation: 0 });
 
 /// 记一次「索引被用过」。
 pub fn touch() {
-    let slot = LAST_TOUCH.get_or_init(|| std::sync::Mutex::new(std::time::Instant::now()));
-    if let Ok(mut t) = slot.lock() {
-        *t = std::time::Instant::now();
-    }
+    INDEX_USE.lock().unwrap_or_else(|e| e.into_inner()).touch();
 }
 
 /// 距离上一次使用过了多久；从没被用过返回 `None`。
 pub fn idle_for() -> Option<std::time::Duration> {
-    LAST_TOUCH.get()?.lock().ok().map(|t| t.elapsed())
+    INDEX_USE.lock().ok()?.last.map(|t| t.elapsed())
 }
 
 /// 把内存里的索引还给系统（磁盘缓存 `index.bin` 原样保留，下次用再读）。
@@ -1121,15 +1135,29 @@ pub fn idle_for() -> Option<std::time::Duration> {
 /// 会让系统一直替它保留一部分页缓存。再次搜索时重新映射是瞬间完成的
 /// （不解析、不复制），所以这里不需要保守。
 ///
-/// 正在构建时（`ready == false`）不动：那会儿条目还是一半的，清了反而添乱。
+/// 主线程只派工。加载或构建中让路，下一轮空闲检查再试。
 pub fn unload() {
-    let Some(idx) = INDEX.get() else {
+    if !has_data() || is_building() || LOADING.load(Ordering::Acquire) {
         return;
-    };
+    }
+    let generation = INDEX_USE.lock().unwrap_or_else(|e| e.into_inner()).generation;
+    if let Err(e) = std::thread::Builder::new().name("rove-index-unload".into()).spawn(move || {
+        let Ok(_work) = INDEX_WORK.try_lock() else { return };
+        unload_if_idle(&shared(), generation);
+    }) {
+        logln!("!! index: unload thread SPAWN FAILED: {e}");
+    }
+}
+
+fn unload_if_idle(idx: &SharedIndex, generation: u64) {
     let Ok(mut w) = idx.write() else {
         return;
     };
-    if !w.ready || w.len() == 0 {
+    if !w.ready || w.len() == 0 || is_building() || LOADING.load(Ordering::Acquire) {
+        return;
+    }
+    // 等写锁期间可能已经有人开始查询。必须拿到写锁才做最终判定。
+    if !INDEX_USE.lock().unwrap_or_else(|e| e.into_inner()).begin_unload(generation, &LOADED) {
         return;
     }
     let freed = w.heap_bytes;
@@ -1142,7 +1170,6 @@ pub fn unload() {
     w.heap_bytes = 0;
     w.ready = false;
     w.built_at = None;
-    LOADED.store(false, Ordering::Relaxed);
     drop(w);
     logln!(
         "index: unloaded, released {:.1} MB mapping (disk cache kept)",
@@ -1178,26 +1205,6 @@ fn drive_is_recent(idx: &SharedIndex, vol: u8) -> bool {
     }
     // 还没映射：直接读那一块盘的文件头，免得为了判断把整份索引映射进来。
     header_built_unix(&drive_path(vol)).is_some_and(fresh)
-}
-
-/// 这块盘是不是**这一轮**扫出来的（而不是上一轮留下的旧映射）。
-fn is_fresh_drive(idx: &SharedIndex, vol: u8, started_unix: u64) -> bool {
-    idx.read().ok().is_some_and(|g| {
-        g.views
-            .iter()
-            .any(|d| d.vol == vol && d.view.built_unix >= started_unix)
-    })
-}
-
-/// 这一轮已经新装上去几块盘。
-fn fresh_drives(idx: &SharedIndex, started_unix: u64, roots: &[PathBuf]) -> usize {
-    roots
-        .iter()
-        .filter(|r| {
-            let vol = drive_letter_of(r);
-            vol != 0 && is_fresh_drive(idx, vol, started_unix)
-        })
-        .count()
 }
 
 /// 删掉「正在构建」的临时文件（上一轮崩溃/被强杀留下的）。
@@ -1309,6 +1316,12 @@ pub fn set_cache_dir_override(dir: PathBuf) {
 /// 把目录指到 A、另一个刚写好文件就被指到 B。
 #[cfg(test)]
 pub(crate) static TEST_CACHE_LOCK: Mutex<()> = Mutex::new(());
+
+/// 在测试里卡住后台读写的第一步，不靠计时猜测磁盘有没有读完。
+#[cfg(test)]
+pub(crate) fn hold_cache_paths() -> impl Drop {
+    CACHE_DIR_OVERRIDE.lock().unwrap()
+}
 
 /// 持久化缓存文件路径：%LOCALAPPDATA%\Rove\index.bin
 pub fn cache_path() -> PathBuf {
@@ -1454,9 +1467,10 @@ fn parse_cache_header(header: &[u8], bytes: u64) -> Option<CacheMeta> {
 }
 
 /// 启动 / 按需加载：把磁盘缓存**映射**进来（不读进内存）。
-pub fn load_cache(idx: &SharedIndex) -> bool {
+fn load_cache(idx: &SharedIndex, roots: &[PathBuf]) -> bool {
     let mut views: Vec<DriveView> = Vec::new();
-    for vol in b'A'..=b'Z' {
+    for root in roots {
+        let vol = drive_letter_of(root);
         if let Some(view) = open_view(&drive_path(vol)) {
             views.push(DriveView { vol, view });
         }
@@ -1475,6 +1489,7 @@ pub fn load_cache(idx: &SharedIndex) -> bool {
     let bytes: usize = views.iter().map(|d| d.view.bytes().len()).sum();
     if let Ok(mut w) = idx.write() {
         w.views = views;
+        w.set_scope(roots);
         w.entries = Vec::new();
         w.refresh_meta();
     }
@@ -1482,19 +1497,30 @@ pub fn load_cache(idx: &SharedIndex) -> bool {
     let disk = super::delta_log::take_all();
     if !disk.is_empty() {
         logln!("delta: read back {} change(s) from disk", disk.len());
-        // 这里**不能**用 `apply_usn_changes`：它会回头 `shared()`，而本函数正是
-        // 在 `INDEX` 的初始化闭包里跑的 —— 同一个 `OnceLock` 再要一次就把自己
-        // 锁死（表现是「懒加载永远不结束、索引一直是未就绪」）。
+        // 磁盘回放不应再向同一个增量文件追加一份。
         apply_usn_changes_maybe_mirror(idx, &disk, false);
     }
     LOADED.store(true, Ordering::Relaxed);
-    start_watchers();
     logln!(
         "index: mapped {count} cached entries from {} drive file(s) ({:.1} MB, resident pages on demand)",
         count_parts(idx),
         bytes as f64 / (1024.0 * 1024.0)
     );
     true
+}
+
+/// 隔离进程里的小型真缓存；不列举物理盘、不启用监视或扫描。
+#[cfg(test)]
+pub(crate) fn load_test_dirs(dir: &Path, names: &[&str]) {
+    let vol = drive_letter_of(dir);
+    let path = drive_path(vol);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut b = super::index_builder::Builder::create_at(path).unwrap();
+    for name in names {
+        b.push(REC_ROOT, &dir.join(name).to_string_lossy(), &pinyin_fields(name), true, vol);
+    }
+    b.finish().unwrap();
+    assert!(load_cache(&shared(), &[dir.to_owned()]));
 }
 
 /// 已映射的盘数（只用于日志）。
@@ -1555,18 +1581,17 @@ fn publish_drive(idx: &SharedIndex, vol: u8) -> Option<usize> {
 /// adopt_ready_drives：提权子进程边扫边把每块盘的文件写到缓存目录，父进程
 /// 一发现就装上去 —— 于是「第一块盘扫完就能搜到这块盘」在提权那条路上也成立。
 ///
-/// 返回这一轮装上去了几块盘。
-fn adopt_ready_drives(idx: &SharedIndex) -> usize {
-    let mut adopted = 0usize;
-    for vol in b'A'..=b'Z' {
-        if !drive_stage_path(vol).exists() {
-            continue;
+/// 只认这一轮实际装上的盘，不能用秒级时间戳判断（连续改设置时会命中上轮缓存）。
+fn adopt_ready_drives(idx: &SharedIndex, roots: &[PathBuf], installed: &mut Vec<u8>, stop: &AtomicBool) {
+    for root in roots {
+        if stop.load(Ordering::Relaxed) {
+            return;
         }
-        if publish_drive(idx, vol).is_some() {
-            adopted += 1;
+        let vol = drive_letter_of(root);
+        if !installed.contains(&vol) && drive_stage_path(vol).exists() && publish_drive(idx, vol).is_some() {
+            installed.push(vol);
         }
     }
-    adopted
 }
 
 /// 索引比 `minutes` 分钟旧，就在后台补一轮。
@@ -1574,38 +1599,39 @@ fn adopt_ready_drives(idx: &SharedIndex) -> usize {
 /// 触发点只有「用户真的在搜」：没人搜就不该让硬盘转起来 —— 机械盘上整盘扫描
 /// 是实打实的噪音（有人就是因为这个把索引关掉的）。同一时间只允许一轮，两次
 /// 之间至少隔一分钟，免得连续输入时排队扫好几次。
-pub fn refresh_if_stale(minutes: u32) -> bool {
-    if minutes == 0 || is_building() {
-        return false;
+pub fn refresh_if_stale(minutes: u32) {
+    if minutes == 0 || is_building() || LOADING.load(Ordering::Acquire) {
+        return;
     }
-    // 变更监视开着 = 建库之后改了什么它都收进来了，索引并没有过期；这时候
-    // 整盘重扫纯属浪费（机械盘上就是白响几分钟）。重建只在监视不可用时兜底。
-    // 例外：某块盘的索引文件被删掉了，监视补不上这空缺，必须重建。
     let Some(idx) = try_shared() else {
-        return false;
+        return;
     };
-    if watchers_active() && cache_covers_roots(&idx) {
-        return false;
-    }
     let stale = idx
         .try_read()
         .ok()
         .is_some_and(|g| is_stale(g.ready, g.built_at, minutes, std::time::SystemTime::now()));
     if !stale {
-        return false;
+        return;
     }
     let slot = LAST_REFRESH.get_or_init(|| Mutex::new(None));
     if let Ok(mut g) = slot.lock() {
         let now = std::time::Instant::now();
         if g.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(60)) {
-            return false;
+            return;
         }
         *g = Some(now);
     }
-    logln!("index: stale (>{minutes} min), refreshing in the background");
-    // 过期 = 内容可能变了：先按变更日志追，追不上再全量扫。
-    refresh_offline();
-    true
+    // 正在打开监视句柄时连 WATCHERS 锁也可能等很久；UI 只做上面的内存判断。
+    if let Err(e) = std::thread::Builder::new().name("rove-index-check".into()).spawn(move || {
+        let roots = list_roots();
+        if roots.is_empty() || !has_data() || (watchers_active() && cache_covers_roots(&idx, &roots)) {
+            return;
+        }
+        logln!("index: stale (>{minutes} min), refreshing in the background");
+        spawn_builder(Build::CatchUp, Some(roots));
+    }) {
+        logln!("!! index: stale check thread SPAWN FAILED: {e}");
+    }
 }
 
 /// 校验一份扫好的缓存文件，原子放到正式位置。
@@ -1618,16 +1644,12 @@ fn install_staged(staging: &Path, target: &Path) -> bool {
         let _ = std::fs::remove_file(staging);
         return false;
     };
-    let count = view.count;
     drop(view);
     if let Some(dir) = target.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     match std::fs::rename(staging, target) {
-        Ok(()) => {
-            let _ = count;
-            true
-        }
+        Ok(()) => true,
         Err(e) => {
             logln!("!! index: cannot move staged file into place: {e}");
             let _ = std::fs::remove_file(staging);
@@ -1727,85 +1749,21 @@ pub fn try_shared() -> Option<SharedIndex> {
     INDEX.get().cloned()
 }
 
-/// 手动重建全局索引（设置页「重新扫描驱动器」）。
-///
-/// 先停掉当前构建线程并清空内存索引，再拉起新一轮后台构建；旧轮次即使在
-/// 途也会因轮次过期而丢弃结果，不会把半成品写回 `ready`。
-fn rebuild_with() -> SharedIndex {
-    // 见 `SUPPRESS_AUTOSPAWN`：初始化索引对象时别再自己起一轮。
-    SUPPRESS_AUTOSPAWN.store(true, Ordering::SeqCst);
-    let idx = shared();
-    SUPPRESS_AUTOSPAWN.store(false, Ordering::SeqCst);
-    // 检索范围为空（设置里把所有磁盘都关了）：什么都不做。
-    // 以前这里会把内存索引清空、再让构建线程写出一个 40 字节的空缓存 ——
-    // 用户只是临时关掉开关点了一次「重新扫描」，之前扫好的索引就被覆盖没了，
-    // 重新勾上磁盘还得从头全盘扫一遍。现在直接保持现状（映射和缓存都不动）。
-    if list_roots().is_empty() {
-        logln!("index: rebuild skipped, no drive in scope (cache kept)");
-        // 「这一轮是用户点出来的」这个标记必须在这里撤掉：留着的话，之后某一轮
-        // 后台自动重建会被当成用户点的，于是替用户弹一次权限框。
-        USER_ASKED.store(false, Ordering::Relaxed);
-        return idx;
-    }
-    // 置位旧线程并等待其释放写锁：随后的 clear 不会被旧轮次覆盖。
-    if let Ok(mut cur) = CURRENT_STOP.lock() {
-        if let Some(old) = cur.take() {
-            old.store(true, Ordering::Relaxed);
-        }
-    }
-    // 上一轮的增量与监视作废：新索引建成后会重新开。
-    stop_watchers();
-    super::delta_log::discard();
-    if let Ok(mut w) = idx.write() {
-        w.delta.clear();
-    }
-    // 旧索引继续对外服务：整轮扫描（大盘上要几分钟）期间搜索照常出结果，
-    // 直到新的那份写好吃进去为止。以前这里一上来就拆映射，那几分钟里
-    // 全盘搜索是零结果。
-    FORCE_FULL.store(true, Ordering::Relaxed);
-    spawn_builder(idx.clone());
-    idx
-}
-
 /// 用户点出来的全量重建（设置页「重新扫描驱动器」、改排除规则）。
 ///
 /// 与自动路径的区别只有一条：这一轮允许为权限弹框。装了索引服务时两条路都不弹。
-pub fn rebuild_user() -> SharedIndex {
-    USER_ASKED.store(true, Ordering::Relaxed);
-    rebuild_full()
+pub fn rebuild_user() {
+    spawn_builder(Build::Manual, None);
 }
 
-/// 全量重建：每一块盘都重扫。
-///
-/// 所有「内容可能变了」的场合都走它 —— 手动「重新扫描驱动器」、改排除规则、
-/// 索引过期、上次关闭之后改过东西、监视丢过事件、增量太大。只补缺的盘那种
-/// 「跳过十分钟内建过的盘」的优化留给 `shared()` 里的「缓存缺块」判定。
-pub fn rebuild_full() -> SharedIndex {
-    rebuild_with()
-}
-
-/// 「关着期间可能改过东西」：先让提权子进程从变更日志追一次，追不上再整盘重扫。
-///
-/// 这是唯一一条不必整盘枚举目录总表就能让索引变新的路。日志追不上的情形
-/// （没有游标、没拿到授权、日志被覆盖）一律退回原来的全量重建，行为不变。
-pub fn refresh_offline() -> SharedIndex {
-    SUPPRESS_AUTOSPAWN.store(true, Ordering::SeqCst);
-    let idx = shared();
-    SUPPRESS_AUTOSPAWN.store(false, Ordering::SeqCst);
-    if list_roots().is_empty() {
-        return idx;
-    }
-    CATCHUP_FIRST.store(true, Ordering::Relaxed);
-    // 追赶失败时按全量重扫走，不留「只补缺的盘」那种半吊子口径。
-    FORCE_FULL.store(true, Ordering::Relaxed);
-    spawn_builder(idx.clone());
-    idx
+/// 监视丢失事件或增量过大，需要全量重扫，但不允许主动弹权限框。
+fn rebuild_full() {
+    spawn_builder(Build::Full, None);
 }
 
 /// 这一轮有没有成功追上（追上了就不必再动索引文件）。
-fn try_catch_up(idx: &SharedIndex, stop: &AtomicBool, prompt_ok: bool) -> bool {
-    let roots = list_roots();
-    if !super::usn::has_cursors(&roots) {
+fn try_catch_up(roots: &[PathBuf], stop: &AtomicBool) -> bool {
+    if !super::usn::has_cursors(roots) {
         logln!("usn: no saved position yet, rebuilding instead");
         return false;
     }
@@ -1846,7 +1804,10 @@ fn try_catch_up(idx: &SharedIndex, stop: &AtomicBool, prompt_ok: bool) -> bool {
         return false;
     }
     // 子进程只写结果文件，这里等它退出后再统一收。
-    let _ = super::elevated::catch_up(stop, prompt_ok);
+    let _ = super::elevated::catch_up(stop, false);
+    if stop.load(Ordering::Relaxed) {
+        return false;
+    }
     let outcome = super::usn::collect();
     if !outcome.any {
         logln!("usn: catch-up produced nothing, rebuilding instead");
@@ -1887,10 +1848,6 @@ fn try_catch_up(idx: &SharedIndex, stop: &AtomicBool, prompt_ok: bool) -> bool {
         "usn: index brought up to date from the change journal ({} drive(s))",
         outcome.resumed.len()
     );
-    let _ = slint::invoke_from_event_loop(|| {
-        crate::app::on_index_ready();
-    });
-    let _ = idx;
     true
 }
 
@@ -1904,48 +1861,68 @@ fn mark_caught_up() {
     RECONCILED.store(true, Ordering::Relaxed);
 }
 
-fn spawn_builder(idx: SharedIndex) {
-    // 没有盘在检索范围内就不构建：不拆旧映射、不写空缓存（见 `rebuild`）。
-    if list_roots().is_empty() {
-        logln!("index: build skipped, no drive in scope (cache kept)");
-        return;
-    }
-    let epoch = BUILD_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
-    // 取走本轮的两个口径：`shared()` 也会直接起线程（没有经过 `rebuild_with`），
-    // 残留的标记不该把这一轮也变成「全量」或「先追日志」。
-    let catchup_first = CATCHUP_FIRST.swap(false, Ordering::Relaxed);
-    let force_full = FORCE_FULL.swap(false, Ordering::Relaxed);
-    // 这一轮是不是用户点出来的（「重新扫描驱动器」）。只有这种才允许弹权限框：
-    // 后台自己因为索引过期重建时弹框，等于替用户做决定打断他。
-    let prompt_ok = USER_ASKED.swap(false, Ordering::Relaxed);
-    BUILDING.store(true, Ordering::Relaxed);
-    let stop = Arc::new(AtomicBool::new(false));
-    // 登记新开关并停掉上一轮（若重建时未显式停止）。
-    if let Ok(mut cur) = CURRENT_STOP.lock() {
-        if let Some(old) = cur.replace(stop.clone()) {
+fn spawn_builder(mode: Build, roots: Option<Vec<PathBuf>>) {
+    let idx = shared();
+    let stop_thread = Arc::new(AtomicBool::new(false));
+    {
+        let mut cur = CURRENT_STOP.lock().unwrap_or_else(|e| e.into_inner());
+        // 自动补查不能打断已经开始的手动重建。
+        if mode != Build::Manual && cur.is_some() {
+            return;
+        }
+        if let Some(old) = cur.replace(stop_thread.clone()) {
             old.store(true, Ordering::Relaxed);
         }
     }
-    let stop_thread = stop.clone();
-    let full_build = force_full;
+    let ticket = ClearBuilding(stop_thread.clone());
+    let full_build = mode != Build::MissingDrives;
+    let prompt_ok = mode == Build::Manual;
     std::thread::Builder::new()
         .name("rove-indexer".into())
         .spawn(move || {
-            let _clear_building = ClearBuilding;
-            // 关着期间的变化：先按日志补齐。追上了这一步就把整轮扫描省掉。
-            if catchup_first && try_catch_up(&idx, &stop_thread, prompt_ok) {
-                start_watchers();
+            let _work = INDEX_WORK.lock().unwrap_or_else(|e| e.into_inner());
+            if stop_thread.load(Ordering::Relaxed) {
                 return;
             }
-            let roots = list_roots();
+            let roots = roots.unwrap_or_else(list_roots);
+            if stop_thread.load(Ordering::Relaxed) {
+                return;
+            }
+            BUILD_NOTE.store(NOTE_NONE, Ordering::Relaxed);
+            if roots.is_empty() {
+                drop(ticket);
+                publish_empty_scope(&idx);
+                return;
+            }
+            if matches!(mode, Build::Manual | Build::Full) {
+                // 首次操作就是手动重建时也保留旧结果，直到各盘新映射就位。
+                if prompt_ok && !has_data() && load_cache(&idx, &roots) {
+                    notify_ready();
+                }
+                stop_watchers();
+                super::delta_log::discard();
+                if let Ok(mut w) = idx.write() {
+                    w.set_scope(&roots);
+                    w.delta.clear();
+                }
+            }
+            // 关着期间的变化：先按日志补齐。追上了这一步就把整轮扫描省掉。
+            if mode == Build::CatchUp && try_catch_up(&roots, &stop_thread) {
+                drop(ticket);
+                notify_ready();
+                start_watchers(&idx, roots);
+                return;
+            }
+            if stop_thread.load(Ordering::Relaxed) {
+                return;
+            }
             let config = crate::config::Config::load();
             let filter = std::sync::Arc::new(super::filter::IndexFilter::new(&config.search_excluded_paths));
-            let names = DirNames::from_config();
-            BUILD_NOTE.store(NOTE_NONE, Ordering::Relaxed);
+            let names = DirNames::from_settings(&config.search_excluded_dir_names);
             // 上一轮留下的半成品（子进程被强杀、进程崩溃）先清掉，免得被当成
             // 「这一轮已经扫好的盘」直接装上去。
             clean_stage_files();
-            let started_unix = unix_now();
+            let mut installed = Vec::new();
 
             // 第一步：请一个**提权的短命子进程**去读磁盘目录总表。它一边扫一边
             // 把每块盘写成自己的文件，这里边等边装 —— 子进程还没退出，第一块盘
@@ -1953,18 +1930,16 @@ fn spawn_builder(idx: SharedIndex) {
             if config.search_mft_elevated && super::elevated::should_try() {
                 let t0 = std::time::Instant::now();
                 let adopted = super::elevated::build_elevated(&stop_thread, full_build, prompt_ok, || {
-                    adopt_ready_drives(&idx);
+                    adopt_ready_drives(&idx, &roots, &mut installed, &stop_thread);
                 });
                 // 子进程退出前最后一块盘可能刚写完，这里再收一次。
-                adopt_ready_drives(&idx);
-                if BUILD_EPOCH.load(Ordering::SeqCst) != epoch
-                    || stop_thread.load(Ordering::Relaxed)
-                {
-                    logln!("index: build epoch {epoch} superseded, drop elevated result");
+                adopt_ready_drives(&idx, &roots, &mut installed, &stop_thread);
+                if stop_thread.load(Ordering::Relaxed) {
+                    logln!("index: build superseded, drop elevated result");
                     clean_stage_files();
                     return;
                 }
-                let elevated_ok = fresh_drives(&idx, started_unix, &roots) > 0;
+                let elevated_ok = !installed.is_empty();
                 logln!(
                     "index: elevated MFT build finished in {:.1}s (usable={elevated_ok}, exited_ok={})",
                     t0.elapsed().as_secs_f64(),
@@ -1985,11 +1960,11 @@ fn spawn_builder(idx: SharedIndex) {
             // 第二步：把提权那条路没覆盖到的盘自己扫一遍。逐盘判定、逐盘发布，
             // 所以「一开始只有 C 盘能搜、几秒后 D 盘也进来了」是正常过程。
             for root in &roots {
-                if stop_thread.load(Ordering::Relaxed) || BUILD_EPOCH.load(Ordering::SeqCst) != epoch {
+                if stop_thread.load(Ordering::Relaxed) {
                     break;
                 }
                 let vol = drive_letter_of(root);
-                if vol != 0 && is_fresh_drive(&idx, vol, started_unix) {
+                if installed.contains(&vol) {
                     logln!("index: {} already fresh from the elevated build, skip", (vol as char));
                     continue;
                 }
@@ -2009,6 +1984,10 @@ fn spawn_builder(idx: SharedIndex) {
                 };
                 let t0 = std::time::Instant::now();
                 let n = build_drive(root, &mut builder, &stop_thread, &filter, &names);
+                if stop_thread.load(Ordering::Relaxed) {
+                    builder.abort();
+                    return;
+                }
                 if builder.errored() {
                     logln!("!! index: staging write failed for {} (disk full?), keep the previous one", (vol as char));
                     builder.abort();
@@ -2028,8 +2007,8 @@ fn spawn_builder(idx: SharedIndex) {
             }
             // 这一轮已经被新的一轮取代（改设置 / 手动重扫）：什么都不动 ——
             // 连 `clean_stage_files` 都不能做，那会把新一轮正在写的临时文件删掉。
-            if BUILD_EPOCH.load(Ordering::SeqCst) != epoch || stop_thread.load(Ordering::Relaxed) {
-                logln!("index: build epoch {epoch} superseded, drop the rest");
+            if stop_thread.load(Ordering::Relaxed) {
+                logln!("index: build superseded, drop the rest");
                 return;
             }
             clean_stage_files();
@@ -2053,19 +2032,12 @@ fn spawn_builder(idx: SharedIndex) {
                 final_count,
                 mapped as f64 / (1024.0 * 1024.0)
             );
-            // 通知 UI 索引就绪。用 Slint 原生跨线程投递，而非定时器轮询：
-            // 零空转开销，且就绪与刷新落在同一事件循环 tick（微秒级，无视觉延迟）。
-            // 事件循环尚未启动时会返回 Err——那种情况下用户还无法交互，
-            // 其后的搜索自然会拿到全量结果，故安全忽略。
-            start_watchers();
-            let _ = slint::invoke_from_event_loop(|| {
-                crate::app::on_index_ready();
-            });
+            // 先撤掉构建标记再通知，避免 UI 已收到通知却仍判定为「正在扫描」。
+            drop(ticket);
+            notify_ready();
+            start_watchers(&idx, roots);
         })
         .map_err(|e| {
-            // 线程起不来 = 这一轮构建根本不存在。不留着 `BUILDING`，
-            // 否则之后每次搜索都会被当成「构建中，先查部分结果」，永远是空的。
-            BUILDING.store(false, Ordering::Relaxed);
             logln!("!! index: builder thread SPAWN FAILED: {e}");
         })
         .ok();
@@ -2135,8 +2107,11 @@ pub(crate) struct DirNames {
 
 impl DirNames {
     pub(crate) fn from_config() -> Self {
-        let mut names: Vec<String> = crate::config::Config::load()
-            .search_excluded_dir_names
+        Self::from_settings(&crate::config::Config::load().search_excluded_dir_names)
+    }
+
+    fn from_settings(names: &[String]) -> Self {
+        let mut names: Vec<String> = names
             .iter()
             .map(|n| n.trim().trim_matches(['\\', '/']).to_lowercase())
             .filter(|n| !n.is_empty())
@@ -2215,7 +2190,7 @@ fn walk(
             };
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = entry.path();
-            let is_dir = ft.is_dir();
+            let is_dir = is_dir_entry(ft);
             if is_dir {
                 if names.matches(&name) || filter.is_skipped_dir(&path) {
                     continue;
@@ -2233,7 +2208,8 @@ fn walk(
             };
             let id = builder.push(parent, &text, &fields, is_dir, vol);
             added += 1;
-            if is_dir {
+            // 目录链接本身进索引，不沿着它重复索引整棵子树。
+            if ft.is_dir() {
                 stack.push((path, id));
             }
             // 每两千条让一次 CPU：扫描线程不该把界面线程挤掉（真机在机械盘上
@@ -2320,7 +2296,6 @@ pub struct DeepScan {
     emitted: usize,
     /// 其中「低档命中」的条数：只有这部分受 `DEEP_MAX_RESULTS` 约束。
     weak: usize,
-    done: bool,
     matcher: nucleo_matcher::Matcher,
     bufs: (Vec<char>, Vec<char>, Vec<char>),
     /// 目录名剪枝规则（与全局建库同一份名单，用户改了设置这里立刻跟着变）。
@@ -2339,7 +2314,7 @@ impl DeepScan {
         if let Ok(entries) = std::fs::read_dir(root) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if !is_walkable_dir(&entry, &name, &names) {
+                if !entry.file_type().is_ok_and(|ft| ft.is_dir()) || names.matches(&name) {
                     continue;
                 }
                 let bucket = if dir_name_matches(&name, query_lower, &mut matcher, &mut bufs) {
@@ -2352,7 +2327,6 @@ impl DeepScan {
         }
         Self {
             query: query_lower.to_string(),
-            done: hot.is_empty() && cold.is_empty(),
             hot,
             cold,
             cur: None,
@@ -2370,14 +2344,7 @@ impl DeepScan {
     /// 「队列空」不等于「扫完」：批次可能正好在一个目录中间用完，那个目录的
     /// 迭代器还在 `cur` 里等着继续。
     pub fn is_done(&self) -> bool {
-        self.done || self.capped() || (self.hot.is_empty() && self.cold.is_empty() && self.cur.is_none())
-    }
-
-    /// 撞到上限了（扫的条目太多 / 低档结果太多 / 总量太多）。
-    fn capped(&self) -> bool {
-        self.scanned >= DEEP_MAX_ENTRIES
-            || self.weak >= DEEP_MAX_RESULTS
-            || self.emitted >= DEEP_MAX_TOTAL
+        self.hit_cap() || (self.hot.is_empty() && self.cold.is_empty() && self.cur.is_none())
     }
 
     /// 已经扫过多少个条目（跨批次）。界面拿它显示「搜到哪了」。
@@ -2387,7 +2354,9 @@ impl DeepScan {
 
     /// 是不是被上限掐停的（而不是真的扫完了）。状态栏要据此说明结果不完整。
     pub fn hit_cap(&self) -> bool {
-        self.capped()
+        self.scanned >= DEEP_MAX_ENTRIES
+            || self.weak >= DEEP_MAX_RESULTS
+            || self.emitted >= DEEP_MAX_TOTAL
     }
 
     /// 续跑一批：最多返回 `want` 条，最多扫 `DEEP_BATCH_SCAN` 个条目。
@@ -2396,22 +2365,23 @@ impl DeepScan {
     /// 这也是「改词立刻换扫描」能生效的原因：被中断时丢掉的只是队列，
     /// 已经回传的结果不受影响。
     pub fn next_batch(&mut self, want: usize) -> Vec<DeepItem> {
+        let want = want.min(DEEP_MAX_TOTAL.saturating_sub(self.emitted));
+        if want == 0 || self.is_done() {
+            return Vec::new();
+        }
         let started = std::time::Instant::now();
         let mut out: Vec<DeepItem> = Vec::new();
         let mut scanned_here = 0usize;
         // 本批里「低档命中」的条数。
         let mut weak_here = 0usize;
         loop {
-            if scanned_here >= DEEP_BATCH_SCAN || self.capped() || started.elapsed() >= DEEP_SLICE {
+            if scanned_here >= DEEP_BATCH_SCAN || self.hit_cap() || started.elapsed() >= DEEP_SLICE {
                 break;
             }
             if self.cur.is_none() {
                 // 名字命中查询的目录先走完，再回到普通目录。
                 let next = self.hot.pop_front().or_else(|| self.cold.pop_front());
-                let Some((dir, depth)) = next else {
-                    self.done = true;
-                    break;
-                };
+                let Some((dir, depth)) = next else { break };
                 match std::fs::read_dir(&dir) {
                     Ok(iter) => self.cur = Some((iter, depth)),
                     Err(_) => continue,
@@ -2448,7 +2418,8 @@ impl DeepScan {
                 } else {
                     crate::search::PinyinFields::default()
                 };
-                if ft.is_dir() && is_walkable_dir(&entry, &name, &self.names) && depth < DEEP_MAX_DEPTH {
+                // 只进入真实目录，不能沿目录链接循环搜索。
+                if ft.is_dir() && depth < DEEP_MAX_DEPTH && !self.names.matches(&name) {
                     // 目录名本身就命中查询（`紫颜` 之于 `ziyan`）→ 丢进热队列，
                     // 下一个就进它；否则照旧深度优先（插队头，先把子树走完）。
                     let hot = crate::search::matches_query(
@@ -2469,11 +2440,8 @@ impl DeepScan {
                     &self.query,
                     &mut self.matcher,
                     &mut self.bufs,
-                    ft.is_dir(),
+                    is_dir_entry(ft),
                 ) else {
-                    if out.len() >= want {
-                        break;
-                    }
                     continue;
                 };
                 let strong = score >= crate::search::SCORE_PREFIX;
@@ -2483,25 +2451,18 @@ impl DeepScan {
                     quota_hit = true;
                     break;
                 }
-                let meta = std::fs::symlink_metadata(&path).ok();
-                let size = if ft.is_dir() {
-                    0
-                } else {
-                    meta.as_ref().map(|m| m.len()).unwrap_or(0)
-                };
-                let modified = meta.and_then(|m| m.modified().ok());
-                // 绝对上限卡在**条**上，不是卡在批次边界上：否则最后一批会整批
-                // 塞进来（上限 1 万时会跑到 10 200 条）。
-                if self.emitted + out.len() >= DEEP_MAX_TOTAL {
-                    break;
-                }
                 if !strong {
                     weak_here += 1;
                 }
-                out.push(DeepItem {
-                    entry: crate::fs::FileEntry::from_path(&path, ft.is_dir(), size, modified, false),
-                    fields,
-                });
+                let meta = entry.metadata().ok();
+                let entry = crate::fs::FileEntry::from_file_type(
+                    &path,
+                    ft,
+                    meta.as_ref().map_or(0, |m| m.len()),
+                    meta.and_then(|m| m.modified().ok()),
+                    false,
+                );
+                out.push(DeepItem { entry, fields });
                 if out.len() >= want {
                     break;
                 }
@@ -2512,12 +2473,6 @@ impl DeepScan {
             if out.len() >= want || quota_hit {
                 break;
             }
-        }
-        if self.cur.is_none() && self.hot.is_empty() && self.cold.is_empty() {
-            self.done = true;
-        }
-        if self.capped() {
-            self.done = true;
         }
         self.emitted += out.len();
         self.weak += weak_here;
@@ -2534,15 +2489,6 @@ fn dir_name_matches(
 ) -> bool {
     let fields = crate::search::pinyin_fields(name);
     crate::search::matches_query(name, &fields, query_lower, matcher, bufs)
-}
-
-/// 目录是否值得继续往下走：隐藏目录与系统噪声目录不进入（与全局索引一致）。
-fn is_walkable_dir(entry: &std::fs::DirEntry, name: &str, names: &DirNames) -> bool {
-    if entry.file_type().map(|t| !t.is_dir()).unwrap_or(true) {
-        return false;
-    }
-    // 点开头与用户名单都在 `DirNames::matches` 里，这里不必重复判断。
-    !names.matches(name)
 }
 
 #[cfg(test)]
@@ -2725,8 +2671,9 @@ mod stream_tests {
 
         let view_a = open_view(&dir.join("index.C.bin")).unwrap();
         let view_b = open_view(&dir.join("index.X.bin")).unwrap();
-        let idx = GlobalIndex {
+        let mut idx = GlobalIndex {
             entries: Vec::new(),
+            drive_scope: None,
             views: vec![
                 DriveView { vol: b'C', view: view_a },
                 DriveView { vol: b'X', view: view_b },
@@ -2754,6 +2701,11 @@ mod stream_tests {
         let hits = idx.search("c: data", 10);
         assert!(hits.hits.iter().all(|h| h.path.to_string_lossy().starts_with("C:")));
 
+        idx.set_scope(&[PathBuf::from(r"C:\")]);
+        assert_eq!(idx.len(), 2);
+        assert_eq!(idx.search("alpha", 10).total, 1);
+        assert_eq!(idx.search("beta", 10).total, 0, "停用的盘不能继续被搜索");
+        drop(idx);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2777,6 +2729,10 @@ mod stream_tests {
         idx.views.push(DriveView { vol: 0, view: open_view(&dir.join("old.bin")).unwrap() });
         idx.refresh_meta();
         assert_eq!(idx.len(), 1, "旧版单文件缓存先当一块「不认识的盘」用着");
+        idx.set_scope(&[PathBuf::from(r"D:\")]);
+        assert_eq!(idx.search("old", 10).total, 0, "合并缓存也要遵守盘符范围");
+        idx.set_scope(&[PathBuf::from(r"C:\")]);
+        assert_eq!(idx.search("old", 10).total, 1);
 
         idx.views.push(DriveView { vol: b'C', view: open_view(&dir.join("new.bin")).unwrap() });
         idx.refresh_meta();
@@ -2855,19 +2811,16 @@ mod stream_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 删掉又原样建回来：基础索引里那一行还在，增量里又加了一条，
-    /// 同一个路径不能因此出现两次。
+    /// 删掉再同名建回来，结果只认最新类型，不能让旧目录的分数盖过新文件。
     #[test]
     fn a_recreated_file_shows_up_once() {
         let dir = std::env::temp_dir().join(format!("rove-recreate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("zzztest.txt");
-        std::fs::write(&file, b"x").unwrap();
         let mut b =
             super::super::index_builder::Builder::create_at(dir.join("index.C.bin")).unwrap();
         let data = b.push(REC_ROOT, "C:\\Users\\captain\\Downloads", &pinyin_fields("Downloads"), true, b'C');
-        b.push(data, "zzztest.txt", &pinyin_fields("zzztest.txt"), false, b'C');
+        b.push(data, "zzztest.txt", &pinyin_fields("zzztest.txt"), true, b'C');
         b.finish().unwrap();
 
         let mut idx = GlobalIndex::default();
@@ -2876,8 +2829,7 @@ mod stream_tests {
             view: open_view(&dir.join("index.C.bin")).unwrap(),
         });
         idx.refresh_meta();
-        // 基础索引里那一行的路径是虚构的（测试文件在临时目录），这里把增量条目
-        // 也指到同一条路径上，模拟「同一个路径基础索引里还留着旧行」。
+        // 基础索引和增量行使用同一路径，不访问这条路径。
         let same = "C:\\Users\\captain\\Downloads\\zzztest.txt";
         idx.delta.push(IndexEntry {
             path: PathBuf::from(same),
@@ -2887,10 +2839,12 @@ mod stream_tests {
         });
         // 搜索把两行都命中：去重后只能剩一行，总数也算一行。
         let hits = idx.search("zzztest", 10);
-        let paths: Vec<String> = hits.hits.iter().map(|h| h.path.display().to_string()).collect();
-        assert_eq!(paths.len(), 1, "同一个路径只该出现一次: {paths:?}");
+        assert_eq!(hits.total, 1);
+        assert!(!hits.hits[0].is_dir, "旧目录不能盖过同名新文件");
+        assert_eq!(idx.search_dirs("zzztest", 10).total, 0);
 
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(idx);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// 整个目录在「关着期间」被删掉：日志里只有目录自己那一条记录，
@@ -2916,10 +2870,9 @@ mod stream_tests {
         idx.refresh_meta();
         assert_eq!(idx.search("_p9", 10).total, 2);
 
-        // 「C:\data\doomed 这个目录没了」——只记一条前缀。
-        idx.delta
-            .removed_prefixes
-            .push(norm_key(Path::new("C:\\data\\doomed")) + "\\");
+        // 监视只报旧名，未必知道它是目录。
+        let old = PathBuf::from(r"C:\data\doomed");
+        idx.delta.removed.insert(norm_key(&old), (old, false));
         assert_eq!(
             idx.search("_p9", 10).total,
             1,
@@ -2928,6 +2881,286 @@ mod stream_tests {
         assert_eq!(idx.search("keep", 10).total, 1, "别的文件不受影响");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 临时目录通常就在默认排除的 AppData 下。只用显式规则，不依赖本机用户的设置。
+    fn apply_test_delta(idx: &SharedIndex, changes: &[super::super::usn::Change], mirror: bool) {
+        let names = DirNames::from_settings(&["node_modules".into()]);
+        let filter = super::super::filter::IndexFilter::new(&["**/cache-?".into()]);
+        apply_filtered_changes(idx, changes, mirror, &names, &filter);
+    }
+
+    #[test]
+    fn a_new_search_cancels_a_waiting_unload_or_observes_it() {
+        let mut usage = IndexUse::default();
+        let loaded = AtomicBool::new(true);
+        usage.touch();
+        let old = usage.generation;
+        usage.touch();
+        assert!(!usage.begin_unload(old, &loaded));
+        assert!(loaded.load(Ordering::Acquire));
+        assert!(usage.begin_unload(usage.generation, &loaded));
+        assert!(!usage.begin_unload(usage.generation, &loaded));
+        usage.touch();
+        assert!(!loaded.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn unload_races_with_search_and_replays_the_flushed_delta() {
+        crate::search::isolated_test(|dir| {
+            use std::{sync::mpsc, thread, time::{Duration, Instant}};
+            const TIMEOUT: Duration = Duration::from_secs(5);
+            let wait = |condition: &dyn Fn() -> bool| {
+                let start = Instant::now();
+                while !condition() {
+                    assert!(start.elapsed() < TIMEOUT, "索引线程没有完成交接");
+                    thread::yield_now();
+                }
+            };
+            // 测试临时目录可能在默认排除的 AppData 下。只装这一份缓存，不扫盘、不建监视。
+            let config = crate::config::Config::config_path().unwrap();
+            std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+            std::fs::write(config, r#"{"search_excluded_dir_names":[]}"#).unwrap();
+            let roots = vec![dir.to_owned()];
+            load_test_dirs(dir, &["seed"]);
+            let idx = shared();
+            let path = dir.join("afterseed.txt");
+            std::fs::write(&path, b"x").unwrap();
+            let changes = watch_delta(vec![super::super::watch::Change { path, removed: false }]);
+            apply_test_delta(&idx, &changes, false);
+
+            // 写锁在手，调用方必须能在放锁之前返回，并能取消等在写锁上的卸载。
+            let write = idx.write().unwrap();
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let start = Instant::now();
+                unload();
+                tx.send(start.elapsed()).unwrap();
+            });
+            let elapsed = rx.recv_timeout(TIMEOUT).expect("unload 同步等了写锁");
+            wait(&|| INDEX_WORK.try_lock().is_err());
+            touch();
+            drop(write);
+            wait(&|| INDEX_WORK.try_lock().is_ok());
+            assert!(has_data());
+            assert_eq!(idx.read().unwrap().search("afterseed", 5).total, 1);
+
+            // 这次等卸载已作决定、尚未完成落盘时再搜。用路径锁挡住 append，
+            // 让重载线程必须排在 INDEX_WORK 后，而不是靠猜测磁盘耗时撞时序。
+            let gate = hold_cache_paths();
+            unload();
+            wait(&|| !has_data());
+            touch();
+            let (tx, rx) = mpsc::channel();
+            start_loading(move || {
+                let idx = shared();
+                let empty = idx.read().unwrap().views.is_empty();
+                let loaded = load_cache(&idx, &roots);
+                tx.send((empty, loaded)).unwrap();
+            });
+            assert!(LOADING.load(Ordering::Acquire));
+            assert!(INDEX_WORK.try_lock().is_err());
+            drop(gate);
+            assert_eq!(rx.recv_timeout(TIMEOUT).unwrap(), (true, true));
+            wait(&|| !LOADING.load(Ordering::Acquire));
+            assert!(has_data());
+            let g = idx.read().unwrap();
+            assert_eq!(g.search("seed", 5).total, 2);
+            assert_eq!(g.search("afterseed", 5).hits[0].path, changes[0].path);
+            assert!(super::super::delta_log::take_all().is_empty());
+            eprintln!("unload under write lock: {elapsed:?}; reloaded base + delta: {}", g.len());
+        });
+    }
+
+    #[test]
+    fn name_only_deletion_hides_old_children_but_not_the_rebuilt_tree() {
+        let _serial = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("rove-rebuild-tree-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        set_cache_dir_override(root.join("cache"));
+        let folder = root.join("tree");
+        let old = folder.join("oldchild.txt");
+        let new = folder.join("newchild.txt");
+        let late = folder.join("latechild.txt");
+        let mut base = GlobalIndex::default();
+        for path in [old, root.join("tree2/keepchild.txt")] {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            base.entries.push(IndexEntry { fields: pinyin_fields(&name), path, name, is_dir: false });
+        }
+        let idx = Arc::new(RwLock::new(base));
+        let event = |path: &Path, removed| super::super::usn::Change {
+            path: path.to_path_buf(), removed, is_dir: false,
+        };
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&late, b"old").unwrap();
+        apply_test_delta(&idx, &[event(&late, false)], false);
+        assert_eq!(idx.read().unwrap().search("child", 10).total, 3);
+        std::fs::remove_dir_all(&folder).unwrap();
+        apply_test_delta(&idx, &[event(&folder, true)], false);
+        assert_eq!(idx.read().unwrap().search("child", 10).total, 1);
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&new, b"new").unwrap();
+        apply_test_delta(&idx, &[event(&folder, false), event(&new, false)], false);
+        let check = || {
+            let g = idx.read().unwrap();
+            assert_eq!(g.search("child", 10).total, 2);
+            assert_eq!(g.search("newchild", 10).total, 1);
+            assert_eq!(g.search("keepchild", 10).total, 1);
+            assert_eq!(g.search_dirs("tree", 10).total, 1);
+        };
+        check();
+        flush_delta_to_disk(&mut idx.write().unwrap());
+        apply_test_delta(&idx, &super::super::delta_log::take_all(), false);
+        check();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn late_name_only_removal_invalidates_both_tables_after_replacement() {
+        let _serial = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("rove-late-delete-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        set_cache_dir_override(root.join("cache"));
+        let folder = root.join("tree");
+        let late = folder.join("old_delta.txt");
+        let fresh = folder.join("fresh.txt");
+        let event = |path: &Path, removed| super::super::usn::Change {
+            path: path.to_path_buf(), removed, is_dir: false,
+        };
+        let mut results = Vec::new();
+        for replace_with_file in [true, false] {
+            let mut base = GlobalIndex::default();
+            base.entries.push(IndexEntry {
+                path: folder.join("old_base.txt"), name: "old_base.txt".into(),
+                fields: pinyin_fields("old_base.txt"), is_dir: false,
+            });
+            let idx = Arc::new(RwLock::new(base));
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(&late, b"old").unwrap();
+            apply_test_delta(&idx, &[event(&late, false)], false);
+            std::fs::remove_dir_all(&folder).unwrap();
+            if replace_with_file {
+                std::fs::write(&folder, b"file").unwrap();
+            } else {
+                std::fs::create_dir(&folder).unwrap();
+                std::fs::write(&fresh, b"new").unwrap();
+                // 子项通知比旧目录的删除更早到达，不能把它一并清掉。
+                apply_test_delta(&idx, &[event(&fresh, false)], false);
+            }
+            apply_test_delta(&idx, &[event(&folder, true)], false);
+            let g = idx.read().unwrap();
+            results.push((g.search("old_", 10).total, g.search("fresh", 10).total,
+                g.search("tree", 10).total, g.search_dirs("tree", 10).total));
+            if replace_with_file {
+                std::fs::remove_file(&folder).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(results, [(0, 0, 1, 0), (0, 1, 1, 1)]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn case_only_rename_keeps_the_new_spelling_after_unload() {
+        crate::search::isolated_test(|dir| {
+            load_test_dirs(dir, &["seed"]);
+            let idx = shared();
+            let old = dir.join("before.txt");
+            let new = dir.join("BEFORE.txt");
+            std::fs::write(&old, b"x").unwrap();
+            std::fs::rename(&old, &new).unwrap();
+            let changes = watch_delta(vec![
+                super::super::watch::Change { path: old, removed: true },
+                super::super::watch::Change { path: new.clone(), removed: false },
+            ]);
+            apply_test_delta(&idx, &changes, true);
+            let check = || {
+                let hits = idx.read().unwrap().search("before.txt", 10);
+                assert_eq!(hits.total, 1);
+                assert_eq!(hits.hits[0].name, "BEFORE.txt");
+                assert_eq!(hits.hits[0].path, new);
+            };
+            check();
+            flush_delta_to_disk(&mut idx.write().unwrap());
+            apply_test_delta(&idx, &super::super::delta_log::take_all(), false);
+            check();
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_replacing_a_directory_does_not_inherit_its_children() {
+        crate::search::isolated_test(|dir| {
+            load_test_dirs(dir, &["tree", r"tree\old_base.txt"]);
+            let idx = shared();
+            let tree = dir.join("tree");
+            let target = dir.join("target");
+            std::fs::create_dir(&tree).unwrap();
+            std::fs::create_dir(&target).unwrap();
+            std::fs::write(tree.join("old_delta.txt"), b"old").unwrap();
+            std::fs::write(target.join("old_delta.txt"), b"unrelated").unwrap();
+            let change = |path, removed| super::super::usn::Change { path, removed, is_dir: false };
+            apply_test_delta(&idx, &[change(tree.join("old_delta.txt"), false)], false);
+            assert_eq!(idx.read().unwrap().search("old_", 10).total, 2);
+            std::fs::remove_dir_all(&tree).unwrap();
+            let made = std::process::Command::new("cmd.exe").current_dir(dir)
+                .args(["/d", "/c", "mklink", "/j", "tree", "target"]).output().unwrap();
+            assert!(made.status.success(), "{made:?}");
+            apply_test_delta(&idx, &[change(tree.clone(), true)], false);
+            let g = idx.read().unwrap();
+            assert_eq!(g.search_dirs("tree", 10).total, 1);
+            assert_eq!(g.search("old_", 10).total, 0);
+            std::fs::remove_dir(&tree).unwrap();
+            assert!(target.join("old_delta.txt").is_file());
+        });
+    }
+
+    #[test]
+    fn delta_prunes_excluded_ancestors_and_checks_the_actual_leaf_type() {
+        let root = std::env::temp_dir().join(format!("rove-prune-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let idx = Arc::new(RwLock::new(GlobalIndex::default()));
+        idx.write().unwrap().entries.push(IndexEntry {
+            path: root.clone(),
+            name: "seed".into(),
+            fields: pinyin_fields("seed"),
+            is_dir: true,
+        });
+        let changes = [
+            ("NODE_MODULES/sub/pkg.txt", false),
+            ("src/.git/refs/main", false),
+            ("src/cache-A/sub/item.txt", false),
+            ("src/cache-B", true),
+            ("src/a.TMP", false),
+            ("node_modules-old/.gitignore", false),
+            ("src/report.tmp", true),
+        ]
+        .into_iter()
+        .map(|(name, is_dir)| {
+            let path = root.join(name);
+            if is_dir {
+                std::fs::create_dir_all(&path).unwrap();
+            } else {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, b"x").unwrap();
+            }
+            super::super::watch::Change {
+                path,
+                // 删除通知到达时已同名重建为目录，不能按旧的文件类型过滤。
+                removed: name == "src/report.tmp",
+            }
+        })
+        .collect();
+        apply_test_delta(&idx, &watch_delta(changes), false);
+        std::fs::remove_dir_all(root).unwrap();
+        let g = idx.read().unwrap();
+        let kept: Vec<_> = g
+            .delta
+            .added
+            .iter()
+            .map(|e| (e.name.as_str(), e.is_dir))
+            .collect();
+        assert_eq!(kept, [(".gitignore", false), ("report.tmp", true)]);
     }
 
     /// 索引让出内存之后（托盘待机）：内存里不留增量，变化写盘；下次加载读回
@@ -2957,10 +3190,8 @@ mod stream_tests {
         // 让出内存前：内存增量里已经有一条（校验要它真实存在）。
         let first = files.join("first_while_loaded.txt");
         std::fs::write(&first, b"x").unwrap();
-        apply_changes(
-            &idx,
-            vec![super::super::watch::Change { path: first.clone(), removed: false }],
-        );
+        let added = |path| super::super::watch::Change { path, removed: false };
+        apply_test_delta(&idx, &watch_delta(vec![added(first)]), true);
         // 让出内存：内存增量落盘并清空，映射丢掉。
         {
             let mut w = idx.write().unwrap();
@@ -2972,10 +3203,8 @@ mod stream_tests {
         // 待机期间又来一条：直接进文件，不进内存。
         let second = files.join("second_while_tray.txt");
         std::fs::write(&second, b"x").unwrap();
-        apply_changes(
-            &idx,
-            vec![super::super::watch::Change { path: second.clone(), removed: false }],
-        );
+        let changes = watch_delta(vec![added(second), added(files.join(".git/refs/main"))]);
+        apply_test_delta(&idx, &changes, true);
         {
             let w = idx.read().unwrap();
             assert!(
@@ -2993,7 +3222,7 @@ mod stream_tests {
         let disk = super::super::delta_log::take_all();
         let dbg: Vec<String> = disk.iter().map(|c| c.path.display().to_string()).collect();
         assert_eq!(disk.len(), 2, "两条都该在磁盘增量里: {dbg:?}");
-        super::apply_usn_changes_on(&idx, &disk);
+        apply_test_delta(&idx, &disk, false);
         {
             let w = idx.read().unwrap();
             assert_eq!(w.search("first_while_loaded", 10).total, 1);
@@ -3051,9 +3280,14 @@ mod stream_tests {
     /// 解析 + 应用 + 查询」整条链，而不只是几个纯函数。
     #[test]
     fn watcher_feeds_new_files_into_the_index() {
-        let dir = std::env::temp_dir().join(format!("rove-watch-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        // apply_changes 会把删除事件同步写入磁盘增量。不能写进用户缓存或其他
+        // 并行测试的日志，也不能把日志放在被监视的目录内。
+        let _serial = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("rove-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("files");
         std::fs::create_dir_all(&dir).unwrap();
+        set_cache_dir_override(root.join("cache"));
         // 监视只在索引加载之后才开（生产上也一样），所以先给它一份已映射的索引 ——
         // 没有映射时增量是直接落盘的，那是另一条路径（见 `delta_log` 的测试）。
         let base = dir.join("index.C.bin");
@@ -3095,7 +3329,7 @@ mod stream_tests {
             "监视应当报上新文件，收到的是 {:?}",
             got.iter().map(|c| c.path.display().to_string()).collect::<Vec<_>>()
         );
-        apply_changes(&idx, got);
+        apply_test_delta(&idx, &watch_delta(got), true);
         {
             let g = idx.read().unwrap();
             assert_eq!(g.search("zzwatch", 10).total, 1, "新建的文件应当立刻能搜到");
@@ -3117,13 +3351,14 @@ mod stream_tests {
                 break;
             }
         }
-        apply_changes(&idx, got);
+        apply_test_delta(&idx, &watch_delta(got), true);
         {
             let g = idx.read().unwrap();
             assert_eq!(g.search("zzwatch", 10).total, 0, "删掉的文件不该再出现在结果里");
         }
         drop(watcher);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(idx);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// 用户手动删掉某一块盘的索引文件：缓存还在、时间也是新的，但覆盖不全。
@@ -3174,6 +3409,38 @@ mod stream_tests {
         assert!(meta.built_at.is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_this_builds_enabled_and_finished_drives_are_adopted() {
+        let _serial = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("rove-adopt-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        set_cache_dir_override(dir.clone());
+        let idx = Arc::new(RwLock::new(GlobalIndex::default()));
+        let roots = [PathBuf::from(r"C:\")];
+        let mut installed = Vec::new();
+        let stop = AtomicBool::new(false);
+        let write = |path, vol, name| {
+            let mut b = super::super::index_builder::Builder::create_at(path).unwrap();
+            b.push(REC_ROOT, name, &pinyin_fields(name), true, vol);
+            b.finish().unwrap();
+        };
+        write(drive_path(b'C'), b'C', r"C:\old");
+        write(drive_stage_path(b'D'), b'D', r"D:\unselected");
+        adopt_ready_drives(&idx, &roots, &mut installed, &stop);
+        assert!(installed.is_empty(), "同秒旧缓存和范围外的盘都不算本轮结果");
+        assert!(drive_stage_path(b'D').exists());
+        write(drive_stage_path(b'C'), b'C', r"C:\fresh");
+        stop.store(true, Ordering::Relaxed);
+        adopt_ready_drives(&idx, &roots, &mut installed, &stop);
+        assert!(installed.is_empty(), "取消后不再接收结果");
+        stop.store(false, Ordering::Relaxed);
+        adopt_ready_drives(&idx, &roots, &mut installed, &stop);
+        assert_eq!(installed, [b'C']);
+        assert_eq!(idx.read().unwrap().search("fresh", 10).total, 1);
+        drop(idx);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// 关着 Rove 期间改过文件：即使还没到过期间隔，这份缓存也不算「新」，
@@ -3265,6 +3532,8 @@ mod tests {
 
         let mut scan = DeepScan::new(&root, "bengugu");
         assert!(!scan.is_done(), "还没扫完就先报完了");
+        assert!(scan.next_batch(0).is_empty());
+        assert_eq!(scan.scanned(), 0);
         let first = scan.next_batch(2);
         assert_eq!(first.len(), 2, "第一批只该给 2 条");
         let rest = scan.next_batch(10);

@@ -260,7 +260,9 @@ fn list_unc_shares(host: &str) -> Vec<FileEntry> {
                 continue;
             }
             let path = Path::new(host).join(&name);
-            entries.push(FileEntry::from_path(&path, true, 0, None, false));
+            let mut entry = FileEntry::from_path(&path, true, 0, None, false);
+            entry.is_symlink = Some(false);
+            entries.push(entry);
         }
         unsafe {
             let _ = NetApiBufferFree(Some(buffer as *const core::ffi::c_void));
@@ -287,7 +289,6 @@ pub fn try_list_directory(path: &Path) -> Result<Vec<FileEntry>, std::io::Error>
     }
     let read_dir = std::fs::read_dir(path)?;
     let mut entries = Vec::new();
-    let is_network = path.to_string_lossy().starts_with(r"\\");
 
     for entry in read_dir.flatten() {
         let path = entry.path();
@@ -295,19 +296,8 @@ pub fn try_list_directory(path: &Path) -> Result<Vec<FileEntry>, std::io::Error>
         #[cfg(not(windows))]
         let name = entry.file_name().to_string_lossy().into_owned();
 
-        // 核心修复：网络路径下直接使用 entry.metadata()，避免二次跨网络请求；
-        // 本地路径仍用 symlink_metadata 防止 Junction 死循环。
-        let meta = if is_network {
-            entry.metadata().ok()
-        } else {
-            std::fs::symlink_metadata(&path).ok()
-        };
-
-        let Some(meta) = meta else { continue; };
-
-        let is_dir = meta.is_dir();
-        let size = if is_dir { 0 } else { meta.len() };
-        let modified = meta.modified().ok();
+        // DirEntry::metadata 不跟随链接；Windows 上直接复用枚举数据，不逐项查盘。
+        let Ok(meta) = entry.metadata() else { continue };
 
         // 隐藏与否只看**文件系统自己的属性**：Windows 上就是
         // FILE_ATTRIBUTE_HIDDEN（= 2），与资源管理器一致。
@@ -323,7 +313,13 @@ pub fn try_list_directory(path: &Path) -> Result<Vec<FileEntry>, std::io::Error>
         #[cfg(not(windows))]
         let is_hidden = name.starts_with('.');
 
-        entries.push(FileEntry::from_path(&path, is_dir, size, modified, is_hidden));
+        entries.push(FileEntry::from_file_type(
+            &path,
+            meta.file_type(),
+            meta.len(),
+            meta.modified().ok(),
+            is_hidden,
+        ));
     }
     Ok(entries)
 }
@@ -454,6 +450,7 @@ pub fn test_entry(name: &str, is_dir: bool, size: u64) -> FileEntry {
         path: Path::new(name).to_path_buf(),
         original_path: None,
         is_dir,
+        is_symlink: Some(false),
         size,
         modified: None,
         ext: String::new(),
@@ -480,6 +477,11 @@ const FILE_ATTRIBUTE_RECALL: u32 = 0x00040000 | 0x00400000;
 /// 走 [`dir_size_bulk`]：一次系统调用取回一整页目录项。拿不到（非 Windows、
 /// 卷不支持这个信息类）才退回 [`calculate_dir_size_walk`] 的逐条递归。
 pub fn calculate_dir_size(dir: &Path, stop: &AtomicBool) -> (u64, bool) {
+    // 入队后目录可能被换成联接。快速遍历也必须在打开根目录前检查，
+    // 否则只跳过子目录里的链接，仍会把目标整棵树计入体积。
+    if stop.load(Ordering::Relaxed) || !scannable_dir(dir) {
+        return (0, true);
+    }
     #[cfg(windows)]
     {
         if let Some(res) = dir_size_bulk(dir, stop) {
@@ -487,6 +489,19 @@ pub fn calculate_dir_size(dir: &Path, stop: &AtomicBool) -> (u64, bool) {
         }
     }
     calculate_dir_size_walk(dir, stop)
+}
+
+fn scannable_dir(dir: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else { return false };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_RECALL) != 0 {
+            return false;
+        }
+    }
+    meta.is_dir()
 }
 
 /// 一次 `GetFileInformationByHandleEx` 取回一整批目录项的目录遍历。
@@ -688,18 +703,6 @@ fn calculate_dir_size_walk(dir: &Path, stop: &AtomicBool) -> (u64, bool) {
         return (0, true);
     }
 
-    // 根节点防御：若目标自身即为 Junction/Reparse Point（如自环入口），直接跳过
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if let Ok(meta) = std::fs::symlink_metadata(dir) {
-            if (meta.file_attributes() & 0x400) != 0 {
-                dirsize_trace(format!("skip reparse ROOT: {}", dir.display()));
-                return (0, true);
-            }
-        }
-    }
-
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         // 无法读取（如 Access Denied 无权限、设备忙等）-> 标为 partial 下界
         return (0, true);
@@ -717,6 +720,10 @@ fn calculate_dir_size_walk(dir: &Path, stop: &AtomicBool) -> (u64, bool) {
             continue;
         };
 
+        if meta.is_symlink() {
+            is_partial = true;
+            continue;
+        }
         if meta.is_dir() {
             // 仅目录需跳过 Junction 重解析点（防 Application Data 等自环死循环）；
             // 普通文件即使带虚拟化重解析点标记（Office C2R / WindowsApps 的
@@ -730,13 +737,6 @@ fn calculate_dir_size_walk(dir: &Path, stop: &AtomicBool) -> (u64, bool) {
                         entry.path().display()
                     ));
                     is_partial = true; // 存在未统计的子树，整体标记为下界
-                    continue;
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                if meta.file_type().is_symlink() {
-                    is_partial = true;
                     continue;
                 }
             }

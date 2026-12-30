@@ -288,7 +288,7 @@ pub fn run_child() -> i32 {
         let Some(saved) = read_cursor(vol) else {
             continue;
         };
-        let (status, cursor, changes) = catch_up_drive(root, vol, saved, &stop);
+        let (status, cursor, changes) = catch_up_drive(vol, saved, &stop);
         if status == Status::Resumed {
             resumed += 1;
         }
@@ -310,7 +310,6 @@ pub fn run_child() -> i32 {
 /// 从游标把一块盘追到现在。
 #[cfg(windows)]
 fn catch_up_drive(
-    root: &Path,
     vol: u8,
     saved: Cursor,
     stop: &AtomicBool,
@@ -421,13 +420,11 @@ fn catch_up_drive(
             String::new()
         }
     );
-    let _ = root;
     (Status::Resumed, Some(now), changes)
 }
 
 #[cfg(not(windows))]
 fn catch_up_drive(
-    _root: &Path,
     _vol: u8,
     _saved: Cursor,
     _stop: &AtomicBool,
@@ -460,6 +457,10 @@ fn walk_into(
     out: &mut Vec<Change>,
     stop: &AtomicBool,
 ) -> bool {
+    // 日志的目录位也包括联接。根本身已有一条变更，只给真实目录补子项。
+    if !std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
+        return true;
+    }
     let mut stack = vec![root.to_path_buf()];
     let mut budget = MAX_WALK;
     while let Some(dir) = stack.pop() {
@@ -475,7 +476,8 @@ fn walk_into(
             }
             budget -= 1;
             let path = entry.path();
-            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            let Ok(kind) = entry.file_type() else { continue };
+            let is_dir = crate::fs::entry::is_dir_entry(kind);
             // 名单里的目录（node_modules 之类）本来就不进索引，搬进来也别列。
             if is_dir
                 && path
@@ -490,7 +492,7 @@ fn walk_into(
                 removed: false,
                 is_dir,
             });
-            if is_dir {
+            if kind.is_dir() {
                 stack.push(path);
             }
         }
@@ -513,6 +515,34 @@ pub fn current_cursor(volume: &usn_journal_rs::volume::Volume) -> Option<Cursor>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn catch_up_lists_junctions_without_walking_their_targets() {
+        let root = std::env::temp_dir().join(format!("rove-usn-link-{}", std::process::id()));
+        let parent = root.join("parent");
+        let alias = parent.join("alias");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::write(root.join(r"real\only-once.txt"), b"data").unwrap();
+        let output = std::process::Command::new("cmd.exe")
+            .current_dir(&root)
+            .args(["/d", "/c", "mklink", "/j", r"parent\alias", "real"])
+            .output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let names = crate::search::index::DirNames::from_names(&[]);
+        let stop = AtomicBool::new(false);
+        let mut direct = Vec::new();
+        let mut nested = Vec::new();
+        assert!(walk_into(&alias, &names, &mut direct, &stop));
+        assert!(walk_into(&parent, &names, &mut nested, &stop));
+        std::fs::remove_dir(&alias).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(direct.is_empty(), "补扫联接时不应读到目标里的文件");
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0].path, alias);
+        assert!(nested[0].is_dir);
+    }
 
     #[test]
     fn reasons_map_to_appear_and_disappear() {

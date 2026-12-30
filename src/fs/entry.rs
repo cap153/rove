@@ -52,6 +52,8 @@ pub struct FileEntry {
     /// 这里只用于还原、彻底删除和「路径」列显示。
     pub original_path: Option<std::path::PathBuf>,
     pub is_dir: bool,
+    /// 不跟随链接的枚举结果；全盘索引只有路径和目录位，不能把未知当成普通文件。
+    pub is_symlink: Option<bool>,
     pub size: u64,
     pub modified: Option<SystemTime>,
     /// 小写扩展名（不含点）；目录为空。
@@ -67,11 +69,42 @@ pub struct FileEntry {
     pub dir_size_loaded: bool,
     /// 是否为部分统计/下界估值（遇到跳过的子目录或权限受限）。
     pub dir_size_partial: bool,
-    /// 是否为跳过自动扫描的系统目录（显示 "—"）。
+    /// 是否为跳过自动扫描的系统目录或目录链接（显示 "—"）。
     pub dir_size_deferred: bool,
 }
 
+/// Windows 的 is_dir() 不含目录链接。列表和索引按目录展示，但递归遍历
+/// 必须仍用原始的 is_dir()，避免走进链接环。
+pub(crate) fn is_dir_entry(kind: std::fs::FileType) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        kind.is_dir() || kind.is_symlink_dir()
+    }
+    #[cfg(not(windows))]
+    kind.is_dir()
+}
+
 impl FileEntry {
+    /// 只用枚举时已经拿到的类型，不访问链接目标。
+    pub fn from_file_type(
+        path: &Path,
+        kind: std::fs::FileType,
+        size: u64,
+        modified: Option<SystemTime>,
+        is_hidden: bool,
+    ) -> Self {
+        let is_dir = is_dir_entry(kind);
+        let size = if is_dir { 0 } else { size };
+        let mut entry = Self::from_path(path, is_dir, size, modified, is_hidden);
+        entry.is_symlink = Some(kind.is_symlink());
+        if is_dir && kind.is_symlink() {
+            entry.dir_size_loaded = true;
+            entry.dir_size_deferred = true;
+        }
+        entry
+    }
+
     pub fn from_path(
         path: &Path,
         is_dir: bool,
@@ -105,6 +138,7 @@ impl FileEntry {
             path: path.to_path_buf(),
             original_path: None,
             is_dir,
+            is_symlink: None,
             size,
             modified,
             ext,
@@ -131,6 +165,7 @@ impl FileEntry {
             path: std::path::PathBuf::from(format!("{}:\\", drive.letter)),
             original_path: None,
             is_dir: true,
+            is_symlink: Some(false),
             size: drive.total_bytes,
             modified: None,
             ext: String::new(),

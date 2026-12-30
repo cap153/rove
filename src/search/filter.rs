@@ -61,6 +61,10 @@ impl IndexFilter {
 
     /// 针对目录的拦截判定（只看用户自定义的路径/通配符规则）。
     pub fn is_skipped_dir(&self, path: &Path) -> bool {
+        // 默认没有路径规则；增量监视要逐层核对祖先，避免每一层都分配路径字符串。
+        if self.globset.is_empty() {
+            return false;
+        }
         let p = path.to_string_lossy().replace('\\', "/");
         self.globset.is_match(&p)
     }

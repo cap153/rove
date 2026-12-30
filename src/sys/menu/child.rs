@@ -604,6 +604,21 @@ fn attach_icon(hmenu: HMENU, key: &str, mask: &'static [u8], icon_px: usize) {
     MENU_ICONS.with(|list| list.borrow_mut().push(bitmap));
 }
 
+/// 慢盘不能连精简菜单也拖到看门狗超时。子进程只服务这一张菜单，
+/// 过时就省略这一项，未完成的探测随子进程退出。
+fn probe_link(path: &Path) -> bool {
+    let path = path.to_path_buf();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new().spawn(move || {
+        let show = std::fs::symlink_metadata(&path).is_ok_and(|meta| {
+            meta.is_symlink() || (meta.is_file() && crate::sys::shell::is_shortcut(&path))
+        });
+        let _ = tx.send(show);
+    });
+    rx.recv_timeout(std::time::Duration::from_millis(100))
+        .unwrap_or(false)
+}
+
 fn append_nodes(
     hmenu: HMENU,
     nodes: &[MenuNode],
@@ -614,6 +629,11 @@ fn append_nodes(
 ) -> WinResult<()> {
     for node in nodes {
         match node {
+            MenuNode::IfLink { path, item } => {
+                if probe_link(path) {
+                    append_nodes(hmenu, std::slice::from_ref(item.as_ref()), next_id, map, icon_px)?;
+                }
+            }
             MenuNode::Separator => unsafe {
                 AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null())?;
             },
@@ -645,8 +665,17 @@ fn append_nodes(
                 children,
             } => {
                 let sub = unsafe { CreatePopupMenu()? };
+                if let Err(err) = append_nodes(sub, children, next_id, map, icon_px) {
+                    let _ = unsafe { DestroyMenu(sub) };
+                    return Err(err);
+                }
+                // 条件项可能全部被过滤；空子菜单既不占一行，也不能留下孤立句柄。
+                trim_separators(sub);
+                if unsafe { GetMenuItemCount(Some(sub)) } <= 0 {
+                    let _ = unsafe { DestroyMenu(sub) };
+                    continue;
+                }
                 APP_POPUPS.with(|list| list.borrow_mut().push(sub.0 as isize));
-                append_nodes(sub, children, next_id, map, icon_px)?;
                 let mut flags = MF_POPUP | MF_STRING;
                 if !enabled {
                     flags |= MF_GRAYED;
@@ -663,6 +692,46 @@ fn append_nodes(
         }
     }
     Ok(())
+}
+
+/// 不弹窗，直接检查子进程收到的条件项是否占用了原生菜单行和命令号。
+#[test]
+fn conditional_link_nodes_only_register_matching_commands() {
+    let dir = std::env::temp_dir().join(format!("rove-menu-{}.lnk", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("快捷方式.LNK");
+    std::fs::write(&file, b"").unwrap();
+    let node = |path, key: &str| MenuNode::IfLink {
+        path,
+        item: Box::new(MenuNode::Item {
+            key: key.into(),
+            label: "打开目标位置".into(),
+            enabled: true,
+            checked: false,
+        }),
+    };
+    let nodes = vec![
+        MenuNode::Submenu {
+            label: "不能留下空子菜单".into(),
+            enabled: true,
+            children: vec![node(dir.clone(), "folder")],
+        },
+        node(std::env::current_exe().unwrap(), "ordinary"),
+        node(file.clone(), "shortcut"),
+    ];
+    let bytes = bincode::serialize(&nodes).unwrap();
+    let nodes: Vec<MenuNode> = bincode::deserialize(&bytes).unwrap();
+    let menu = unsafe { CreatePopupMenu() }.unwrap();
+    let mut next_id = APP_FIRST;
+    let mut map = HashMap::new();
+    append_nodes(menu, &nodes, &mut next_id, &mut map, 16).unwrap();
+    let count = unsafe { GetMenuItemCount(Some(menu)) };
+    unsafe { DestroyMenu(menu) }.unwrap();
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(next_id, APP_FIRST + 1);
+    assert_eq!(map[&APP_FIRST], "shortcut");
 }
 
 /// 去掉连续 / 首尾分隔线：Shell 菜单按条件吞掉项后经常留下空档。
