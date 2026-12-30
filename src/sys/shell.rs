@@ -583,10 +583,8 @@ mod imp {
 
     /// 用默认程序打开一个文件 / 文件夹 / 脚本。
     ///
-    /// 不用 `open` crate：它只检查「powershell 子进程有没有创建成功」，
-    /// 真正执行 ShellExecute 的那一步失败（没有关联程序、需要提权、
-    /// 路径在 UNC 上、被策略拦住……）一律被吞掉，表现就是「双击没反应」。
-    /// 这里直接拿 `ShellExecuteExW` 的返回值 + `GetLastError`，失败必有话说。
+    /// 直接检查 `ShellExecuteExW` 的返回值和 `GetLastError`，避免通过 PowerShell
+    /// 间接启动时丢失没有关联程序、需要提权等错误。
     pub fn shell_open(path: &Path) -> Result<(), String> {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::UI::Shell::{
@@ -1198,9 +1196,8 @@ mod imp {
         0
     }
 
-    /// 非 Windows：退回 `open` crate（只有宿主机 check/test 会走到）。
-    pub fn shell_open(path: &Path) -> Result<(), String> {
-        open::that_detached(path).map_err(|e| e.to_string())
+    pub fn shell_open(_path: &Path) -> Result<(), String> {
+        Err("原生 Shell 操作仅在 Windows 支持".into())
     }
 
     pub fn purge_items(paths: &[PathBuf], _hwnd: isize) -> bool {

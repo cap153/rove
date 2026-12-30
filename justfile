@@ -1,36 +1,51 @@
-set shell := ["bash", "-cu"]
+set shell := ["sh", "-cu"]
+set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-Command"]
 
-# femtovg 走 gnu（mingw 交叉编译）：同一个 commit 编出来的 exe 比 msvc 小约 1 MB
-# （实测 13.3 MB vs 14.3 MB），备用版本来就是要小，所以这里保留 gnu。
+# Windows 直接用本机 MSVC；WSL 下保留 MinGW（轻量版体积更小）和 cargo-xwin。
 gnu := "x86_64-pc-windows-gnu"
 msvc := "x86_64-pc-windows-msvc"
+build_femtovg := if os() == "windows" { "cargo build" } else { "cargo build --target " + gnu }
+build_skia := if os() == "windows" { "cargo build" } else { "cargo xwin build --target " + msvc }
+target_dir := env("CARGO_TARGET_DIR", "target")
 dist := "dist"
 
 [private]
 default:
     @just --list
 
-# femtovg（OpenGL / 轻量备用）的 release 构建：gnu（mingw）目标，产物改名 rove_.exe
-rel:
-    cargo build --release --target {{gnu}}
-    mkdir -p {{dist}}
-    cp "target/{{gnu}}/release/rove.exe" "{{dist}}/rove_.exe"
-    echo "-> {{dist}}/rove_.exe"
+# Skia（Direct3D 12，默认推荐）调试构建
+debug:
+    {{ build_skia }} --features skia
 
-# Skia（Direct3D 12 / 默认推荐）的 release 构建：产物改名 rove.exe
-skia:
-    cargo xwin build --release --target {{msvc}} --features skia
-    mkdir -p {{dist}}
-    cp "target/{{msvc}}/release/rove.exe" "{{dist}}/rove.exe"
-    echo "-> {{dist}}/rove.exe"
+# femtovg（OpenGL，轻量备用）调试构建
+debug-femtovg:
+    {{ build_femtovg }}
 
-# 两个渲染器的 release 都编（先 femtovg，再 Skia），产物都落在 dist/
+# femtovg 发布构建 → dist/rove_.exe
+rel: && (_dist gnu "rove_.exe")
+    {{ build_femtovg }} --release
+
+# Skia 发布构建 → dist/rove.exe
+skia: && (_dist msvc "rove.exe")
+    {{ build_skia }} --release --features skia
+
+# Windows 上两个版本共用同一个 Cargo 输出路径，每次构建后立即复制。
+# 依次构建并打包 femtovg 和 Skia 两个发布版
 all: rel skia
 
-# 把某个版本的更新日志固化成 docs/releases/<版本>.md（默认 = Cargo.toml 里的版本）。
-# 之后这个版本就冻结在仓库里，改文案直接手改文件，不会再被 git 历史覆盖。
+[windows]
+_dist _target name:
+    New-Item -ItemType Directory -Force -Path '{{ dist }}' -ErrorAction Stop | Out-Null
+    Copy-Item -LiteralPath '{{ target_dir }}/release/rove.exe' -Destination '{{ dist }}/{{ name }}' -Force -ErrorAction Stop
+    Write-Host '-> {{ dist }}/{{ name }}'
+
+[unix]
+_dist target name:
+    mkdir -p "{{ dist }}"
+    cp "{{ target_dir }}/{{ target }}/release/rove.exe" "{{ dist }}/{{ name }}"
+    echo "-> {{ dist }}/{{ name }}"
+
+# 固化更新日志到 docs/releases/<版本>.md（默认读取 Cargo.toml 的版本）
+[arg("ver", pattern='([0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?)?')]
 notes ver="":
-    ver="{{ver}}"; \
-    if [ -z "$ver" ]; then ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1); fi; \
-    cargo run --quiet --manifest-path tools/notes/Cargo.toml -- "$ver" "docs/releases/$ver.md"; \
-    echo "写入 docs/releases/$ver.md（$(grep -c '^- ' docs/releases/$ver.md) 条）"
+    cargo run --quiet --manifest-path tools/notes/Cargo.toml -- {{ quote(ver) }}
