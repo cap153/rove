@@ -4,7 +4,7 @@
 //! 同一份代码有两个使用者：
 //!
 //! * `build.rs`（正常编译时）：算完写进 `$OUT_DIR/release_notes.rs` 供 exe 内嵌；
-//! * `tools/notes.rs`（`just notes`）：只把当前版本那段写进 `docs/releases/<版本>.md`。
+//! * `tools/notes`（`just notes`）：只把当前版本那段写进 `docs/releases/<版本>.md`。
 //!
 //! 抽出来是为了 `just notes` 不必为此编一遍整个程序 —— 它只要跑这个生成器。
 //!
@@ -82,10 +82,7 @@ impl Generated {
             code.push_str(&format!("    ({}, {}),\n", quote(version), quote(text)));
         }
         code.push_str("];\n");
-        std::fs::write(out.join("release_notes.rs"), code)?;
-        // 顺手留一份人可读的副本，`just notes` 直接拷它入库。
-        std::fs::write(out.join("current_notes.md"), &self.current)?;
-        Ok(())
+        std::fs::write(out.join("release_notes.rs"), code)
     }
 }
 
@@ -147,7 +144,7 @@ fn utc_stamp() -> String {
 }
 
 /// 当前版本的更新日志：上一个 tag 到 `HEAD`（或本版本的 tag）之间的提交。
-fn current_notes(version: &str) -> String {
+pub(crate) fn current_notes(version: &str) -> String {
     // 提交变了要重跑。`.git/refs` 是目录，mtime 会跟着新 ref 变。
     watch(".git/refs");
     watch("src");
@@ -219,7 +216,7 @@ fn read_released(current: &str) -> Vec<(String, String)> {
 }
 
 /// 版本号：`X.Y.Z` 或 `X.Y.Z-<预发布>`（`0.1.6-rc.1` 这种 GitHub 预览版也要认）。
-fn is_version(text: &str) -> bool {
+pub(crate) fn is_version(text: &str) -> bool {
     let (core, pre) = match text.split_once('-') {
         Some((core, pre)) => (core, Some(pre)),
         None => (text, None),
@@ -229,10 +226,10 @@ fn is_version(text: &str) -> bool {
         && parts
             .iter()
             .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
-    let pre_ok = pre.is_none_or(|p| {
-        !p.is_empty()
-            && p.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    let pre_ok = pre.is_none_or(|pre| {
+        pre.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
     });
     core_ok && pre_ok
 }
@@ -399,7 +396,6 @@ fn tag_of(kind: &str) -> Option<Tag> {
         "docs" | "doc" | "chore" | "test" | "tests" | "ci" | "build" | "logs" | "log"
         | "release" | "wip" | "merge" => None,
         // 没有前缀（或前缀不认识）也算用户可见的改动。
-        "" => Some(Tag::Improved),
         _ => Some(Tag::Improved),
     }
 }
