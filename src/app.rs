@@ -565,11 +565,16 @@ enum MenuScope {
 struct MenuRequest {
     page_id: u64,
     scope: Option<MenuScope>,
-    anchor: Option<PathBuf>,
+    /// 菜单显示和执行共用同一行的路径与类型，不能在回调时重新判定目录。
+    anchor: Option<FileEntry>,
 }
 
-#[cfg(windows)]
 impl MenuRequest {
+    fn chosen_path<'a>(&'a self, paths: &'a [PathBuf]) -> Option<&'a PathBuf> {
+        self.anchor.as_ref().map(|e| &e.path).or_else(|| paths.first())
+    }
+
+    #[cfg(windows)]
     fn is_current(self: &std::sync::Arc<Self>, latest: &std::sync::Weak<Self>, state: &AppState) -> bool {
         if !std::sync::Weak::ptr_eq(latest, &std::sync::Arc::downgrade(self))
             || self.page_id != state.active().active().page_id
@@ -579,7 +584,13 @@ impl MenuRequest {
         match &self.scope {
             // 复制、删除等动作复用快捷键逻辑，操作的是此刻可见的选择集。
             Some(MenuScope::Selection(paths)) => {
-                !state.settings_open && *paths == state.active().active().selected_paths()
+                let pane = state.active().active();
+                !state.settings_open && *paths == pane.selected_paths()
+                    && self.anchor.as_ref().is_none_or(|clicked| {
+                        pane.entries.iter().chain(&pane.deep_entries)
+                            .find(|e| e.path == clicked.path)
+                            .is_some_and(|e| e.is_dir == clicked.is_dir)
+                    })
             }
             Some(MenuScope::Background) => !state.settings_open,
             None => true,
@@ -5636,6 +5647,7 @@ mod tests {
     fn arg_token_appends_when_caret_is_unknown() {
         // 空文本：直接就是那个参数。
         assert_eq!(insert_arg_token("", "{name}", -1, -1), ("\"{name}\"".to_string(), 8));
+        assert_eq!(insert_arg_token("", "{target_paths}", -1, -1), ("{target_paths}".into(), 14));
         // 非空且末尾不是空格：补一个空格再追加。
         assert_eq!(
             insert_arg_token("cmd", "{name}", -1, -1),
@@ -6251,10 +6263,14 @@ mod tests {
         let request = Arc::new(MenuRequest {
             page_id: pane.page_id,
             scope: Some(MenuScope::Selection(pane.selected_paths())),
-            anchor: None,
+            anchor: Some(pane.entries[0].clone()),
         });
         let latest = Arc::downgrade(&request);
         assert!(request.is_current(&latest, &state));
+        // 同名文件变成了目录，路径列表没有变化，但不能沿用原菜单的作用对象。
+        state.active_mut().active_mut().entries[0].is_dir = true;
+        assert!(!request.is_current(&latest, &state));
+        state.active_mut().active_mut().entries[0].is_dir = false;
         let next = Arc::new(MenuRequest { page_id: request.page_id, scope: None, anchor: None });
         assert!(!request.is_current(&Arc::downgrade(&next), &state));
         let pane = state.active_mut().active_mut();
@@ -12893,7 +12909,7 @@ impl App {
     /// Files 视图完全由 actions.toml（含内置动作）驱动，按 `group` 字段组织
     /// 一级项与二级子菜单；空白处菜单是固定的一组。
     #[cfg(windows)]
-    fn build_app_nodes(&self, target: &MenuScope) -> Vec<crate::sys::menu::MenuNode> {
+    fn build_app_nodes(&self, target: &MenuScope, clicked: Option<&FileEntry>) -> Vec<crate::sys::menu::MenuNode> {
         use crate::sys::menu::MenuNode;
         let item = |key: &str, label: &str, enabled: bool| MenuNode::Item {
             key: key.to_string(),
@@ -13028,7 +13044,7 @@ impl App {
                             // 重命名（行内编辑）和编辑一次只处理一个条目。
                             && !(matches!(a.id.as_str(), "builtin.rename" | "builtin.edit")
                                 && paths.len() != 1)
-                            && a.matches_selection(paths, |p| self.loaded_is_dir(p))
+                            && a.matches_menu_selection(paths, clicked, |p| self.loaded_is_dir(p))
                     })
                 {
                     if !groups.contains_key(&a.group) {
@@ -13250,10 +13266,24 @@ impl App {
             } else {
                 crate::sys::menu::Target::AppOnly
             };
-            let nodes = self.build_app_nodes(&target);
+            let anchor = self.menu_anchor_path.take();
+            let clicked = match &target {
+                MenuScope::Selection(paths) => anchor.as_ref()
+                    .filter(|p| paths.contains(p))
+                    .or_else(|| paths.first())
+                    .and_then(|p| self.loaded_entry(p))
+                    .cloned(),
+                MenuScope::Background => None,
+            };
+            let nodes = self.build_app_nodes(&target, clicked.as_ref());
+            let request = MenuRequest {
+                page_id: self.state.active().active().page_id,
+                scope: Some(target.clone()),
+                anchor: clicked,
+            };
             // Shift + 右键 = 扩展动词（「以管理员身份运行」这类）。
             let extended = key_down(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT as i32);
-            if !self.open_native_menu(native_target, nodes, extended, Some(target.clone())) {
+            if !self.open_native_menu(native_target, nodes, extended, Some(request)) {
                 logln!("[menu] 原生菜单不可用，本次右键被忽略");
                 // 菜单全靠 --menu-host 子进程，起不来时不能再默默无反应：
                 // 最常见的成因是可执行文件被移走/删掉（current_exe() 会变成死路径）。
@@ -13316,7 +13346,7 @@ impl App {
         target: crate::sys::menu::Target,
         nodes: Vec<crate::sys::menu::MenuNode>,
         extended: bool,
-        scope: Option<MenuScope>,
+        request: Option<MenuRequest>,
     ) -> bool {
         let owner = get_window_hwnd(&self.ui).unwrap_or(0);
         let mut hide_keywords = self.config.context_menu_hide.clone();
@@ -13331,11 +13361,11 @@ impl App {
             hide_keywords,
             extended,
         };
-        let request = std::sync::Arc::new(MenuRequest {
+        let request = std::sync::Arc::new(request.unwrap_or_else(|| MenuRequest {
             page_id: self.state.active().active().page_id,
-            scope,
-            anchor: self.menu_anchor_path.take(),
-        });
+            scope: None,
+            anchor: None,
+        }));
         self.latest_menu = std::sync::Arc::downgrade(&request);
         let sink: crate::sys::menu::Sink = std::sync::Arc::new(move |action| {
             let request = request.clone();
@@ -13536,7 +13566,7 @@ impl App {
             let one = std::slice::from_ref(one);
             result = match &dest {
                 Some(d) => crate::ops::actions::run_action_into_dir(entry, one, d),
-                None => crate::ops::actions::run_action(entry, one),
+                None => crate::ops::actions::run_action(entry, one, None),
             };
             if result.is_err() {
                 break;
@@ -17475,6 +17505,7 @@ impl App {
                                         crate::ops::actions::run_action(
                                             &entry,
                                             std::slice::from_ref(&first),
+                                            None,
                                         )
                                     }
                                     None => crate::sys::shell::edit_file(&first),
@@ -17671,13 +17702,9 @@ impl App {
                     return;
                 }
                 _ => {
-                    let entry = self.actions.iter().find(|a| a.id == action_id).cloned();
-                    if let Some(entry) = entry {
-                        let targets = match &target {
-                            MenuScope::Selection(p) => p.clone(),
-                            _ => Vec::new(),
-                        };
-                        match crate::ops::actions::run_action(&entry, &targets) {
+                    if let Some(entry) = self.actions.iter().find(|a| a.id == action_id) {
+                        let MenuScope::Selection(paths) = &target else { return };
+                        match crate::ops::actions::run_action(entry, paths, request.anchor.as_ref()) {
                             Ok(()) => {
                                 self.set_status_job(format!(
                                     "{}：{}",
@@ -17754,12 +17781,7 @@ impl App {
                 if let MenuScope::Selection(paths) = &target {
                     // 多选时优先定位「鼠标右键所在的那一行」，而不是选中集里
                     // 按显示顺序排第一的那个（否则定位到別的文件去了）。
-                    let chosen = request
-                        .anchor
-                        .clone()
-                        .filter(|a| paths.contains(a))
-                        .or_else(|| paths.first().cloned());
-                    if let Some(p) = chosen {
+                    if let Some(p) = request.chosen_path(paths) {
                         if let Some(dir) = p.parent().map(|d| d.to_path_buf()) {
                             self.navigate_active(Some(dir.clone()));
                             // 导航会清空选择；把目标文件重新选中，列表加载完就能看到它。
@@ -17789,13 +17811,7 @@ impl App {
             #[cfg(windows)]
             CMD_REVEAL_EXPLORER => {
                 if let MenuScope::Selection(paths) = &target {
-                    // 同上：多选时优先右键对应文件。
-                    let chosen = request
-                        .anchor
-                        .clone()
-                        .filter(|a| paths.contains(a))
-                        .or_else(|| paths.first().cloned());
-                    if let Some(p) = chosen {
+                    if let Some(p) = request.chosen_path(paths) {
                         let arg = format!("/select,{}", p.to_string_lossy());
                         if let Err(e) = std::process::Command::new("explorer")
                             .arg(arg)
@@ -23912,7 +23928,7 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         });
     }
     {
-        // 参数模板按钮：把 `"{token}"` 插到参数框的光标处（有选中则替换选中），
+        // 参数模板按钮：把占位符插到参数框的光标处（有选中则替换选中），
         // 再把光标放回插入内容的后面。与批量重命名的正则片段插入同一套算法。
         let app = Rc::downgrade(app);
         upgrade().on_settings_editor_token_inserted(move |token, caret, anchor| {
@@ -29612,12 +29628,16 @@ fn insert_at_selection(text: &str, token: &str, caret: i32, anchor: i32) -> (Str
     (out, (start + token.len()) as i32)
 }
 
-/// 动作编辑器的「参数模板」按钮：把 `"{token}"` 插进参数文本。
+/// 单值占位符补引号；多选路径在展开时逐项加引号。
 ///
 /// `caret < 0` 表示参数框从来没被点过：没动过光标时 Slint 报回来的位置是无意义的 (0, 0)，
 /// 直接用会把参数插到最前面，所以这种情况下追加到末尾（非空时补一个空格分隔）。
 fn insert_arg_token(text: &str, token: &str, caret: i32, anchor: i32) -> (String, i32) {
-    let quoted = format!("\"{token}\"");
+    let quoted = if token == "{target_paths}" {
+        token.to_string()
+    } else {
+        format!("\"{token}\"")
+    };
     if caret >= 0 {
         return insert_at_selection(text, &quoted, caret, anchor);
     }

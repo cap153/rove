@@ -11,13 +11,15 @@
 //! 参数模板占位符（执行时替换）：
 //! - `{target_path}`  第一个选中路径
 //! - `{target_paths}` 全部选中路径（引号包裹、空格分隔）
-//! - `{target_dir}`   目标目录（解压 = 压缩包所在目录）
+//! - `{target_dir}`   右键点中的文件夹本身，或文件所在目录（内置压缩仍取源项的父目录）
 //! - `{name}`         第一个选中项的文件名
-//! - `{archive}`      自动生成的压缩包完整路径（仅 compress 动作）
+//! - `{stem}`         第一个选中项的主名
+//! - `{archive_name}` 自动生成的压缩包名（不含扩展名）
+//! - `{dest}`         解压时选定的目录
 
 use std::path::{Path, PathBuf};
 
-use crate::logln;
+use crate::{fs::FileEntry, logln};
 
 /// 一条右键动作（兼容用户手写 schema：program/working_dir/target/extensions）。
 #[derive(Clone, Debug)]
@@ -29,7 +31,7 @@ pub struct ActionEntry {
     /// 可执行文件（兼容旧字段名 command）。
     pub program: String,
     pub args: String,
-    /// 工作目录模板（支持占位符；空 = 选中项所在目录）。
+    /// 工作目录模板（支持占位符；空 = `{target_dir}`）。
     pub working_dir: String,
     /// 适用对象：any | file | dir。
     pub target: String,
@@ -663,6 +665,43 @@ pub fn builtin_actions() -> Vec<ActionEntry> {
 }
 
 impl ActionEntry {
+    fn is_custom(&self) -> bool {
+        !self.builtin && !is_archive_action(&self.id)
+    }
+
+    /// 自定义动作只让目标目录跟随右键行；压缩包必须放在源文件夹旁边。
+    /// 不查盘：快照缺失时停止执行，不能把暂时不可访问的目录当成文件。
+    fn target_dir<'a>(&self, paths: &'a [PathBuf], clicked: Option<&'a FileEntry>) -> Option<&'a Path> {
+        if !self.is_custom() {
+            return Some(paths.first()?.parent().unwrap_or_else(|| Path::new(".")));
+        }
+        let clicked = clicked.filter(|e| paths.contains(&e.path))?;
+        if clicked.is_dir {
+            Some(&clicked.path)
+        } else {
+            clicked.path.parent()
+        }
+    }
+
+    /// 用目标目录执行的自定义命令按右键行筛选。明确引用第一项的命令仍按第一项筛选，
+    /// 否则可能把只适用于某种扩展名的命令交给另一种文件。
+    pub fn matches_menu_selection(
+        &self,
+        paths: &[PathBuf],
+        clicked: Option<&FileEntry>,
+        is_dir_of: impl Fn(&Path) -> Option<bool>,
+    ) -> bool {
+        if self.is_custom() {
+            let Some(clicked) = clicked else { return false };
+            if self.args.contains("{target_dir}")
+                && !["{target_path}", "{name}", "{stem}"].iter().any(|t| self.args.contains(t))
+            {
+                return self.matches_selection(std::slice::from_ref(&clicked.path), |_| Some(clicked.is_dir));
+            }
+        }
+        self.matches_selection(paths, is_dir_of)
+    }
+
     /// 该动作是否适用于当前选中集。
     /// 菜单在界面线程构建，不能在快照缺失时查盘。类型未知就跳过依赖类型的动作。
     pub fn matches_selection(
@@ -768,7 +807,7 @@ fn generate_default() -> String {
          # 参数模板占位符：\n\
          #   {target_path}  第一个选中路径\n\
          #   {target_paths} 全部选中路径（引号包裹、空格分隔）\n\
-         #   {target_dir}   选中项所在目录\n\
+         #   {target_dir}   右键点中的文件夹本身，或文件所在目录（内置压缩仍取源项的父目录）\n\
          #   {name}         第一个选中项的文件名\n\
          #   {stem}         第一个选中项的文件名（不含扩展名）\n\n",
     );
@@ -1212,8 +1251,12 @@ fn str_field(table: &toml_edit::Table, key: &str) -> Option<String> {
 /// 路径都可能落在网络盘 / WSL 共享上，`CreateProcess` 打开它们能卡几十秒，
 /// 放在界面线程上就是整窗未响应（和终端那条路径同一个坑）。启动失败由后台
 /// 线程塞进 `ops::report_launch_error`，状态栏轮询显示。
-pub fn run_action(entry: &ActionEntry, targets: &[PathBuf]) -> Result<(), String> {
-    run_action_with(entry, targets, None)
+pub fn run_action(
+    entry: &ActionEntry,
+    targets: &[PathBuf],
+    anchor: Option<&FileEntry>,
+) -> Result<(), String> {
+    run_action_with(entry, targets, anchor, None)
 }
 
 /// 「解压文件」：解到用户在选择框里挑的目录（模板里的 `{dest}`）。
@@ -1222,17 +1265,16 @@ pub fn run_action_into_dir(
     targets: &[PathBuf],
     dest: &str,
 ) -> Result<(), String> {
-    run_action_with(entry, targets, Some(dest))
+    run_action_with(entry, targets, None, Some(dest))
 }
 
 fn run_action_with(
     entry: &ActionEntry,
     targets: &[PathBuf],
+    anchor: Option<&FileEntry>,
     dest: Option<&str>,
 ) -> Result<(), String> {
-    if targets.is_empty() {
-        return Err("没有选中项".into());
-    }
+    let target_dir = entry.target_dir(targets, anchor).ok_or("没有选中项")?.to_owned();
     if entry.program.is_empty() {
         return Err("未配置可执行文件".into());
     }
@@ -1242,7 +1284,7 @@ fn run_action_with(
     std::thread::Builder::new()
         .name("rove-action".into())
         .spawn(move || {
-            if let Err(e) = launch_action_with(&entry, &targets, dest.as_deref()) {
+            if let Err(e) = launch_action_with(&entry, &targets, &target_dir, dest.as_deref()) {
                 crate::ops::report_launch_error(format!("执行失败：{e}"));
             }
         })
@@ -1250,26 +1292,30 @@ fn run_action_with(
         .map_err(|e| format!("无法创建线程：{e}"))
 }
 
+/// 在启动线程里展开参数和工作目录。
+fn action_args_and_dir(
+    entry: &ActionEntry,
+    targets: &[PathBuf],
+    target_dir: &Path,
+    dest: Option<&str>,
+) -> (String, PathBuf) {
+    let args = substitute_template(&entry.args, targets, target_dir, dest);
+    let working_dir = if entry.working_dir.is_empty() || entry.working_dir == "{target_dir}" {
+        target_dir.to_path_buf()
+    } else {
+        PathBuf::from(substitute_template(&entry.working_dir, targets, target_dir, None))
+    };
+    (args, working_dir)
+}
+
 /// 真正的启动动作（只在后台线程里跑，允许阻塞在慢速磁盘/网络上）。
 fn launch_action_with(
     entry: &ActionEntry,
     targets: &[PathBuf],
+    target_dir: &Path,
     dest: Option<&str>,
 ) -> Result<(), String> {
-    let target_dir = targets[0]
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
-    let mut args = build_substituted(&entry.args, targets);
-    if let Some(dest) = dest {
-        args = args.replace("{dest}", dest);
-    }
-    let working_dir = if entry.working_dir.is_empty() {
-        target_dir.clone()
-    } else {
-        PathBuf::from(build_substituted(&entry.working_dir, targets))
-    };
-
+    let (args, working_dir) = action_args_and_dir(entry, targets, target_dir, dest);
     let argv = split_args(&args);
     if !Path::new(&entry.program).is_file() {
         return Err(format!("程序不存在：{}", entry.program));
@@ -1280,72 +1326,66 @@ fn launch_action_with(
     if !working_dir.is_dir() {
         return Err(format!("工作目录不存在：{}", working_dir.display()));
     }
-    // 控制台程序（7z/bz）不闪黑框。
+    let mut command = std::process::Command::new(&entry.program);
     #[cfg(windows)]
     {
+        // 控制台程序（7z/bz）不闪黑框。
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new(&entry.program)
-            .args(&argv)
-            .creation_flags(CREATE_NO_WINDOW)
-            .current_dir(&working_dir)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("启动 {} 失败: {e}", entry.program))
+        command.creation_flags(CREATE_NO_WINDOW);
     }
-    #[cfg(not(windows))]
-    {
-        std::process::Command::new(&entry.program)
-            .args(&argv)
-            .current_dir(&working_dir)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("启动 {} 失败: {e}", entry.program))
-    }
+    command
+        .args(argv)
+        .current_dir(working_dir)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("启动 {} 失败: {e}", entry.program))
 }
 
-/// 参数/工作目录模板替换（纯函数，便于单测）。
-pub fn build_substituted(template: &str, targets: &[PathBuf]) -> String {
-    let target_dir = targets[0]
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
-    let name = targets[0]
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let stem = targets[0]
-        .file_stem()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    // 约定：模板自带引号（生成器与用户模板均如此），占位符替换为裸路径；
-    // {target_paths} 输出带引号（多项路径必须逐个引号包裹）。
-    let all = targets
-        .iter()
-        .map(|p| format!("\"{}\"", p.display()))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let archive_name = {
-        let base = if targets.len() > 1 {
-            folder_archive_name(&target_dir)
-        } else {
-            archive_stem(&targets[0])
+/// 只扫描原模板，不再把文件名或目录名里的 `{name}` 等字样当成占位符。
+fn substitute_template(
+    template: &str,
+    targets: &[PathBuf],
+    target_dir: &Path,
+    dest: Option<&str>,
+) -> String {
+    // 旧版编辑器会把多选占位符整体加引号，但路径必须逐个加引号。
+    let template = template.replace(r#""{target_paths}""#, "{target_paths}");
+    let mut out = String::with_capacity(template.len());
+    for part in template.split_inclusive('}') {
+        let Some(start) = part.rfind('{') else {
+            out.push_str(part);
+            continue;
         };
-        // 撞名自动改名（`照片.zip` → `照片 (2).zip`），跟资源管理器一个写法。
-        // 只有带 `{archive_name}` 的模板才归我们取名，其它（PeaZip 自己命名）不管。
-        if template.contains("{archive_name}") {
-            unique_archive_name(&target_dir, &base, &placeholder_ext(template))
-        } else {
-            base
+        out.push_str(&part[..start]);
+        match &part[start..] {
+            "{target_paths}" => {
+                for (i, path) in targets.iter().enumerate() {
+                    if i != 0 {
+                        out.push(' ');
+                    }
+                    out.push('"');
+                    out.push_str(&path.to_string_lossy());
+                    out.push('"');
+                }
+            }
+            "{target_path}" => out.push_str(&targets[0].to_string_lossy()),
+            "{target_dir}" => out.push_str(&target_dir.to_string_lossy()),
+            "{name}" => out.push_str(&targets[0].file_name().unwrap_or_default().to_string_lossy()),
+            "{stem}" => out.push_str(&targets[0].file_stem().unwrap_or_default().to_string_lossy()),
+            "{dest}" => out.push_str(dest.unwrap_or("{dest}")),
+            "{archive_name}" => {
+                let base = if targets.len() > 1 {
+                    folder_archive_name(target_dir)
+                } else {
+                    archive_stem(&targets[0])
+                };
+                out.push_str(&unique_archive_name(target_dir, &base, &placeholder_ext(&template)));
+            }
+            other => out.push_str(other),
         }
-    };
-    template
-        .replace("{archive_name}", &archive_name)
-        .replace("{target_paths}", &all)
-        .replace("{target_path}", &targets[0].to_string_lossy().into_owned())
-        .replace("{target_dir}", &target_dir.to_string_lossy().into_owned())
-        .replace("{name}", &name)
-        .replace("{stem}", &stem)
+    }
+    out
 }
 
 /// `{archive_name}` 后面的那段扩展名（模板里写死的 `.zip`），用于撞名检测。
@@ -1474,6 +1514,16 @@ mod tests {
 
     fn file(name: &str) -> PathBuf {
         PathBuf::from(name)
+    }
+
+    fn build_substituted(template: &str, targets: &[PathBuf]) -> String {
+        let dir = targets[0].parent().unwrap_or_else(|| Path::new("."));
+        substitute_template(template, targets, dir, None)
+    }
+
+    fn menu_args(entry: &ActionEntry, paths: &[PathBuf], clicked: &FileEntry) -> (String, PathBuf) {
+        let dir = entry.target_dir(paths, Some(clicked)).unwrap();
+        action_args_and_dir(entry, paths, dir, None)
     }
 
     fn winrar() -> crate::sys::archive::Tool {
@@ -2057,14 +2107,121 @@ tool = "winrar"
         }
     }
 
+    #[test]
+    fn custom_directory_menu_uses_clicked_type_in_mixed_selection() {
+        let folder = crate::fs::dir::test_entry("D:/work/photos", true, 0);
+        let doc = crate::fs::dir::test_entry("D:/work/notes.txt", false, 0);
+        let mut entry = test_entry();
+        entry.args = r#""{target_dir}""#.into();
+        entry.target = "dir".into();
+        let paths = [doc.path.clone(), folder.path.clone()];
+        let lookup = |p: &Path| Some(p == folder.path);
+        assert!(entry.matches_menu_selection(&paths, Some(&folder), lookup));
+        let reversed = [folder.path.clone(), doc.path.clone()];
+        assert!(!entry.matches_menu_selection(&reversed, Some(&doc), lookup));
+        entry.target = "file".into();
+        entry.extensions = vec!["txt".into()];
+        assert!(entry.matches_menu_selection(&reversed, Some(&doc), lookup));
+        entry.args = r#""{target_dir}" "{target_path}""#.into();
+        assert!(!entry.matches_menu_selection(&reversed, Some(&doc), lookup));
+    }
+
+    #[test]
+    fn custom_target_dir_uses_clicked_folder_without_reordering_selection() {
+        // 模拟已载入、执行时却不能再访问的目录，不能退到它的父目录。
+        let clicked = crate::fs::dir::test_entry("D:/work/项目 v1.2", true, 0);
+        let folder = &clicked.path;
+        let first = folder.with_file_name("first.txt");
+        let mut entry = test_entry();
+        entry.args = r#""{target_dir}" "{target_path}" {target_paths}"#.into();
+        entry.working_dir = "{target_dir}".into();
+
+        let (args, cwd) = menu_args(&entry, std::slice::from_ref(folder), &clicked);
+        assert_eq!(split_args(&args), vec![folder.display().to_string(); 3]);
+        assert_eq!(&cwd, folder);
+
+        let selection = [first.clone(), folder.clone()];
+        let (args, cwd) = menu_args(&entry, &selection, &clicked);
+        let paths: Vec<PathBuf> = split_args(&args).into_iter().map(PathBuf::from).collect();
+        assert_eq!(paths, [folder.clone(), first.clone(), first, folder.clone()]);
+        assert_eq!(&cwd, folder);
+    }
+
+    #[test]
+    fn custom_target_dir_keeps_literal_tokens_in_names() {
+        let clicked = crate::fs::dir::test_entry("D:/work/{name} {stem}", true, 0);
+        let paths = [file("D:/work/first.txt"), clicked.path.clone()];
+        let mut entry = test_entry();
+        entry.args = r#""{target_dir}" "{name}" "{stem}" {unknown}"#.into();
+        entry.working_dir = "{target_dir}/subdir".into();
+        let (args, cwd) = menu_args(&entry, &paths, &clicked);
+        assert_eq!(split_args(&args), ["D:/work/{name} {stem}", "first.txt", "first", "{unknown}"]);
+        assert_eq!(cwd, clicked.path.join("subdir"));
+    }
+
+    #[test]
+    fn quoted_target_paths_keep_each_selected_path_intact() {
+        let paths = [file("D:/my files/a.txt"), file("D:/my files/b.txt")];
+        // 旧版编辑器插入的模板自带一层双引号。
+        for template in [r#"--open "{target_paths}""#, "--open {target_paths}"] {
+            let args = build_substituted(template, &paths);
+            assert_eq!(split_args(&args), ["--open", "D:/my files/a.txt", "D:/my files/b.txt"]);
+        }
+    }
+
+    #[test]
+    fn extract_destination_does_not_rewrite_the_archive_path() {
+        let paths = [file("D:/work/{dest}.zip")];
+        let args = substitute_template(
+            r#"x {target_paths} "{dest}""#,
+            &paths,
+            Path::new("D:/work"),
+            Some("D:/output/{name}"),
+        );
+        assert_eq!(split_args(&args), ["x", "D:/work/{dest}.zip", "D:/output/{name}"]);
+    }
+
+    #[test]
+    fn custom_target_dir_uses_clicked_files_parent() {
+        let mut entry = test_entry();
+        entry.args = "{target_dir}".into();
+        entry.working_dir = "{target_dir}".into();
+        let clicked = crate::fs::dir::test_entry("D:/my files/report.txt", false, 0);
+        let targets = [file("D:/other/first.txt"), clicked.path.clone()];
+        let (args, cwd) = menu_args(&entry, &targets, &clicked);
+        assert_eq!(args, "D:/my files");
+        assert_eq!(cwd, file("D:/my files"));
+    }
+
+    #[test]
+    fn custom_target_dir_rejects_missing_or_unselected_snapshot() {
+        let paths = [file("D:/work/folder")];
+        let stale = crate::fs::dir::test_entry("D:/other/stale", true, 0);
+        let entry = test_entry();
+        assert!(entry.target_dir(&paths, None).is_none());
+        assert!(entry.target_dir(&paths, Some(&stale)).is_none());
+    }
+
+    #[test]
+    fn archive_target_dir_stays_beside_source_folder() {
+        let clicked = crate::fs::dir::test_entry("D:/work/photos", true, 0);
+        let parent = clicked.path.parent().unwrap();
+        let add = &archive_actions(Some(&winrar()))[0];
+        let (args, cwd) = menu_args(add, std::slice::from_ref(&clicked.path), &clicked);
+        assert_eq!(Path::new(&split_args(&args)[2]).parent(), Some(parent));
+        assert_eq!(cwd, parent);
+    }
+
     /// 空选中 / 没填程序 这两类配置错误必须在界面线程上立刻返回，
     /// 不能先起个后台线程再报错。
     #[test]
     fn run_action_reports_config_errors_synchronously() {
         let mut entry = test_entry();
-        assert!(run_action(&entry, &[]).is_err());
+        assert!(run_action(&entry, &[], None).is_err());
         entry.program = String::new();
-        assert!(run_action(&entry, &[PathBuf::from(r"C:\a.txt")]).is_err());
+        let clicked = crate::fs::dir::test_entry("D:/work/file.txt", false, 0);
+        let result = run_action(&entry, std::slice::from_ref(&clicked.path), Some(&clicked));
+        assert_eq!(result.unwrap_err(), "未配置可执行文件");
     }
 
     #[test]
