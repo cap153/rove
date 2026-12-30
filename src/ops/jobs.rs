@@ -1,6 +1,5 @@
-//! src/ops/job.rs
 //! 文件操作任务系统：复制 / 移动 / 删除（回收站）在独立工作线程执行，
-//! 进度经共享状态暴露给 UI 轮询，支持协作式取消。
+//! 进度经共享状态暴露给 UI 轮询，系统对话框的取消结果随任务摘要返回。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -137,9 +136,30 @@ pub struct JobStatus {
     pub finished: Option<JobSummary>,
 }
 
+/// 关窗再打开会换一个 JobManager，但旧会话的复制 / 移动可能还没结束。
+/// 进程级的重启判断要从提交时起算，不能只问当前窗口的任务队列。
+static ACTIVE_JOBS: Mutex<usize> = Mutex::new(0);
+
+/// 随任务一起进队列。发送失败、队列销毁或工作线程提前返回时也会归还计数。
+#[must_use]
+pub(crate) struct ActiveJob(());
+
+impl ActiveJob {
+    pub(crate) fn new() -> Self {
+        *ACTIVE_JOBS.lock().unwrap() += 1;
+        Self(())
+    }
+}
+
+impl Drop for ActiveJob {
+    fn drop(&mut self) {
+        *ACTIVE_JOBS.lock().unwrap() -= 1;
+    }
+}
+
 /// 任务队列句柄。
 pub struct JobManager {
-    tx: Sender<JobKind>,
+    tx: Sender<(JobKind, ActiveJob)>,
     status: Arc<Mutex<JobStatus>>,
     /// 界面是否为英文：完成摘要与进度文案按此选词。
     en: Arc<AtomicBool>,
@@ -147,20 +167,17 @@ pub struct JobManager {
 
 impl JobManager {
     pub fn new() -> Self {
-        let (tx, rx) = mpsc::channel::<JobKind>();
+        let (tx, rx) = mpsc::channel();
         let status = Arc::new(Mutex::new(JobStatus::default()));
-        let cancel = Arc::new(AtomicBool::new(false));
         let en = Arc::new(AtomicBool::new(false));
         let worker_status = status.clone();
-        let worker_cancel = cancel.clone();
         let worker_en = en.clone();
 
         std::thread::Builder::new()
             .name("rove-jobs".into())
             .spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    worker_cancel.store(false, Ordering::SeqCst);
-                    let summary = run_job(&job, &worker_status, &worker_cancel, &worker_en);
+                while let Ok((job, _active)) = rx.recv() {
+                    let summary = run_job(&job, &worker_status, worker_en.load(Ordering::Relaxed));
                     if let Ok(mut s) = worker_status.lock() {
                         s.running = false;
                         s.finished = Some(summary);
@@ -195,8 +212,11 @@ impl JobManager {
         status.total = job.total();
         status.current = String::new();
         status.finished = None;
-        drop(status);
-        self.tx.send(job).is_ok()
+        if self.tx.send((job, ActiveJob::new())).is_err() {
+            status.running = false;
+            return false;
+        }
+        true
     }
 
     pub fn status(&self) -> Arc<Mutex<JobStatus>> {
@@ -206,44 +226,52 @@ impl JobManager {
     pub fn is_running(&self) -> bool {
         self.status.lock().map(|s| s.running).unwrap_or(false)
     }
+
+    pub fn any_running() -> bool {
+        *ACTIVE_JOBS.lock().unwrap() != 0
+    }
+
+    /// 只用于交接最后一步：检查空闲到退出之间不能再提交文件操作。
+    pub(crate) fn if_idle(action: impl FnOnce()) {
+        let active = ACTIVE_JOBS.lock().unwrap();
+        if *active == 0 {
+            action();
+        }
+    }
 }
 
 fn run_job(
     job: &JobKind,
     status: &Arc<Mutex<JobStatus>>,
-    cancel: &Arc<AtomicBool>,
-    en: &Arc<AtomicBool>,
+    en: bool,
 ) -> JobSummary {
-    let en = en.load(Ordering::Relaxed);
     match job {
         JobKind::Copy { sources, dest_dir } => {
-            run_transfer(sources, dest_dir, false, status, cancel, en)
+            run_transfer(sources, dest_dir, false, status, en)
         }
         JobKind::Move { sources, dest_dir } => {
-            run_transfer(sources, dest_dir, true, status, cancel, en)
+            run_transfer(sources, dest_dir, true, status, en)
         }
-        JobKind::Delete { paths, to_trash } => run_delete(paths, *to_trash, status, cancel, en),
+        JobKind::Delete { paths, to_trash } => run_delete(paths, *to_trash, status, en),
         JobKind::History { redo, entry } => run_history(entry, *redo, en),
         JobKind::RestoreRecycle { keys } => run_restore_recycle(keys, en),
         JobKind::RestoreMove { keys, dest_dir } => {
-            run_restore_move(keys, dest_dir, status, cancel, en)
+            run_restore_move(keys, dest_dir, status, en)
         }
         JobKind::RestoreCopy { keys, dest_dir } => {
-            run_restore_copy(keys, dest_dir, status, cancel, en)
+            run_restore_copy(keys, dest_dir, status, en)
         }
         JobKind::Duplicate { sources, dest_dir } => {
-            run_duplicate(sources, dest_dir, status, cancel, en)
+            run_duplicate(sources, dest_dir, status, en)
         }
     }
 }
 
-#[allow(unused_variables)]
 fn run_transfer(
     sources: &[PathBuf],
     dest_dir: &Path,
     is_move: bool,
-    status: &Arc<Mutex<JobStatus>>,
-    cancel: &Arc<AtomicBool>,
+    _status: &Arc<Mutex<JobStatus>>,
     en: bool,
 ) -> JobSummary {
     let total = sources.len();
@@ -338,19 +366,11 @@ fn run_transfer(
         let mut last_error = None;
 
         for (i, src) in sources.iter().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
-                return JobSummary {
-                    message: t(en, "已取消", "Cancelled"),
-                    affected_dirs: affected,
-                    failed,
-                    outcome: JobOutcome::Other,
-                };
-            }
             let name = src
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| src.to_string_lossy().into_owned());
-            if let Ok(mut s) = status.lock() {
+            if let Ok(mut s) = _status.lock() {
                 s.done = i;
                 s.current = name.clone();
             }
@@ -397,16 +417,15 @@ fn run_transfer(
             } else {
                 JobOutcome::Other
             },
+            ..Default::default()
         }
     }
 }
 
-#[allow(unused_variables)]
 fn run_delete(
     paths: &[PathBuf],
     to_trash: bool,
-    status: &Arc<Mutex<JobStatus>>,
-    cancel: &Arc<AtomicBool>,
+    _status: &Arc<Mutex<JobStatus>>,
     en: bool,
 ) -> JobSummary {
     let total = paths.len();
@@ -483,19 +502,11 @@ fn run_delete(
         let mut last_error = None;
 
         for (i, path) in paths.iter().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
-                return JobSummary {
-                    message: "已取消".into(),
-                    affected_dirs: affected,
-                    failed,
-                    outcome: JobOutcome::Other,
-                };
-            }
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.to_string_lossy().into_owned());
-            if let Ok(mut s) = status.lock() {
+            if let Ok(mut s) = _status.lock() {
                 s.done = i;
                 s.current = name.clone();
             }
@@ -553,6 +564,7 @@ fn run_delete(
             } else {
                 JobOutcome::Other
             },
+            ..Default::default()
         }
     }
 }
@@ -1010,7 +1022,6 @@ fn run_restore_move(
     keys: &[PathBuf],
     dest_dir: &Path,
     status: &Arc<Mutex<JobStatus>>,
-    cancel: &Arc<AtomicBool>,
     en: bool,
 ) -> JobSummary {
     let report = crate::fs::drives::restore_recycle_entries(keys);
@@ -1044,7 +1055,7 @@ fn run_restore_move(
             ..Default::default()
         };
     }
-    let mut moved = run_transfer(&to_move, dest_dir, true, status, cancel, en);
+    let mut moved = run_transfer(&to_move, dest_dir, true, status, en);
     // 落地的路径只有任务里才知道：交给 UI 去选中 / 滚进视野。
     if let Some(crate::ops::undo::Kind::Move { pairs }) = &moved.recorded {
         moved.select = pairs.iter().map(|(_, new)| new.clone()).collect();
@@ -1075,7 +1086,6 @@ fn run_restore_copy(
     keys: &[PathBuf],
     dest_dir: &Path,
     status: &Arc<Mutex<JobStatus>>,
-    cancel: &Arc<AtomicBool>,
     en: bool,
 ) -> JobSummary {
     let affected = vec![dest_dir.to_path_buf()];
@@ -1102,12 +1112,7 @@ fn run_restore_copy(
     let mut missing = 0usize;
     let mut failed = 0usize;
     let mut last_error: Option<String> = None;
-    let mut cancelled = false;
     for (i, key) in keys.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            cancelled = true;
-            break;
-        }
         let Some(item) = recycle_item_for(&items, key) else {
             missing += 1;
             continue;
@@ -1132,14 +1137,13 @@ fn run_restore_copy(
     }
     let n = copied.len();
     let message = match (n, failed + missing, last_error) {
-        (0, 0, _) if cancelled => t(en, "已取消", "Cancelled"),
         (0, _, Some(e)) => tf(
             en,
             "从回收站复制失败：{}",
             "Copying out of the Recycle Bin failed: {}",
             &[e],
         ),
-        (0, 0, None) => t(
+        (0, _, None) => t(
             en,
             "回收站里没找到要复制的条目",
             "No matching items in the Recycle Bin",
@@ -1164,7 +1168,6 @@ fn run_restore_copy(
         failed: failed + missing,
         outcome: JobOutcome::Other,
         select: copied,
-        cancelled,
         ..Default::default()
     }
 }
@@ -1240,10 +1243,6 @@ pub fn unique_dest(dest_dir: &Path, name: &str) -> PathBuf {
     }
 }
 
-/// 递归复制（文件或目录）。
-///
-/// Windows 上也用它：「从回收站复制出来」按原名落盘，Shell 的复制引擎给的是
-/// `$RXXXX` 存储名，用不上。
 /// 原地生成副本：`sources` 里的每一项都在 `dest_dir` 里生成一份新名字的副本。
 ///
 /// 新名字在后台算（`unique_dest` 要 `exists()` 逐个试，网络目录上很慢），
@@ -1252,20 +1251,13 @@ fn run_duplicate(
     sources: &[PathBuf],
     dest_dir: &Path,
     status: &Arc<Mutex<JobStatus>>,
-    cancel: &Arc<AtomicBool>,
     en: bool,
 ) -> JobSummary {
     let affected = vec![dest_dir.to_path_buf()];
     let mut created: Vec<PathBuf> = Vec::new();
     let mut failed = 0usize;
-    let mut cancelled = false;
     let mut last_error: Option<String> = None;
     for (i, src) in sources.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            // 中途取消：已经复制出来的照样要能撤消（否则那就是「删不掉的垃圾」）。
-            cancelled = true;
-            break;
-        }
         let name = src
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1285,20 +1277,14 @@ fn run_duplicate(
         }
     }
     let n = created.len();
-    let message = match (n, last_error, cancelled) {
-        (_, _, true) => tf(
-            en,
-            "已取消（已创建 {} 个副本）",
-            "Cancelled ({} copies created)",
-            &[n.to_string()],
-        ),
-        (0, Some(e), _) => tf(
+    let message = match (n, last_error) {
+        (0, Some(e)) => tf(
             en,
             "创建副本失败：{}",
             "Could not create the copies: {}",
             &[e],
         ),
-        (0, None, _) => t(en, "没有可复制的条目", "Nothing to copy"),
+        (0, None) => t(en, "没有可复制的条目", "Nothing to copy"),
         _ => tf(en, "已创建 {} 个副本", "Created {} copies", &[n.to_string()]),
     };
     let recorded = if n > 0 {
@@ -1321,6 +1307,7 @@ fn run_duplicate(
     }
 }
 
+/// 递归复制；从回收站复制时也用它，以便按原名而不是存储名落盘。
 pub fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     let meta = std::fs::metadata(src).map_err(|e| e.to_string())?;
     if meta.is_dir() {
@@ -1379,6 +1366,58 @@ pub fn status_text(status: &JobStatus, en: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_or_rejected_jobs_release_the_restart_guard() {
+        crate::search::isolated_test(|dir| {
+            let mut jobs = JobManager::new();
+            let (tx, rx) = mpsc::channel();
+            jobs.tx = tx;
+            let job = JobKind::Duplicate { sources: Vec::new(), dest_dir: dir.to_path_buf() };
+            let other = ActiveJob::new();
+            assert!(jobs.submit(job.clone()));
+            assert!(!jobs.submit(job.clone()));
+            drop(rx);
+            let mut idle = false;
+            JobManager::if_idle(|| idle = true);
+            assert!(!idle);
+            drop(other);
+            JobManager::if_idle(|| idle = true);
+            assert!(idle, "丢弃队列后不应遗留计数");
+
+            let mut disconnected = JobManager::new();
+            disconnected.tx = mpsc::channel().0;
+            assert!(!disconnected.submit(job));
+            assert!(!disconnected.is_running());
+            assert!(!JobManager::any_running());
+        });
+    }
+
+    #[test]
+    fn background_job_is_counted_even_after_the_window_closes() {
+        crate::search::isolated_test(|dir| {
+            let mut jobs = JobManager::new();
+            // 暂存已提交的任务，模拟关窗时还没做完的复制，然后交还给真实工作线程。
+            let (tx, rx) = mpsc::channel();
+            let worker = std::mem::replace(&mut jobs.tx, tx);
+            let source = dir.join("source.txt");
+            std::fs::write(&source, b"test").unwrap();
+            assert!(jobs.submit(JobKind::Duplicate {
+                sources: vec![source], dest_dir: dir.to_path_buf(),
+            }));
+            let status = jobs.status();
+            drop(jobs);
+            assert!(JobManager::any_running());
+            assert!(!JobManager::new().is_running());
+            worker.send(rx.recv().unwrap()).unwrap();
+            let start = std::time::Instant::now();
+            while JobManager::any_running() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            assert_eq!(status.lock().unwrap().finished.as_ref().unwrap().failed, 0);
+        });
+    }
 
     /// 还原失败的原因必须分开说：**回收站里没有了**（被彻底删掉）和
     /// **还原时被跳过**（原位置有同名文件）是两回事，前者再试也没用，
@@ -1485,8 +1524,7 @@ mod tests {
         let src = base.join("a.txt");
         std::fs::write(&src, b"hello").unwrap();
         let status = Arc::new(Mutex::new(JobStatus::default()));
-        let cancel = Arc::new(AtomicBool::new(false));
-        let summary = run_duplicate(&[src.clone()], &base, &status, &cancel, true);
+        let summary = run_duplicate(std::slice::from_ref(&src), &base, &status, true);
         assert!(src.exists(), "原文件不能被改动");
         assert_eq!(summary.select.len(), 1, "副本没落地");
         let dst = summary.select[0].clone();

@@ -108,10 +108,10 @@ fn start_event_forwarder() {
             while let Ok(ev) = rx.recv() {
                 match ev.id.as_ref() {
                     ID_QUIT => {
+                        // 事件循环可能还在保存关窗状态，不能等它收到回调才取消交接。
+                        crate::app::note_quitting();
                         logv!("[tray] 菜单退出");
                         if let Err(e) = slint::invoke_from_event_loop(|| {
-                            // 退出是最终决定：先打标记，免得销毁会话时又拉起接班进程。
-                            crate::app::note_quitting();
                             destroy_session_public();
                             let _ = slint::quit_event_loop();
                         }) {

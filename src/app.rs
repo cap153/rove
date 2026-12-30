@@ -29,7 +29,7 @@ use crate::fs::{
     sort_entries,
 };
 use crate::ops::{
-    self, clipboard, jobs::{JobKind, JobManager, JobSummary, status_text},
+    self, clipboard, jobs::{ActiveJob, JobKind, JobManager, JobSummary, status_text},
 };
 use crate::state::{AppState, StagingEntry};
 use crate::views::ViewPref;
@@ -14004,23 +14004,27 @@ impl App {
                         // 关于页里的状态行仍然只写版本号。
                         let toast: SharedString =
                             found_hint.replace("{}", &release.version).into();
-                        let notice = toast.to_string();
+                        // 缓存恢复的下载可能已经就绪。保留状态栏实际显示的那句话，
+                        // 否则再次查到同一版本后点击「立即重启」会变成复制文字。
+                        let downloading = update_download_active();
                         // 记住原始条目：窗口宽度变了要按新宽度重新折行/分列。
                         SESSION.with(|slot| {
                             if let Some(app) = slot.borrow().as_ref() {
                                 if let Ok(mut app) = app.try_borrow_mut() {
                                     app.update_items = release.items.clone();
-                                    app.update_notice = notice;
+                                    if !downloading {
+                                        app.update_notice = toast.to_string();
+                                    }
                                 }
                             }
                         });
                         ui.set_update_available(true);
                         // 关于页那句自己就是打开发布页的入口（发布页按钮没了）。
                         let msg: SharedString = found_page.replace("{}", &release.version).into();
-                        ui.set_update_status(msg.clone());
+                        ui.set_update_status(msg);
                         // 开着「自动更新」就直接下，下完按钮会变成「立即重启」。
                         if auto_download {
-                            start_update_download(release.clone());
+                            start_update_download(release);
                         }
                         // 状态栏也要说一声：自动检查是后台触发的，用户不会主动去
                         // 「设置 → 关于」看，只在那一页写状态等于没提示。
@@ -14034,7 +14038,7 @@ impl App {
                         // 直到下一个 5% 台阶才回来。
                         if ui.window().is_visible() && !update_download_active() {
                             ui.set_status_danger(false);
-                            ui.set_status_job(toast.clone());
+                            ui.set_status_job(toast);
                         }
                     }
                     Ok(None) => {
@@ -14115,14 +14119,6 @@ impl App {
         }
         self.ui
             .set_status_job(self.update_notice.clone().into());
-    }
-
-    /// 新版是不是已经下好在本地（关于页按钮该显示「立即重启」）。
-    fn update_ready(&self) -> bool {
-        UPDATE_DL
-            .lock()
-            .map(|state| state.state == UPDATE_DL_READY)
-            .unwrap_or(false)
     }
 
     /// 把下载状态推到关于页：下载中是百分比，下完了是「已经下载 vX」，
@@ -14217,7 +14213,7 @@ impl App {
     /// 记进 `update_notice`：窗口重开时由 `push_update_notice` 补回最新那一句。
     fn push_download_progress(&mut self, version: &str, pct: u8, ready: bool) {
         let bucket = if ready { 20 } else { pct / 5 };
-        let unchanged = UPDATE_DL_BAR.with(|shown| {
+        let changed = UPDATE_DL_BAR.with(|shown| {
             let mut shown = shown.borrow_mut();
             let key = (ready, bucket, version.to_string());
             if *shown == key {
@@ -14227,7 +14223,7 @@ impl App {
                 true
             }
         });
-        if !unchanged {
+        if !changed {
             return;
         }
         let pct_text = pct.to_string();
@@ -14245,93 +14241,6 @@ impl App {
             self.ui.set_status_job(text.clone());
         }
         self.update_notice = text.to_string();
-    }
-
-    /// 换成新版并重启（用户点了「立即重启」）。
-    ///
-    /// 换文件本身很快（改名 + 放入），但「等新进程走到交接点」要几秒，这一步
-    /// 放到后台线程里做 —— 在界面线程上等会让窗口卡住，看起来像死掉。
-    fn restart_into_update(&mut self) {
-        let (ready, path) = match UPDATE_DL.lock() {
-            Ok(state) if state.state == UPDATE_DL_READY => (true, state.path.clone()),
-            _ => (false, None),
-        };
-        if !ready {
-            return;
-        }
-        // 状态栏那句和关于页的按钮是两个入口，手快点两下会同时走到这里：
-        // 第二次时文件已经被搬走了，会报一句「替换程序失败」把好局搅黄。
-        if UPDATE_RESTARTING.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            return;
-        }
-        // 下载完就已经换好了（见 `apply_downloaded_update`）：这时没有待搬的文件，
-        // 只剩重启这一件事。**不能**因为「没有路径」就当成没下载过 —— 那正是
-        // 「点了立即重启毫无反应」的原因。
-        let applied = UPDATE_APPLIED.load(std::sync::atomic::Ordering::Acquire);
-        if !applied && path.is_none() {
-            logal!("!! [update] 标记已下载但既没换好、也没有待搬的文件");
-            fail_install(&self.ui.as_weak(), &self.tr("替换程序失败，请手动下载新版本"), "状态不一致");
-            return;
-        }
-        // 界面先给一句话，真正的活全在后台线程：这里要改名 + 可能复制几十 MB
-        // 的 exe（下载目录和程序不在一个盘时），放界面线程上会白卡一下。
-        self.ui.set_status_danger(false);
-        let msg = self.tr("正在重启以使用新版");
-        self.set_status_job(msg);
-        let ui = self.ui.as_weak();
-        let failed_replace = self.tr("替换程序失败，请手动下载新版本").to_string();
-        let failed_start = self.tr("新版已就位，重新打开 Rove 即可").to_string();
-        spawn_detached(move || {
-            if !applied {
-                let Some(path) = path else { return };
-                if !path.is_file() {
-                    logal!("[update] 下载好的文件不在了：{}", path.display());
-                    fail_install(&ui, &failed_replace, "文件不在了");
-                    return;
-                }
-                match install_update_exe(&path) {
-                    Ok(old) => logln!("[update] 新版已就位，旧程序留档 {}", old.display()),
-                    Err(err) => {
-                        logal!("!! [update] 换新失败：{err}");
-                        fail_install(&ui, &failed_replace, &err);
-                        return;
-                    }
-                }
-            } else {
-                logln!("[update] 新版早就在盘上了，只重启");
-            }
-            // 新进程带界面起来：用户点的是「立即重启」，不该只留个托盘图标。
-            let marker = restart_marker_path();
-            let Some(mut child) = spawn_handoff_child(false) else {
-                logal!("[update] 新版已就位，但新进程没起来");
-                let text = failed_start.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = ui.upgrade() {
-                        ui.set_status_danger(true);
-                        ui.set_status_job(text.as_str().into());
-                    }
-                });
-                return;
-            };
-            for _ in 0..80 {
-                std::thread::sleep(Duration::from_millis(100));
-                if marker.exists() {
-                    logln!("[update] 新进程已就位，退出旧进程");
-                    hard_exit();
-                }
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    break;
-                }
-            }
-            logal!("[update] 新进程没走到交接点；新版已在盘上，下次启动生效");
-            let text = failed_start.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = ui.upgrade() {
-                    ui.set_status_danger(true);
-                    ui.set_status_job(text.as_str().into());
-                }
-            });
-        });
     }
 
     /// 窗口尺寸变化后重排关于页（防抖 200ms：拖拽缩放会连发一串事件）。
@@ -18240,10 +18149,11 @@ impl App {
         // 往目录里放新条目，而粘贴多文件时中间的列举可能刚好只看到 1 个新文件，
         // 于是被 diff 当成「用 Shell 新建了一个文件」→ 把刚粘贴的文件抢进重命名。
         self.shell_new_watch = None;
-        self.shell_op_running = true;
-        self.shell_key_suppressed_logged = false;
         let ok = self.jobs.submit(kind);
-        if !ok {
+        if ok {
+            self.shell_op_running = true;
+            self.shell_key_suppressed_logged = false;
+        } else {
             self.set_status_job(self.tr("有任务正在进行，请稍候"));
         }
         ok
@@ -23029,11 +22939,9 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         upgrade().on_check_update_clicked(move || {
             let Some(app) = app.upgrade() else { return };
             let Ok(mut app) = app.try_borrow_mut() else { return };
-            if app.update_ready() {
-                app.restart_into_update();
-                return;
+            if !request_update_restart(Some(&app)) {
+                app.spawn_update_check(true);
             }
-            app.spawn_update_check(true);
         });
     }
 
@@ -23059,7 +22967,6 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         }
     });
 
-    // 关于页「复制」：把版本 + 更新日志 + 许可全文写成纯文本塞剪贴板。
     // 状态栏那条任务反馈：点「发现新版本…」跳到设置 → 关于（那里能看到更新
     // 内容和「打开发布页」）；点其它内容就复制到剪贴板 —— 状态栏经常挂着
     // 报错原文，能直接复制走比让用户照着敲有用。
@@ -23067,29 +22974,21 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         let app = Rc::downgrade(app);
         upgrade().on_status_job_clicked(move || {
             let Some(app) = app.upgrade() else { return };
-            let text = app.borrow().ui.get_status_job().to_string();
-            if text.is_empty() {
-                return;
-            }
-            let is_update_notice = {
-                let Ok(app) = app.try_borrow() else { return; };
-                !app.update_notice.is_empty() && app.update_notice == text
-            };
-            if is_update_notice {
-                // 新版已经下好在本地：点这一句就是「立即重启」，不用再跑去关于页。
-                let ready = app.try_borrow().map(|app| app.update_ready()).unwrap_or(false);
-                if ready {
-                    if let Ok(mut app) = app.try_borrow_mut() {
-                        app.restart_into_update();
+            let text = {
+                let Ok(mut app) = app.try_borrow_mut() else { return };
+                let text = app.ui.get_status_job().to_string();
+                if text.is_empty() {
+                    return;
+                }
+                if app.update_notice == text {
+                    // 下载完成点这里直接重启；还没下好就打开关于页。
+                    if !request_update_restart(Some(&app)) {
+                        app.open_settings_page(crate::state::SettingsSubpage::About, true);
                     }
                     return;
                 }
-                // 还没下好：不清 `update_notice`，这条还挂在状态栏上，再点就还是
-                // 「去关于页」。只有检查结果变了（已是最新）或者显示被别的消息
-                // 顶掉才算结束。
-                app.borrow_mut().open_settings_page(crate::state::SettingsSubpage::About, true);
-                return;
-            }
+                text
+            };
             match ops::clipboard::set_text(&text) {
                 Ok(()) => {
                     let Ok(app) = app.try_borrow() else { return; };
@@ -24003,28 +23902,20 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
             }
         });
     }
-    {
-        // 关闭：跨平台注册（保存配置 + 销毁会话，与系统关闭请求同一条路径）。
-        let app = Rc::downgrade(app);
-        upgrade().on_window_close(move || {
-            logln!("window close button");
-            close_and_destroy(&app);
-        });
-    }
+    // 自绘关闭按钮与系统关闭请求都在下一拍保存配置、销毁会话。
+    upgrade().on_window_close(|| {
+        logln!("window close button");
+        schedule_destroy();
+    });
+    upgrade().window().on_close_requested(|| {
+        logln!("close requested");
+        schedule_destroy();
+        slint::CloseRequestResponse::HideWindow
+    });
 
     // 注：窗口移动不在此接线——TabBar 空白区使用 Slint 原生 WindowMoveArea，
     // 由后端直接完成移动，无需 Win32 消息劫持（ReleaseCapture + SendMessageW）。
     // 那套方案会把鼠标捕获全局劫持，曾导致全窗口被误判为拖拽区、事件死锁。
-
-    // ---- 关闭：保存配置并销毁会话（守护常驻） ----
-    {
-        let app = Rc::downgrade(app);
-        upgrade().window().on_close_requested(move || {
-            logln!("close requested");
-            close_and_destroy(&app);
-            slint::CloseRequestResponse::HideWindow
-        });
-    }
 
     // 侧边栏宽度拖拽落盘（只由用户拖拽触发；窗口挤压导致的收缩不落盘）。
     {
@@ -24063,17 +23954,6 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
 /// winit 后端会挂起事件循环，Timer 不再触发，而用户事件能唤醒它。
 fn schedule_destroy() {
     let _ = slint::invoke_from_event_loop(destroy_session);
-}
-
-/// 关闭流程：按**逻辑像素**保存窗口尺寸 → 排定会话销毁（守护进程常驻）。
-///
-/// 系统关闭请求（Alt+F4 / 任务栏）与自绘关闭按钮共用此函数，
-/// 避免两处逻辑各自演化后漂移（尤其 DPI 换算这种易错点）。
-/// 关闭请求（窗口 X / 自绘关闭按钮）：只排定销毁。
-/// 「窗口几何 + 上次标签页 + 最大化」的存档统一在 `destroy_session()` 完成，
-/// 让窗口关闭与托盘退出两条出口都不会漏存。
-fn close_and_destroy(_app_weak: &std::rc::Weak<RefCell<App>>) {
-    schedule_destroy();
 }
 
 /// 补一条合成的「松开左键」消息，复位卡住的按下状态。
@@ -25682,13 +25562,6 @@ fn fallback_to_software(config: &mut crate::config::Config, reason: &str) -> ! {
     respawn_in_software_mode();
 }
 
-/// 菜单线程卡到上限后，借「用户关窗口」这个安全时刻换一个新进程。
-///
-/// 卡死在第三方菜单扩展里的宿主线程回收不了，只能靠换进程一次性清干净。
-/// 顺序必须是「先起新进程 → 新进程绑上管道并落标记 → 旧进程才退出」：
-/// 管道是单实例的，反过来就会两边都绑不上，托盘图标直接消失。
-/// 握手拿不到标记就把子进程杀掉，继续用旧进程 —— 宁可不重启，也不能把守护弄丢。
-///
 /// 立刻终止本进程。`std::process::exit` 要跑完所有 atexit / DLL 卸载，
 /// 在已经卡死的进程里可能**永远不返回**（真机日志：exit 之后 3 秒都没走掉，
 /// 于是新进程抢不到管道，托盘图标也还挂在这个僵尸身上）。
@@ -25701,97 +25574,95 @@ fn hard_exit() -> ! {
     std::process::exit(0);
 }
 
-/// 盯住会话销毁：卡死就硬退出，绝不留下「窗口没了但进程还赖着」的僵尸。
-///
-/// 僵尸的危害不只是占内存：管道、托盘图标都在它手里，用户再点快捷方式只会
-/// 转发给这个已经废掉的进程 —— 表现为「新启动的 Rove 右键菜单打不开」，
-/// 只有重启电脑才能救。
-fn spawn_destroy_guard(job_running: bool) {
-    let _ = std::thread::Builder::new()
-        .name("rove-close-guard".into())
-        .spawn(move || {
-            for _ in 0..80 {
-                std::thread::sleep(Duration::from_millis(100));
-                // 正常走完的销毁会把 CLOSING_AT 清掉。
-                if CLOSING_AT.load(std::sync::atomic::Ordering::Acquire) == 0 {
-                    return;
-                }
-            }
-            if job_running {
-                // 有复制/移动在跑：任务线程是进程级的，会话销毁后它还在走。
-                // 硬终止会把它拦腰砍断（半截文件、移动做到一半），宁可与僵尸共存。
-                logal!("[close] 销毁会话 8 秒没完成，但还有任务在跑；不硬终止");
-                return;
-            }
-            logal!("[close] 销毁会话 8 秒没完成，硬终止本进程（免得霸占 IPC 和托盘图标）");
-            if !QUITTING.load(std::sync::atomic::Ordering::Acquire) {
-                let marker = restart_marker_path();
-                if spawn_handoff_child(true).is_some() {
-                    // 给接班进程两秒走到交接点，之后再硬退出（退出本身可能卡死）。
-                    for _ in 0..20 {
-                        std::thread::sleep(Duration::from_millis(100));
-                        if marker.exists() {
-                            break;
-                        }
-                    }
-                }
-            }
-            hard_exit();
-        });
-}
-
-/// 只负责拉起接班进程并等它就位（不等本进程退出）。返回子进程句柄。
-///
-/// `background` = 新进程不带界面起来（用户没在等窗口，比如关窗口时换进程清干净）。
-/// 换成新版之后重启时**不能**带它：用户点了「立即重启」，就是要看到窗口回来。
-fn spawn_handoff_child(background: bool) -> Option<std::process::Child> {
-    let Ok(exe) = std::env::current_exe() else {
-        logal!("[restart] 拿不到自身路径，放弃重启");
-        return None;
-    };
-    let marker = restart_marker_path();
-    let _ = std::fs::remove_file(&marker);
-    let mut cmd = std::process::Command::new(&exe);
+/// 关窗换版和故障恢复只启动托盘；点「立即重启」则要把窗口带回来。
+fn handoff_command(exe: &std::path::Path, background: bool) -> std::process::Command {
+    let mut cmd = std::process::Command::new(exe);
     if background {
         cmd.arg("--background");
     }
-    let child = cmd
-        .arg("--await-pipe")
+    cmd.arg("--await-pipe")
         .arg("--await-pid")
-        .arg(std::process::id().to_string())
-        .spawn()
-        .ok()?;
-    Some(child)
+        .arg(std::process::id().to_string());
+    cmd
 }
 
-fn restart_handoff() {
+/// 交接占用期间，托盘「退出」要等后台线程先撤掉已经拉起的接班进程。
+static HANDOFF_IN_FLIGHT: Mutex<()> = Mutex::new(());
+
+/// 关窗、重开窗口都会作废上一轮交接。即使短时间内又关了一次，也不能让
+/// 上一轮的线程在这次保存配置时退出，或把新一轮的重启标记清掉。
+#[derive(Clone, Copy)]
+enum Handoff {
+    Manual(u64),
+    Tray(u64),
+    Recovery(u64),
+}
+
+impl Handoff {
+    fn wanted(self, state: &UpdateState) -> bool {
+        if state.quitting {
+            return false;
+        }
+        match (self, state.session) {
+            (Self::Manual(id), SessionPhase::Open)
+            | (Self::Tray(id), SessionPhase::Tray)
+            | (Self::Recovery(id), SessionPhase::Closing(_)) => id == state.generation,
+            _ => false,
+        }
+    }
+
+    fn cancelled(self) -> bool {
+        JobManager::any_running() || !self.wanted(&UPDATE_DL.lock().unwrap())
+    }
+}
+
+/// 新进程先报到，旧进程再退出释放单实例管道。交接失败或取消才会返回。
+fn restart_handoff(request: Handoff) {
+    // 只在后台等待上一轮撤销，不能让刚重开的窗口点「立即重启」时丢掉请求。
+    let Ok(_handoff) = HANDOFF_IN_FLIGHT.lock() else { return };
+    if request.cancelled() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        logal!("[restart] 拿不到自身路径，放弃重启");
+        return;
+    };
     let marker = restart_marker_path();
-    let Some(mut child) = spawn_handoff_child(true) else {
+    let _ = std::fs::remove_file(&marker);
+    let background = !matches!(request, Handoff::Manual(_));
+    let Ok(mut child) = handoff_command(&exe, background).spawn() else {
         logal!("[restart] 子进程启动失败，继续用旧进程");
         return;
     };
-    for _ in 0..80 {
+    let expected = child.id().to_string();
+    let attempts = if matches!(request, Handoff::Recovery(_)) { 20 } else { 80 };
+    for _ in 0..attempts {
         std::thread::sleep(Duration::from_millis(100));
-        if marker.exists() {
-            // 此刻只知道「子进程起来并走到交接点」，真正绑上管道要等本进程退出之后
-            // （管道单实例），所以这里说的是「就位」而不是「已接管」。
-            logal!("[restart] 新进程已就位，退出旧进程以释放 IPC（回收卡死的菜单线程）");
-            hard_exit();
+        if request.cancelled() || !matches!(child.try_wait(), Ok(None)) {
+            break;
         }
-        if matches!(child.try_wait(), Ok(Some(_))) {
+        // 不能把残留的、或另一轮交接写的标记当成这次成功。
+        if std::fs::read_to_string(&marker).is_ok_and(|pid| pid == expected) {
+            logln!("[restart] 新进程已就位，核对交接请求");
+            // 和开关窗口、托盘退出、提交任务互斥；锁内不做文件读写。
+            let state = UPDATE_DL.lock().unwrap();
+            if request.wanted(&state) {
+                JobManager::if_idle(|| hard_exit());
+            }
             break;
         }
     }
-    let _ = child.kill();
+    if child.kill().is_ok() {
+        let _ = child.wait();
+    }
     let _ = std::fs::remove_file(&marker);
-    logal!("[restart] 新进程没能接管 IPC，继续用旧进程");
+    if request.cancelled() {
+        logln!("[restart] 已取消交接");
+    } else {
+        logal!("[restart] 新进程没能接管 IPC，继续用旧进程");
+    }
 }
 
-/// 用户主动「退出」时置上：这条路径绝不能再拉起接班进程，否则退出会把应用又拖回来。
-static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// 会话是否存在。给看门狗用：`SESSION` 是 thread_local，从别的线程读永远是空。
-static SESSION_ALIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 thread_local! {
     /// 关于页重排的防抖标记（尺寸变化的连发事件只排一次重排）。
     static ABOUT_RESYNC_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -25813,21 +25684,57 @@ const UPDATE_DL_IDLE: u8 = 0;
 const UPDATE_DL_RUNNING: u8 = 1;
 const UPDATE_DL_READY: u8 = 2;
 
-struct UpdateDownload {
+/// `SESSION` 只能在界面线程访问。后台线程通过同一把锁核对会话阶段与重启请求。
+#[derive(Clone, Copy)]
+enum SessionPhase {
+    Open,
+    Closing(Instant),
+    Tray,
+}
+
+struct UpdateState {
     state: u8,
     /// 0–100；`READY` 时是 100。
     pct: u8,
     version: String,
-    /// 下好的文件（`READY` 时才有）。
-    path: Option<PathBuf>,
+    /// 关于页、状态栏和关闭到托盘共用一次交接。
+    restarting: bool,
+    generation: u64,
+    session: SessionPhase,
+    quitting: bool,
 }
 
-static UPDATE_DL: std::sync::Mutex<UpdateDownload> = std::sync::Mutex::new(UpdateDownload {
-    state: UPDATE_DL_IDLE,
-    pct: 0,
-    version: String::new(),
-    path: None,
-});
+impl UpdateState {
+    const fn new() -> Self {
+        Self {
+            state: UPDATE_DL_IDLE,
+            pct: 0,
+            version: String::new(),
+            restarting: false,
+            generation: 0,
+            session: SessionPhase::Tray,
+            quitting: false,
+        }
+    }
+
+    fn claim_restart(&mut self) -> bool {
+        if self.state != UPDATE_DL_READY || self.restarting || self.quitting {
+            return false;
+        }
+        self.restarting = true;
+        true
+    }
+}
+
+static UPDATE_DL: Mutex<UpdateState> = Mutex::new(UpdateState::new());
+
+fn set_session_phase(phase: SessionPhase) -> u64 {
+    let mut state = UPDATE_DL.lock().unwrap();
+    state.session = phase;
+    state.generation = state.generation.wrapping_add(1);
+    state.restarting = false;
+    state.generation
+}
 
 thread_local! {
     /// 状态栏那条已经写到第几档（`(下好了, 5% 一档, 版本)`）。
@@ -25853,16 +25760,6 @@ fn fill_template(template: &str, args: &[&str]) -> String {
     }
     text
 }
-
-/// 已经点过「立即重启」，替换/重启只做一次。
-static UPDATE_RESTARTING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// 新版是否已经**躺到 exe 的位置上**（下载完就换了，不等用户点按钮）。
-///
-/// 换好之后「立即重启」只剩重启这一件事，不用再搬文件。
-static UPDATE_APPLIED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 
 /// 换好之后，本进程自己派生的子进程该跑哪个程序。
 ///
@@ -25895,11 +25792,6 @@ fn update_download_active() -> bool {
         .unwrap_or(false)
 }
 
-/// 下好的新版放这里：`%LOCALAPPDATA%\Rove\update\rove-<版本>.exe`。
-fn update_download_path(version: &str) -> Option<PathBuf> {
-    Some(rove_data_dir().join("update").join(format!("rove-{version}.exe")))
-}
-
 /// 把新版 exe 下到本地（后台线程）。
 ///
 /// 下载地址和期望字节数都来自同一次 Release 查询，长度对不上就丢掉 —— 这是
@@ -25909,33 +25801,30 @@ fn start_update_download(release: crate::update::Release) {
         logln!("[update] {} 没有可下载的 exe 资产，只能去发布页手动下", release.version);
         return;
     }
-    let Some(dest) = update_download_path(&release.version) else { return };
     let Ok(mut state) = UPDATE_DL.lock() else { return };
     // 已经在下的那一版不再开一个；下好的那一版也不再重复下。
-    if state.state == UPDATE_DL_RUNNING || (state.state == UPDATE_DL_READY && state.version == release.version) {
+    if state.restarting
+        || state.state == UPDATE_DL_RUNNING
+        || (state.state == UPDATE_DL_READY && state.version == release.version)
+    {
         return;
     }
     state.state = UPDATE_DL_RUNNING;
     state.pct = 0;
     state.version = release.version.clone();
-    state.path = None;
     drop(state);
 
-    let version = release.version.clone();
-    let size = release.asset_size;
-    spawn_detached(move || {
+    let started = std::thread::Builder::new().name("rove-update-download".into()).spawn(move || {
+        let version = release.version;
+        let size = release.asset_size;
+        let dest = rove_data_dir().join("update").join(format!("rove-{version}.exe"));
         // 「上次下完没来得及重启」的检查放这里：`metadata` 是系统调用，
         // 不放界面线程。文件在、长度也对就直接认，不重下。
         let already = std::fs::metadata(&dest).map(|m| m.len()).ok();
         if size > 0 && already == Some(size) {
             logln!("[update] 新版 {} 已经在本地，不用重下", version);
-            if let Ok(mut state) = UPDATE_DL.lock() {
-                state.state = UPDATE_DL_READY;
-                state.pct = 100;
-                state.path = Some(dest.clone());
-            }
             // 上次下完没来得及换就退出了：这次启动补上，别让它一直躺着。
-            apply_downloaded_update(&dest);
+            finish_update_download(dest);
             return;
         }
         logln!("[update] 开始下载 {} → {}", version, dest.display());
@@ -25966,88 +25855,154 @@ fn start_update_download(release: crate::update::Release) {
                 Err(err) => break Err(err),
             }
         };
-        let Ok(mut state) = UPDATE_DL.lock() else { return };
         let got = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
         match result {
             Ok(()) if size == 0 || got == size => {
                 logln!("[update] 新版 {} 已下载（{got} 字节）", version);
-                state.state = UPDATE_DL_READY;
-                state.pct = 100;
-                state.path = Some(dest.clone());
-                drop(state);
-                // 下完就换，不等用户点按钮：很多人根本不点「退出」，是直接关窗口
-                // 或者跟着关机走的。换好之后下次打开就是新版，「立即重启」只是
-                // 现在就用上而已。
-                apply_downloaded_update(&dest);
+                finish_update_download(dest);
                 return;
             }
             Ok(()) => {
                 logal!("[update] 下载长度不符（{got}/{size} 字节），丢掉");
-                let _ = std::fs::remove_file(&dest);
-                state.state = UPDATE_DL_IDLE;
-                state.pct = 0;
-                state.path = None;
             }
             Err(err) => {
                 logal!("[update] 下载失败：{err}");
-                let _ = std::fs::remove_file(&dest);
-                state.state = UPDATE_DL_IDLE;
-                state.pct = 0;
-                state.path = None;
             }
         }
+        let _ = std::fs::remove_file(&dest);
+        reset_failed_download();
     });
+    if let Err(err) = started {
+        logal!("[update] 无法启动下载线程：{err}");
+        reset_failed_download();
+    }
 }
 
-/// 换版失败后的收尾：状态退回「没下载」，状态栏说清原因。
-///
-/// 关于页那两处（按钮文案、进度行）由下一次轮询按 IDLE 复位，这里只管状态栏。
-fn fail_install(ui: &slint::Weak<MainWindow>, text: &str, reason: &str) {
-    let ui = ui.clone();
-    // 这次没成，允许用户（在重新下载之后）再点一次。
-    UPDATE_RESTARTING.store(false, std::sync::atomic::Ordering::Release);
-    UPDATE_APPLIED.store(false, std::sync::atomic::Ordering::Release);
-    logal!("[update] 换版中止：{reason}");
+fn reset_failed_download() {
     if let Ok(mut state) = UPDATE_DL.lock() {
         state.state = UPDATE_DL_IDLE;
-        state.path = None;
+        state.pct = 0;
     }
-    let text = text.to_string();
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(ui) = ui.upgrade() {
-            ui.set_status_danger(true);
-            ui.set_status_job(text.as_str().into());
-        }
-    });
 }
 
-/// 下载完成后立刻把新版换上去（不等用户点按钮）。
-///
-/// 换成了：`UPDATE_APPLIED` 置位，子进程改用留档的旧程序（见 [`child_exe`]）；
-/// 没换成（没写权限、留档删不掉）：保持「已下载」，等用户点「立即重启」时再试
-/// 一次 —— 两条路都留着，哪条走通都行。
-fn apply_downloaded_update(dest: &std::path::Path) {
-    match install_update_exe(dest) {
-        Ok(old) => {
-            logln!("[update] 新版已就位，旧程序留档 {}；下次启动即新版", old.display());
-            if let Ok(mut fixed) = CHILD_EXE.lock() {
-                // 只认第一次换版留下的那一份：那才是本进程正在跑的程序。
-                // 一次会话里连着换两次时，第二次的留档是「上一个磁盘版本」，
-                // 不是内存里的这个，子进程不该去用它。
-                if fixed.is_none() {
-                    *fixed = Some(old);
-                }
-            }
-            UPDATE_APPLIED.store(true, std::sync::atomic::Ordering::Release);
-            if let Ok(mut state) = UPDATE_DL.lock() {
-                // 文件已经搬到 exe 位置了，这里没有可搬的东西了。
-                state.path = None;
-            }
+/// 先锁住待搬文件再发布 READY，
+/// 这样下载刚完成就关窗时，重启会等首次替换结束，不会同时改名或启动半份 exe。
+static PENDING_UPDATE_EXE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn finish_update_download(dest: PathBuf) {
+    let Ok(mut pending) = PENDING_UPDATE_EXE.lock() else { return };
+    {
+        let mut state = UPDATE_DL.lock().unwrap();
+        if state.quitting {
+            // 下次启动可复用完整下载；不能在退出线程已经等完之后才开始替换。
+            return;
         }
-        Err(err) => {
-            logal!("[update] 现在就换没换成（{err}），等点「立即重启」时再试");
+        *pending = Some(dest);
+        state.state = UPDATE_DL_READY;
+        state.pct = 100;
+    }
+    if let Err(err) = apply_downloaded_update(&mut pending) {
+        logal!("[update] 暂时换版失败（{err}），重启时再试");
+    }
+}
+
+/// READY 时待搬路径为空表示新版已经就位，只剩进程交接。
+fn apply_downloaded_update(pending: &mut Option<PathBuf>) -> Result<(), String> {
+    let Some(dest) = pending.as_ref() else { return Ok(()) };
+    if !dest.is_file() {
+        return Err("下载好的文件不在了".into());
+    }
+    let old = install_update_exe(dest)?;
+    logln!("[update] 新版已就位，旧程序留档 {}；下次启动即新版", old.display());
+    if let Ok(mut fixed) = CHILD_EXE.lock() {
+        // 连着换两次时，只有第一份留档才是本进程正在跑的程序。
+        fixed.get_or_insert(old);
+    }
+    *pending = None;
+    Ok(())
+}
+
+/// 手动「立即重启」带回窗口；关到托盘时会话已经销毁，只让新版在后台接班。
+/// 返回是否已有下载就绪（包括交接中），让调用者只在没下好时走原来的操作。
+fn request_update_restart(app: Option<&App>) -> bool {
+    let Ok(mut state) = UPDATE_DL.lock() else { return false };
+    if state.state == UPDATE_DL_READY && JobManager::any_running() {
+        if let Some(app) = app {
+            drop(state);
+            app.set_status_job(app.tr("有任务正在进行，请稍候"));
+            return true;
         }
     }
+    if !state.claim_restart() {
+        return state.state == UPDATE_DL_READY;
+    }
+    let generation = state.generation;
+    let background = app.is_none();
+    let request = if background { Handoff::Tray(generation) } else { Handoff::Manual(generation) };
+    let version = state.version.clone();
+    drop(state);
+
+    let feedback = app.map(|app| {
+        app.set_status_job(app.tr("正在重启以使用新版"));
+        (
+            app.ui.as_weak(),
+            app.tr("替换程序失败，请手动下载新版本").to_string(),
+            app.tr("新版已就位，重新打开 Rove 即可").to_string(),
+        )
+    });
+    let thread = std::thread::Builder::new().name("rove-update-restart".into());
+    let started = thread.spawn(move || {
+        logln!("[update] 重启到 {version}，后台={background}");
+        let install = PENDING_UPDATE_EXE.lock()
+            .map_err(|_| "更新状态不可用".to_string())
+            .and_then(|mut pending| {
+                if !request.wanted(&UPDATE_DL.lock().unwrap()) {
+                    return Ok(());
+                }
+                apply_downloaded_update(&mut pending)
+            });
+        if let Err(err) = &install {
+            logal!("[update] 换版中止：{err}");
+        } else {
+            // 关窗不打断跨会话的文件操作。只要仍在托盘，任务结束后自动接班。
+            while background && JobManager::any_running() && request.wanted(&UPDATE_DL.lock().unwrap())
+            {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            restart_handoff(request);
+        }
+        // 走到这里说明没能交接。旧守护继续服务，允许下次关窗或手动重试。
+        if let Ok(mut state) = UPDATE_DL.lock() {
+            if state.generation != generation {
+                return;
+            }
+            state.restarting = false;
+            if install.is_err() && !background {
+                state.state = UPDATE_DL_IDLE;
+                state.pct = 0;
+            }
+        }
+        if let Some((ui, failed_replace, failed_start)) = feedback {
+            let text = if install.is_err() { failed_replace } else { failed_start };
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = ui.upgrade() {
+                    ui.set_status_danger(true);
+                    ui.set_status_job(text.as_str().into());
+                }
+            });
+        }
+    });
+    if let Err(err) = started {
+        logal!("[update] 无法启动重启线程：{err}");
+        if let Ok(mut state) = UPDATE_DL.lock() {
+            state.restarting = false;
+        }
+        if let Some(app) = app {
+            app.set_status_job(app.tr("新版已就位，重新打开 Rove 即可"));
+            app.ui.set_status_danger(true);
+        }
+    }
+    true
 }
 
 /// 把下好的文件换成正式的程序：旧的改名留档、新的就位。
@@ -26082,14 +26037,25 @@ fn install_update_exe(new_exe: &std::path::Path) -> Result<PathBuf, String> {
     }
 }
 
-/// 会话销毁从哪一刻开始的（毫秒时间戳，0 = 没在销毁）。卡住时看门狗靠它判死。
-static CLOSING_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// 已经安排过一次「换进程」。避免卡死期间每秒钟都去拉一个新进程。
-static HANDOFF_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 销毁卡死时由看门狗负责恢复，不再让另一个超时线程独立启动接班进程。
+fn recover_stalled_close(generation: u64) {
+    if JobManager::any_running() {
+        return;
+    }
+    // 正在换文件时留到下一拍，不能从尚未拷完的程序启动。
+    let Ok(_pending) = PENDING_UPDATE_EXE.try_lock() else { return };
+    logal!("[watchdog] !! 销毁会话超过 8 秒，尝试恢复");
+    restart_handoff(Handoff::Recovery(generation));
+    // 用户主动退出，或接班失败：仍然卡死才硬退出，不能留下占住管道的僵尸。
+    let state = UPDATE_DL.lock().unwrap();
+    if state.generation == generation && matches!(state.session, SessionPhase::Closing(_)) {
+        JobManager::if_idle(|| hard_exit());
+    }
+}
 
 /// 托盘「退出」在销毁会话前调用。
 pub fn note_quitting() {
-    QUITTING.store(true, std::sync::atomic::Ordering::Release);
+    UPDATE_DL.lock().unwrap().quitting = true;
 }
 
 /// UI 线程心跳（毫秒，进程启动起算）。由 UI 线程上的 500ms 定时器更新。
@@ -26124,8 +26090,7 @@ pub(crate) fn install_ui_heartbeat() {
 
 /// 卡死看门狗：UI 线程超过 5 秒没心跳就写一条无条件日志。
 ///
-/// 消息循环本身**不能**设超时（阻塞在哪一行，就只能等那一行返回），
-/// 所以这里只做两件事：判死 + 记录现场，方便下次直接定位是哪个环节。
+/// 窗口打开时只记录现场；销毁卡住超过 8 秒才在后台尝试恢复。
 pub fn start_ui_watchdog() {
     std::thread::Builder::new()
         .name("rove-watchdog".into())
@@ -26139,48 +26104,32 @@ pub fn start_ui_watchdog() {
             let mut modal_seen = false;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(1000));
+                let (session, generation) = {
+                    let state = UPDATE_DL.lock().unwrap();
+                    (state.session, state.generation)
+                };
+                if let SessionPhase::Closing(since) = session {
+                    if since.elapsed() >= Duration::from_secs(8) {
+                        recover_stalled_close(generation);
+                    }
+                    continue;
+                }
+                if matches!(session, SessionPhase::Tray) {
+                    stalled_for = 0;
+                    reported = false;
+                    session_seen = None;
+                    continue;
+                }
                 let beat = UI_BEAT_MS.load(std::sync::atomic::Ordering::Acquire);
                 if beat == 0 {
-                    // 心跳还没装（会话未创建），不算卡。
-                    // 但如果会话已经存在 8 秒仍然一次心跳都没有，说明事件循环压根没在转：
-                    // 此时托盘点击会被投递进去、然后永远没人处理（表现就是「点了没反应」）。
-                    if SESSION_ALIVE.load(std::sync::atomic::Ordering::Acquire) {
-                        let seen = *session_seen.get_or_insert_with(proc_ms);
-                        if proc_ms().saturating_sub(seen) > 8000 && !no_beat_reported {
-                            no_beat_reported = true;
-                            crate::logal!("[watchdog] !! UI 心跳从未开始（事件循环没在跑）");
-                        }
+                    let seen = *session_seen.get_or_insert_with(proc_ms);
+                    if proc_ms().saturating_sub(seen) > 8000 && !no_beat_reported {
+                        no_beat_reported = true;
+                        crate::logal!("[watchdog] !! UI 心跳从未开始（事件循环没在跑）");
                     }
                     continue;
                 }
                 session_seen = None;
-                // 会话已经销毁（常驻托盘、窗口没了）：事件循环不再跑，心跳当然
-                // 停了 —— 这不是卡死。以前这里照样每 30 秒记一条「UI 线程无响应
-                // session=false」，把真正的问题埋在了噪音里。
-                if !SESSION_ALIVE.load(std::sync::atomic::Ordering::Acquire) {
-                    // 销毁会话卡住了（真机：一个第三方组件把销毁路径堵住，
-                    // 停在 `drop(session)` 里再没回来）。这时窗口没了、事件
-                    // 循环不转、托盘点了没反应，除任务管理器没有出路 —— 自己换一个
-                    // 新进程，用户至少还能继续用。
-                    let since = CLOSING_AT.load(std::sync::atomic::Ordering::Acquire);
-                    if since != 0
-                        && !QUITTING.load(std::sync::atomic::Ordering::Acquire)
-                        && !HANDOFF_DONE.load(std::sync::atomic::Ordering::Acquire)
-                        && now_ms().saturating_sub(since) > 10_000
-                    {
-                        HANDOFF_DONE.store(true, std::sync::atomic::Ordering::Release);
-                        crate::logal!(
-                            "[watchdog] !! 销毁会话卡了 {}ms（多半是菜单扩展占着不放），换一个新进程",
-                            now_ms().saturating_sub(since)
-                        );
-                        let _ = std::thread::Builder::new()
-                            .name("rove-restart".into())
-                            .spawn(restart_handoff);
-                    }
-                    stalled_for = 0;
-                    reported = false;
-                    continue;
-                }
                 let lag = proc_ms().saturating_sub(beat);
                 // 模态系统对话框（确认框 / 清空回收站）本来就占着 UI 线程，
                 // 那不是卡死，不该记 `!!`。
@@ -26216,12 +26165,7 @@ pub fn start_ui_watchdog() {
                     if !reported || next_step {
                         reported = true;
                         let menu = crate::sys::menu::busy_for_ms();
-                        crate::logal!(
-                            "[watchdog] UI 线程无响应 {}ms menu_busy={:?} session={}",
-                            lag,
-                            menu,
-                            SESSION_ALIVE.load(std::sync::atomic::Ordering::Acquire)
-                        );
+                        crate::logal!("[watchdog] UI 线程无响应 {}ms menu_busy={:?}", lag, menu);
                     }
                 } else if reported && lag < 1500 {
                     crate::logal!("[watchdog] UI 线程恢复（最长卡顿 {}ms）", stalled_for);
@@ -26960,7 +26904,7 @@ mod search_ui_tests {
         }
     }
 
-    fn until(mut done: impl FnMut() -> bool) {
+    pub(super) fn until(mut done: impl FnMut() -> bool) {
         let start = Instant::now();
         while !done() {
             assert!(start.elapsed() < Duration::from_secs(5), "等待后台结果超时");
@@ -26969,7 +26913,7 @@ mod search_ui_tests {
         }
     }
 
-    fn headless_app() -> App {
+    pub(super) fn headless_app() -> App {
         platform::set_platform(Box::new(Headless)).unwrap();
         let (watch_tx, watch_rx) = mpsc::channel();
         App::new(
@@ -27478,16 +27422,18 @@ pub fn run() {
     let result = slint::run_event_loop_until_quit();
     logln!("event loop exited: {result:?}");
 
+    // 刚关窗就点托盘「退出」：不能先于取消交接的线程退出，否则新版会留在托盘。
+    note_quitting();
+    drop(HANDOFF_IN_FLIGHT.lock());
+    // 跨盘复制期间旧程序已经改名，必须等新程序就位或回滚后才能退出。
+    drop(PENDING_UPDATE_EXE.lock());
+
     // 把这一轮运行期间的索引增量落盘，并记下关闭时刻：下次启动才能知道
     // 「关着的那段时间」有没有未知变化（见 `index::on_app_exit`）。
     crate::search::index::on_app_exit();
 
     // 管道服务线程阻塞在 ConnectNamedPipe 上，直接结束进程。
     std::process::exit(0);
-    #[allow(unreachable_code)]
-    {
-        let _ = result;
-    }
 }
 
 /// 原生探测磁盘介质类型：通过查询寻道惩罚（Seek Penalty）精准判定。
@@ -27770,6 +27716,114 @@ fn is_self_path(path: &std::path::Path) -> bool {
 /// 会话已存在时的新开标签要求由 `queue_shell_tab` 负责，跟这里无关。
 fn initial_path_opens_new_tab(restored_last_tabs: bool) -> bool {
     restored_last_tabs
+}
+
+#[cfg(test)]
+mod update_restart_tests {
+    use super::*;
+    use super::search_ui_tests::{headless_app, until};
+
+    #[test]
+    fn only_tray_handoffs_start_hidden() {
+        for background in [true, false] {
+            let cmd = handoff_command(Path::new("rove.exe"), background);
+            let args: Vec<_> = cmd.get_args().map(|s| s.to_string_lossy().into_owned()).collect();
+            assert_eq!(crate::daemon::wants_background(&args), background);
+            assert!(args.iter().any(|a| a == "--await-pipe"));
+            let pid = args.iter().position(|a| a == "--await-pid").unwrap();
+            assert_eq!(args[pid + 1], std::process::id().to_string());
+        }
+    }
+
+    #[test]
+    fn close_queues_one_restart_without_waiting_for_install() {
+        crate::search::isolated_test(|dir| {
+            let app = Rc::new(RefCell::new(headless_app()));
+            SESSION.with(|slot| *slot.borrow_mut() = Some(app));
+            // 模拟下载线程刚报就绪但还在换文件。路径故意不存在，绝不替换测试程序。
+            let mut pending = PENDING_UPDATE_EXE.lock().unwrap();
+            *pending = Some(dir.join("missing.exe"));
+            UPDATE_DL.lock().unwrap().state = UPDATE_DL_READY;
+            destroy_session();
+            assert!(Config::config_path().unwrap().is_file());
+            assert!(UPDATE_DL.lock().unwrap().restarting);
+            assert!(!UPDATE_DL.lock().unwrap().claim_restart());
+            drop(pending);
+            until(|| !UPDATE_DL.lock().unwrap().restarting);
+            assert!(UPDATE_DL.lock().unwrap().claim_restart(), "交接失败后可以重试");
+        });
+    }
+
+    #[test]
+    fn tray_quit_never_relaunches_a_ready_update() {
+        crate::search::isolated_test(|dir| {
+            let app = Rc::new(RefCell::new(headless_app()));
+            SESSION.with(|slot| *slot.borrow_mut() = Some(app));
+            let mut pending = PENDING_UPDATE_EXE.lock().unwrap();
+            *pending = Some(dir.join("missing.exe"));
+            UPDATE_DL.lock().unwrap().state = UPDATE_DL_READY;
+            note_quitting();
+            destroy_session();
+            assert!(!UPDATE_DL.lock().unwrap().restarting);
+        });
+    }
+
+    #[test]
+    fn manual_restart_is_blocked_by_work_from_another_window() {
+        crate::search::isolated_test(|dir| {
+            let app = headless_app();
+            set_session_phase(SessionPhase::Open);
+            UPDATE_DL.lock().unwrap().state = UPDATE_DL_READY;
+            let mut pending = PENDING_UPDATE_EXE.lock().unwrap();
+            *pending = Some(dir.join("missing.exe"));
+            let work = ActiveJob::new();
+            assert!(!app.jobs.is_running());
+            assert!(request_update_restart(Some(&app)));
+            assert!(!UPDATE_DL.lock().unwrap().restarting);
+            assert_eq!(app.ui.get_status_job(), app.tr("有任务正在进行，请稍候"));
+            drop(work);
+            assert!(request_update_restart(Some(&app)));
+            assert!(UPDATE_DL.lock().unwrap().restarting);
+            drop(pending);
+            until(|| !UPDATE_DL.lock().unwrap().restarting);
+            assert_eq!(UPDATE_DL.lock().unwrap().state, UPDATE_DL_IDLE);
+        });
+    }
+
+    #[test]
+    fn old_handoff_cannot_survive_reopen_close_or_quit() {
+        crate::search::isolated_test(|_| {
+            let tray = Handoff::Tray(UPDATE_DL.lock().unwrap().generation);
+            assert!(!tray.cancelled());
+            set_session_phase(SessionPhase::Open);
+            assert!(tray.cancelled());
+            let manual = Handoff::Manual(UPDATE_DL.lock().unwrap().generation);
+            assert!(!manual.cancelled());
+            let work = ActiveJob::new();
+            assert!(manual.cancelled());
+            let recovery = Handoff::Recovery(set_session_phase(SessionPhase::Closing(Instant::now())));
+            assert!(recovery.cancelled());
+            drop(work);
+            assert!(!recovery.cancelled());
+            assert!(manual.cancelled());
+            let next = Handoff::Tray(set_session_phase(SessionPhase::Tray));
+            assert!(tray.cancelled());
+            assert!(recovery.cancelled());
+            assert!(!next.cancelled());
+            note_quitting();
+            assert!(next.cancelled());
+        });
+    }
+
+    #[test]
+    fn unfinished_download_does_not_restart() {
+        let mut download = UpdateState::new();
+        assert!(!download.claim_restart());
+        download.state = UPDATE_DL_RUNNING;
+        download.pct = 99;
+        assert!(!download.claim_restart());
+        assert!(!download.restarting);
+    }
 }
 
 #[cfg(test)]
@@ -28504,7 +28558,6 @@ fn create_session(
         }
         app.window_pending_show = true;
         logln!("session created hidden (--background); tray + dialog hook are live");
-        SESSION_ALIVE.store(true, std::sync::atomic::Ordering::Release);
         return;
     }
 
@@ -28548,7 +28601,6 @@ fn create_session(
     }
     // 启动就采一条：哪怕只开几秒也能看到「地板」是多少。
     app.borrow_mut().log_memory_snapshot();
-    SESSION_ALIVE.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// 鼠标侧键快退/快进（由 `sys::mouse_nav` 的低级鼠标钩子调用）。
@@ -28664,6 +28716,10 @@ fn install_shell_select_sink() {
 /// 唤醒：无 UI 则重建会话（冷启动 < 50ms）；有 UI 则前置窗口并导航。
 pub fn wake_session(request: crate::daemon::WakeRequest) {
     let existing = SESSION.with(|slot| slot.borrow().clone());
+    // 在建任务队列和窗口前取消上一轮后台交接。
+    if existing.is_none() {
+        set_session_phase(SessionPhase::Open);
+    }
     logv!(
         "[wake] 会话已存在={} new_tab={} path={:?} (pid={})",
         existing.is_some(),
@@ -28777,14 +28833,11 @@ pub fn destroy_session() {
         crate::logv!("[session] destroy ignored (already destroyed)");
         return;
     };
+    set_session_phase(SessionPhase::Closing(Instant::now()));
     logln!("destroy_session running");
     // 拖拽中途关窗：自动滚动的心跳要停（节拍线程投给的就是这个窗口）。
     #[cfg(windows)]
     drag_hittest::stop_edge_clock();
-    SESSION_ALIVE.store(false, std::sync::atomic::Ordering::Release);
-    // 销毁本该在一瞬间做完。卡住时进程既没有窗口、事件循环也不再转，托盘点了
-    // 没反应，用户只能去任务管理器杀 —— 记下开始时刻，看门狗超时后自己换进程。
-    CLOSING_AT.store(now_ms().max(1), std::sync::atomic::Ordering::Release);
     // 视图记忆是防抖写盘的：退出时补一次，别把最后 500ms 内的改动丢掉。
     // 退出存档：窗口几何（逻辑像素）+ 最大化状态 + 上次标签页快照。
     // 统一在销毁出口完成，保证「窗口 X」与「托盘退出」两条路径都能落盘。
@@ -28929,19 +28982,11 @@ pub fn destroy_session() {
         store.save_to_temp();
     }
     logv!("[close] step 1/4 dirsize saved");
-    // 有任务在跑就不换进程：重启会杀掉进行中的复制 / 移动。
-    // `ROVE_FORCE_RESTART=1` 只为验证交接流程用。
-    let jobs_running = app.borrow().jobs.is_running();
+    // 也要保护上次关窗后还在后台跑的复制 / 移动。
+    let jobs_running = JobManager::any_running();
     // 「低内存模式」关掉 = 旧行为：不释放索引、不清工作集，换唤出时最快首帧。
     let low_memory_mode = app.borrow().config.low_memory_mode;
-    let restart_wanted = !QUITTING.load(std::sync::atomic::Ordering::Acquire)
-        && std::env::var_os("ROVE_FORCE_RESTART").is_some()
-        && !jobs_running;
-    logv!("[close] step 2/4 restart_wanted={} -> dropping session", restart_wanted);
-    // 会话销毁本身也可能卡死（真机：卡在 `drop(session)` 里再也不回来，
-    // 于是本进程赖着不放 IPC 和托盘图标，新进程只能转发给这个僵尸）。
-    // 交给一个后台线程盯着：真的卡住就硬终止，绝不留下第二个僵尸。
-    spawn_destroy_guard(jobs_running);
+    logv!("[close] step 2/4 jobs_running={} -> dropping session", jobs_running);
     drop(app);
     logv!("[close] step 3/4 session dropped");
     // 多列视图定列宽用的 GDI 测量资源挂在 thread_local 上，线程不结束就不会自己收：
@@ -28993,15 +29038,16 @@ pub fn destroy_session() {
             }
         }
     }
-    if restart_wanted {
-        logln!("[restart] 菜单线程已达上限，关窗后静默换进程");
-        std::thread::Builder::new()
-            .name("rove-restart".into())
-            .spawn(restart_handoff)
-            .ok();
-    }
-    CLOSING_AT.store(0, std::sync::atomic::Ordering::Release);
+    let generation = set_session_phase(SessionPhase::Tray);
     logln!("session destroyed; daemon resident");
+    // 先存档、释放窗口，再交给新版。托盘「退出」不能把程序重新拉起来。
+    if UPDATE_DL.lock().unwrap().quitting {
+        return;
+    }
+    if !request_update_restart(None) && !jobs_running && std::env::var_os("ROVE_FORCE_RESTART").is_some() {
+        // 无更新时调试交接流程用。
+        spawn_detached(move || restart_handoff(Handoff::Tray(generation)));
+    }
 }
 
 /// 把本进程的工作集还给系统（关到托盘后调用）。
@@ -29967,9 +30013,11 @@ fn batch_apply(
 
     let items: Vec<crate::ops::batch_rename::PlanItem> =
         plan.iter().map(|(_, p)| p.clone()).collect();
-    // 磁盘操作一律离开界面线程：网络盘上一次 rename 就能卡住整个窗口。
+    // 批量改名不走任务队列，关窗换版也要等这批磁盘操作做完。
+    let active = ActiveJob::new();
     spawn_detached(move || {
         let summary = crate::ops::batch_rename::execute(&items);
+        drop(active);
         let done = summary.renamed_items.clone();
         let failed = summary.failed.clone();
         let skipped = summary.skipped_existing.len();
