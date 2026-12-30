@@ -13523,14 +13523,19 @@ impl App {
         self.restore_settings_scroll();
     }
 
+    /// 只收起设置页覆盖层，并记住当前子页的滚动位置。
+    fn hide_settings_overlay(&mut self) {
+        self.remember_settings_scroll();
+        self.state.close_settings();
+        self.ui.set_settings_open(false);
+    }
+
     /// 收起设置页：回到原来的文件标签，并把当前滚动位置记进会话。
     fn close_settings_page(&mut self) {
         if !self.state.settings_open {
             return;
         }
-        self.remember_settings_scroll();
-        self.state.close_settings();
-        self.ui.set_settings_open(false);
+        self.hide_settings_overlay();
         self.sync_tabs();
         // **这里不重新列举，也不重跑搜索。**
         //
@@ -18473,9 +18478,7 @@ impl App {
         // 快速访问，必须把覆盖式设置页收起来，否则新目录被设置页盖住、看起来没反应。
         // 这里只翻状态 + 同步一次 UI，不调 close_settings_page（那会多列一遍目录）。
         if self.state.settings_open {
-            self.remember_settings_scroll();
-            self.state.close_settings();
-            self.ui.set_settings_open(false);
+            self.hide_settings_overlay();
             self.sync_tabs();
         }
         // 目标变了：上一轮排队待落的横向位置作废，否则会落到新目录上。
@@ -18536,6 +18539,14 @@ impl App {
                 logln!("!! 接管资源管理器：目标目录不可用，已忽略 {:?}", p);
                 return;
             }
+        }
+        // 有效的接管请求也是离开设置页：先只收起覆盖层，再创建新标签。
+        // 不调用完整的 close_settings_page，避免先刷新旧标签；新标签的
+        // sync_after_navigate 会统一推送目标页面状态。路径校验必须在此之前，
+        // 否则无效请求会把用户正在看的设置页意外关掉。
+        if self.state.settings_open {
+            self.hide_settings_overlay();
+            self.sync_tabs();
         }
         // 新标签继承的排序会被 align_active_pane 按目标视图（普通/此电脑/回收站）
         // 覆盖成对应视图自己的状态，这里只用当前排序占个位。
@@ -26811,6 +26822,39 @@ mod search_ui_tests {
             mpsc::channel().0, mpsc::channel().1, mpsc::channel().0, mpsc::channel().1,
             mpsc::channel().0, mpsc::channel().0, mpsc::channel().1, watch_tx, watch_rx,
         )
+    }
+
+    #[test]
+    fn shell_tab_hides_settings_only_for_valid_requests() {
+        crate::search::isolated_test(|dir| {
+            let target = dir.join("target");
+            std::fs::create_dir_all(&target).unwrap();
+
+            let mut app = headless_app();
+            app.state
+                .open_settings(crate::state::SettingsSubpage::About, true);
+            app.ui.set_settings_open(true);
+            app.ui.set_settings_scroll_about(37.0);
+
+            let missing = dir.join("missing");
+            app.open_shell_tab(Some(missing), None);
+            assert!(app.state.settings_open);
+            assert!(app.ui.get_settings_open());
+            assert_eq!(app.state.tabs.len(), 1);
+
+            app.open_shell_tab(Some(target.clone()), None);
+
+            assert!(!app.state.settings_open);
+            assert!(!app.ui.get_settings_open());
+            assert_eq!(app.state.tabs.len(), 2);
+            assert_eq!(app.state.active().active().path.as_deref(), Some(target.as_path()));
+            assert_eq!(
+                app.state
+                    .settings_scroll
+                    .get(&crate::state::SettingsSubpage::About),
+                Some(&37.0)
+            );
+        });
     }
 
     #[test]
