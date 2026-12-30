@@ -1,21 +1,18 @@
 //! 拼音检索引擎（Phase 5，核心移植自 stools `core/matcher.rs`）。
 //!
-//! - `pinyin_fields`：为文件名预计算全拼（含异读字多读音）与首字母缩写。
-//! - `matches_query` / `score`：查询对 name / 全拼 / 简拼做**连续**匹配，
+//! - `pinyin_fields`：为文件名预计算首选读音的全拼与所有候选首字母。
+//! - `Query`：查询对 name / 全拼 / 简拼做**连续**匹配，
 //!   支持全拼（wangyiyun）、简拼（wyy）、原文汉字、大小写不敏感。
 //!   **不支持「跳着凑」的模糊命中**：`ziyan` 只能命中连着的 `ziyan`，
 //!   不许从 `Customi**z**ed … **i** … **y** … **a** … **n**` 里各取一个字母凑
 //!   出来。需要放宽时由用户自己用空格分词（`m 4` 命中 `mp4`）。
-//! - 纯 ASCII 名走快速路径：三字段相同，无反向表开销。
+//! - 纯 ASCII 名只查一份小写原文，不查拼音字典。
 
-use nucleo_matcher::Matcher;
 use pinyin::ToPinyinMulti;
 
 /// 单个字符的全部拼音写法（多音字给出多个）；非汉字返回空。
 ///
-/// 与 `pinyin_fields` 的区别在于**不摊平**：正因为 `full` 会把多音字的所有读音
-/// 并排拼起来（喜 = `xi` + `chi`），拿它做连续子串匹配时 `xiqing` 会断在中间，
-/// 「喜庆」就永远搜不到。需要「按字对齐」的调用方用这个自己逐字匹配。
+/// `pinyin_fields` 的全拼只存首选读音。需要按字匹配其它读音的调用方用这个。
 pub fn char_pinyins(ch: char) -> Vec<&'static str> {
     match ch.to_pinyin_multi() {
         Some(multi) => multi.into_iter().map(|p| p.plain()).collect(),
@@ -25,180 +22,70 @@ pub fn char_pinyins(ch: char) -> Vec<&'static str> {
 
 /// 一个条目的预计算拼音字段。
 ///
-/// **不含**反向定位表（`indices`）：那张表按「每个字 10 字节」计费，中文名的
-/// 开销比字段本身还大，而它只在「屏幕上几十行要做命中高亮」时才用得上。
-/// 全盘索引上百万条、每个目录几千条都常驻，存它就是白占内存；
-/// 高亮时按名字现算（见 [`indices_for`]），代价只有微秒级。
+/// 不存反向定位表：只有屏幕上几十行的子串高亮才需要反查（见 [`original_range`]）。
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct PinyinFields {
     pub full: Box<str>,
-    /// 简拼。**空串表示「与 `full` 相同」**：纯 ASCII 名的快路径里简拼和全拼
-    /// 本来就是同一份小写名字，再各存一份等于把文件名存三遍。
+    /// 每个字的候选首字母依次拼接，只能用于预筛，匹配时每个字只能取一个。
+    /// 纯 ASCII 名只查 `full`，这里留空。
     pub abbr: Box<str>,
 }
 
-impl PinyinFields {
-    /// 简拼视图：ASCII 快路径下 `abbr` 是空的，此时简拼就是 `full`。
-    fn abbr_str(&self) -> &str {
-        if self.abbr.is_empty() {
-            &self.full
-        } else {
-            &self.abbr
-        }
+fn fold_latin(ch: char) -> char {
+    match ch {
+        'ü' | 'Ü' => 'v',
+        _ => ch.to_ascii_lowercase(),
     }
 }
 
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-#[allow(dead_code)]
-struct FieldIndicesEntry {
-    name_idx: u16,
-    abbr_start: u16,
-    #[allow(dead_code)]
-    abbr_end: u16,
-    full_start: u16,
-    full_end: u16,
-}
-
-/// 计算 name 的全拼 / 简拼；需要反向定位表时用 [`indices_for`]。
+/// 计算 name 的全拼 / 简拼。
 pub fn pinyin_fields(input: &str) -> PinyinFields {
-    walk(input, false).0
-}
-
-/// 只为高亮反查计算「简拼/全拼字符位置 → 原文第几个字」的定位表。
-///
-/// 拼接顺序与 [`walk`] 完全一致，所以这些 offset 能对上 [`pinyin_fields`]
-/// 算出来的 `full` / `abbr`。
-fn indices_for(input: &str) -> Vec<FieldIndicesEntry> {
-    walk(input, true).1
-}
-
-/// 遍历一遍名字，同时产出拼音字段与（可选的）反向定位表。
-fn walk(input: &str, collect_indices: bool) -> (PinyinFields, Vec<FieldIndicesEntry>) {
     if input.is_ascii() {
-        let lower = input.to_ascii_lowercase();
-        // 简拼留空 = 与 full 相同（见 `PinyinFields::abbr_str`）。
-        return (
-            PinyinFields {
-                full: lower.into(),
-                abbr: Box::default(),
-            },
-            Vec::new(),
-        );
+        return PinyinFields {
+            full: input.to_ascii_lowercase().into(),
+            abbr: Box::default(),
+        };
     }
 
     let mut full = String::with_capacity(input.len() + 8);
     let mut abbr = String::with_capacity(input.len());
-    let mut indices = if collect_indices {
-        Vec::with_capacity(input.len())
-    } else {
-        Vec::new()
-    };
-    let char_len = |s: &str| s.chars().count() as u16;
-
-    for (name_idx, ch) in input.chars().enumerate() {
-        let abbr_start = char_len(&abbr);
-        let full_start = char_len(&full);
-        let mut handled = false;
-
+    for ch in input.chars() {
         if let Some(multi) = ch.to_pinyin_multi() {
-            // `full` 只收**首选读音**。
-            //
-            // 以前把每个字的全部读音首尾相接（吖 = `ya` + `a`、乐 = `le` + `yue`），
-            // 于是 `吖静` 的全拼串是 `yaajingsizu` —— 用户照着读音打 `yajin`
-            // （ya + 静的前半截）就再也切不出来：连续子串被夹在中间的那个 `a`
-            // 打断了，而按字对齐那条路只认整音节（`jin` ≠ `jing`）。真机表现：
-            // 搜 `yajin` 一片空白，搜 `yajing` 却能出来，用户没法理解。
-            // 多音字的其它读音不靠这条扁平串，`pinyin_match` 会逐字按**任一读音**
-            // 对齐整音节（`yinyue` 照样命中音乐）。
-            let mut seen_abbr = std::collections::BTreeSet::new();
-            let mut pushed = false;
+            // 不能把异读插进全拼，否则「吖静」会变成 yaajing，打 yajin 就搜不到了。
+            full.push_str(multi.get(0).plain());
+            // 保持原索引格式：同一字的候选首字母按字典顺序去重。
+            let start = abbr.len();
             for py in multi {
-                if !pushed {
-                    full.push_str(py.plain());
-                    pushed = true;
-                }
                 let letter = py.first_letter();
-                if seen_abbr.insert(letter) {
-                    if let Some(initial) = letter.chars().next() {
-                        abbr.push(initial);
-                    }
+                if !abbr[start..].contains(letter) {
+                    abbr.push_str(letter);
                 }
             }
-            if pushed {
-                if collect_indices {
-                    // 一个字的多个声母在 `abbr` 里是连续的，整段都算这个字的。
-                    indices.push(FieldIndicesEntry {
-                        name_idx: name_idx as u16,
-                        abbr_start,
-                        abbr_end: char_len(&abbr),
-                        full_start,
-                        full_end: char_len(&full),
-                    });
-                }
-                handled = true;
-            }
-        }
-
-        if !handled {
-            full.push(ch.to_ascii_lowercase());
-            abbr.push(ch.to_ascii_lowercase());
-            if collect_indices {
-                indices.push(FieldIndicesEntry {
-                    name_idx: name_idx as u16,
-                    abbr_start,
-                    abbr_end: char_len(&abbr),
-                    full_start,
-                    full_end: char_len(&full),
-                });
-            }
+        } else {
+            let folded = fold_latin(ch);
+            full.push(folded);
+            abbr.push(folded);
         }
     }
 
-    indices.sort_by_key(|e| (e.abbr_start, e.full_start));
-    // `ü` → `v`：一个字符换一个字符，反向定位表的位置不受影响。
+    // `ü` → `v`：一个字符换一个字符，反查时的字符位置不受影响。
     let full = if full.contains('ü') {
         full.replace('ü', "v")
     } else {
         full
     };
-    (
-        PinyinFields {
-            full: full.into(),
-            abbr: abbr.into(),
-        },
-        indices,
-    )
+    PinyinFields {
+        full: full.into(),
+        abbr: abbr.into(),
+    }
 }
 
-/// 定位表反查：全拼/简拼里的第 `idx` 个字符来自原文的第几个字。
-fn lookup_indices(indices: &[FieldIndicesEntry], idx: usize, abbr: bool) -> Option<usize> {
-    let idx = u16::try_from(idx).ok()?;
-    let start = |e: &FieldIndicesEntry| {
-        if abbr {
-            e.abbr_start
-        } else {
-            e.full_start
-        }
-    };
-    let end = |e: &FieldIndicesEntry| {
-        if abbr {
-            e.abbr_end
-        } else {
-            e.full_end
-        }
-    };
-    let pos = indices.partition_point(|e| start(e) <= idx);
-    let entry = pos.checked_sub(1).and_then(|p| indices.get(p))?;
-    (start(entry) <= idx && idx < end(entry)).then(|| entry.name_idx as usize)
-}
-
-/// 查询是否匹配一个条目（name / 全拼 / 简拼任一命中即可）。
 /// 查询归一化：转小写，并把 `ü` 换成 `v`。
 ///
 /// 拼音库给的是带两点的 `lü`，而中文用户几乎一律打 `lv`（`lüxing` 要打特殊
 /// 字符）——不归一化就等于「旅行」搜不到。索引侧同样把 `ü` 存成 `v`（见
-/// [`walk`]），两边一致才能命中。
-pub fn normalize_query(q: &str) -> String {
+/// [`pinyin_fields`]），两边一致才能命中。
+fn normalize_query(q: &str) -> String {
     let lower = q.to_lowercase();
     if lower.contains('ü') {
         lower.replace('ü', "v")
@@ -207,34 +94,48 @@ pub fn normalize_query(q: &str) -> String {
     }
 }
 
-/// 打分档位（越大越靠前）。数值与 pulse 的 `RankName` 同构：
-/// 整串相等 > 前缀 > 词首 > 任意子串 > 整音节拼音 > 简拼。
+/// 旧索引的简拼仍可能保留 ü / Ü，全拼也可能保留 Ü。只在查 v 时按需兼容。
+fn folded_field<'a>(field: &'a str, q: &str) -> std::borrow::Cow<'a, str> {
+    if q.contains('v') && field.contains(['ü', 'Ü']) {
+        field.replace(['ü', 'Ü'], "v").into()
+    } else {
+        field.into()
+    }
+}
+
+/// 打分档位（越大越靠前）：整串相等 > 前缀 > 词首 > 首选读音整音节
+/// > 任意子串 > 异读全拼 > 简拼 > 异读简拼。
 ///
 /// 以前三个字段一律交给 nucleo 做**模糊**匹配：它允许顺着字符顺序跳着找，
 /// 于是 `bengugu` 能命中「桥本雅(`ben`)…菇(`gu`)菇(`gu`)」这种跨字拼起来的
 /// 长串 —— 满屏噪音，而真正同名的文件夹反而沉在后面甚至挤不进来。
 /// 现在全是**连续**命中分档，跳着凑的路径整个删掉了（见模块头的说明）。
-pub const SCORE_EXACT: u16 = 900;
+const SCORE_EXACT: u16 = 900;
 pub const SCORE_PREFIX: u16 = 700;
-pub const SCORE_WORD: u16 = 550;
-pub const SCORE_CONTAINS: u16 = 420;
-pub const SCORE_ABBR_EXACT: u16 = 340;
-pub const SCORE_ABBR_PREFIX: u16 = 320;
-pub const SCORE_ABBR_CONTAINS: u16 = 300;
+const SCORE_WORD: u16 = 550;
+const SCORE_CONTAINS: u16 = 420;
 /// 拼音**整音节**命中档：查询正好是整个字的读音拼起来的（`ziyan` = 紫+颜）。
 ///
 /// 它必须高于「扁平拼音串里凑巧切到一段」（`子压你` 的 `ziyan|i`、`子様` 的
 /// `ziyan|g`，都是 `SCORE_CONTAINS` 420）：字面一样长的一段拼音，跨整字的
 /// 那个才是用户想找的。但整音节仍然低于原文命中（`SCORE_WORD` 550 以上）——
 /// 打 `bengugu` 时真正叫 `bengugu` 的条目要压过拼音拼出来的一切。
-const SCORE_PINYIN_EXACT: u16 = 620;
-const SCORE_PINYIN_PREFIX: u16 = 600;
 const SCORE_PINYIN_CONTAINS: u16 = 500;
+// 仅靠异读拼出的整名（例如「姐姐」两个字都读 xu），加上文件夹和短名的
+// 最高 64 分也不能压过 420 分的原文/首选全拼子串。简拼也留出同样的间距。
+const SCORE_ALT_EXACT: u16 = 355;
+const SCORE_ALT_PREFIX: u16 = 350;
+const SCORE_ALT_CONTAINS: u16 = 345;
+const SCORE_ABBR_EXACT: u16 = 340;
+const SCORE_ABBR_PREFIX: u16 = 320;
+const SCORE_ABBR_CONTAINS: u16 = 300;
+const ALT_ABBR_PENALTY: u16 = 110;
+
 /// 名字长短与「是不是文件夹」的加成（与 pulse 一致：文件夹 +40、短名优先）。
 ///
 /// 同分时文件夹排前是用户在资源管理器 / pulse 里习惯的次序；短名优先让
 /// 「Terminal」压过「Terminal_Server_Setup_v2.3.log」。
-pub fn rank_bonus(is_dir: bool, name_chars: usize) -> u16 {
+fn rank_bonus(is_dir: bool, name_chars: usize) -> u16 {
     let short = 24usize.saturating_sub(name_chars) as u16;
     (if is_dir { 40 } else { 0 }) + short
 }
@@ -283,54 +184,97 @@ fn substring_tier(hay: &str, q: &str) -> u16 {
     }
 }
 
-/// 简拼字段的档位：简拼是「首字母串」，没有词首/词中可言，整档压低。
-fn abbr_tier(abbr: &str, q: &str) -> u16 {
-    let Some(pos) = abbr.find(q) else {
-        return 0;
-    };
-    if pos == 0 {
-        if abbr.len() == q.len() {
-            SCORE_ABBR_EXACT
-        } else {
-            SCORE_ABBR_PREFIX
-        }
-    } else {
-        SCORE_ABBR_CONTAINS
-    }
-}
-
 /// 拼音里的一段匹配落在名字的第几个字到第几个字（闭开）。
 struct PinyinHit {
     start: usize,
     end: usize,
 }
 
+impl PinyinHit {
+    fn tier(&self, name: &str, exact: u16, prefix: u16, contains: u16) -> u16 {
+        if self.start != 0 {
+            contains
+        } else if self.end == name.chars().count() {
+            exact
+        } else {
+            prefix
+        }
+    }
+}
+
+/// 索引把多音字的候选首字母相邻存放（姐姐 → jxzjxz）。用它排除不可能的
+/// 查询，但不能直接找子串：那样 `jx` 能命中一个「姐」，`jj` 反而搜不到「姐姐」。
+fn abbr_match(name: &str, abbr: &str, q: &str) -> Option<(u16, PinyinHit)> {
+    let abbr = folded_field(abbr, q);
+    let mut letters = abbr.bytes();
+    if !q.bytes().all(|c| letters.any(|l| l == c)) {
+        return None;
+    }
+
+    let len = q.chars().count();
+    let total = name.chars().count();
+    if len > total {
+        return None;
+    }
+    let score = |hit: &PinyinHit| {
+        hit.tier(name, SCORE_ABBR_EXACT, SCORE_ABBR_PREFIX, SCORE_ABBR_CONTAINS)
+    };
+    // 每个字恰好一个首字母时，缓存本身就是对齐的，不必再查字典。
+    if abbr.chars().count() == total {
+        let byte = abbr.find(q)?;
+        let start = abbr[..byte].chars().count();
+        let hit = PinyinHit { start, end: start + len };
+        return Some((score(&hit), hit));
+    }
+
+    let mut fallback = None;
+    for (start, (byte, _)) in name.char_indices().take(total - len + 1).enumerate() {
+        let mut chars = name[byte..].chars();
+        let mut alternate = false;
+        let matched = q.chars().all(|want| {
+            let Some(ch) = chars.next() else { return false };
+            let Some(readings) = ch.to_pinyin_multi() else {
+                return fold_latin(ch) == want;
+            };
+            let initial = readings.into_iter().position(|py| py.first_letter().starts_with(want));
+            let Some(index) = initial else {
+                return false;
+            };
+            alternate |= index != 0;
+            true
+        });
+        if matched {
+            let hit = PinyinHit { start, end: start + len };
+            let tier = score(&hit);
+            if !alternate {
+                return Some((tier, hit));
+            }
+            // 别让开头的异读盖住后面的首选读音，高亮也应跟着最佳命中走。
+            fallback.get_or_insert((tier - ALT_ABBR_PENALTY, hit));
+        }
+    }
+    fallback
+}
+
 /// 逐字推进拼音匹配的「当前吃到查询的第几个字符」位图宽度上限。
 /// 查询更长时直接放弃拼音这条路（那种长度基本只有字面命中才有意义）。
 const PINYIN_MAX_QUERY: usize = 48;
 
-/// 一个字符在拼音意义上的全部「读法」：汉字给它所有的读音，
-/// 其它字符给「它自己」（小写、`ü`→`v`）。汉字额外给一次它本字，
-/// 这样中英混排的查询（`音乐abc`）也能在这条路上走通。
-fn for_each_reading(ch: char, f: &mut impl FnMut(&str)) {
+/// 逐字全拼只处理 ASCII 查询。非汉字贡献它自己（小写、`ü`→`v`）。
+fn for_each_reading(ch: char, primary_only: bool, f: &mut impl FnMut(&str)) {
     if let Some(multi) = ch.to_pinyin_multi() {
         for py in multi {
             f(py.plain());
+            if primary_only {
+                break;
+            }
         }
-        let mut buf = [0u8; 4];
-        f(ch.encode_utf8(&mut buf));
         return;
     }
-    let folded = match ch {
-        'A'..='Z' => ch.to_ascii_lowercase(),
-        'ü' | 'Ü' => 'v',
-        _ => ch,
-    };
     let mut buf = [0u8; 4];
-    f(folded.encode_utf8(&mut buf));
+    f(fold_latin(ch).encode_utf8(&mut buf));
 }
 
-/// 查询从 `q[j..]` 起是否正好是读法 `r`；是则返回吃掉后的位置。
 /// 一串字母出现过的字母集合（bit n = 第 n 个字母，小写后按 32 取模）。
 fn letter_bits(s: &str) -> u32 {
     let mut m = 0u32;
@@ -342,10 +286,14 @@ fn letter_bits(s: &str) -> u32 {
     m
 }
 
-fn eat(q: &[char], j: usize, r: &str) -> Option<usize> {
+/// 查询从 `q[j..]` 起是否正好是读法 `r`；是则返回吃掉后的位置。
+fn eat(q: &[u8], j: usize, r: &str) -> Option<usize> {
+    if r.is_ascii() {
+        return q[j..].starts_with(r.as_bytes()).then_some(j + r.len());
+    }
     let mut k = j;
     for rc in r.chars() {
-        if q.get(k) != Some(&rc) {
+        if char::from(*q.get(k)?) != fold_latin(rc) {
             return None;
         }
         k += 1;
@@ -353,141 +301,73 @@ fn eat(q: &[char], j: usize, r: &str) -> Option<usize> {
     Some(k)
 }
 
-/// 按字对齐的全拼子串匹配（多音字按「任一读音」算）。
-///
-/// 为什么不能只看 `fields.full` 做连续子串：`full` 是每个字所有读音首尾
-/// 相接的一长串（乐 = `le` + `yue`），`yinyue`（音乐）会被中间那个 `le`
-/// 打断而永远搜不到。这里逐字推进：每个汉字可以贡献它的任一读音，
-/// 命中的是一段**连续的字**（长度不固定）。
-fn pinyin_match(name: &str, query: &str, full: &str) -> Option<PinyinHit> {
-    if query.is_empty() || !query.is_ascii() {
-        // 非 ASCII（汉字）查询只能命中原文，走不到拼音这条路。
-        return None;
-    }
-    let n = query.chars().count();
+/// 连续整音节匹配。首选全拼已命中时只验证它是否对齐，不能借别处的异读提分。
+fn pinyin_match(name: &str, query: &str, full: &str, primary_only: bool) -> Option<PinyinHit> {
+    debug_assert!(!query.is_empty() && query.is_ascii() && !full.is_empty());
+    let n = query.len();
     if n > PINYIN_MAX_QUERY {
         return None;
     }
-    // 空字段 = 调用方还没算拼音（`PinyinFields::default()`，例如拼音缓存还没
-    // 到手）。此时只能走纯文本匹配，**绝不能在这里现算**：本函数每次重建都要
-    // 对每个条目跑一遍，现算等于把后台缓存的意义整个抹掉（大目录逐键卡死）。
-    // 以前这条约束是靠「空 `full` 让一票否决必挂」偶然成立的，现在写明白。
-    if full.is_empty() {
-        return None;
-    }
-    // 便宜的一票否决：查询里的字母必须在这条名字的拼音里出现过。
-    // 绝大多数不相关条目在这里就被挡掉，逐字推进（和它的查询数组）根本不用建。
-    let mut want = 0u32;
-    for b in query.bytes() {
-        if b.is_ascii_alphanumeric() {
-            want |= 1u32 << ((b as u32) & 31);
-        }
-    }
-    // 字母表必须把**所有读音**都算上：`full` 只留首选读音（见 `walk`），
-    // 拿它一票否决会把 `乐`→`yue` 这类非首选读音直接挡死。
-    let mut have = letter_bits(full);
-    if !name.is_ascii() {
+    // 首选全拼已命中时无需预筛；否则必须把异读也算上，不能挡掉「乐」的 yue。
+    if !primary_only {
+        let want = letter_bits(query);
+        let mut have = letter_bits(full);
         for ch in name.chars() {
-            if ch.is_ascii() {
-                // 单字符的位图直接算，别为每个字母分配一个 `String`
-                // （深搜里每条名字都要走这里）。
-                let b = ch.to_ascii_lowercase() as u32;
-                if (b as u8).is_ascii_alphanumeric() {
-                    have |= 1u32 << (b & 31);
-                }
-            } else {
-                for_each_reading(ch, &mut |r| have |= letter_bits(r));
-            }
             if want & !have == 0 {
                 break;
             }
+            if let Some(readings) = ch.to_pinyin_multi() {
+                for py in readings.into_iter().skip(1) {
+                    have |= letter_bits(py.plain());
+                    if py.plain().contains('ü') {
+                        have |= letter_bits("v");
+                    }
+                }
+            }
+        }
+        if want & !have != 0 {
+            return None;
         }
     }
-    if want & !have != 0 {
-        return None;
-    }
-    let q: Vec<char> = query.chars().collect();
-    let q = &q[..];
 
-    let full_bit: u64 = 1 << n;
-    // 任意起点：bit0 永远置位（= 还没开始，随时可以从当前字起新的一段）。
-    let mut any_reach: u64 = 1;
-    let mut any_start = [0u16; PINYIN_MAX_QUERY + 1];
-    // 前缀：只允许从名字的第一个字开始。
-    let mut prefix_reach: u64 = 1;
-    let name_chars = name.chars().count();
-    let mut hit: Option<(usize, usize, u64)> = None; // (start, end, 命中的位)
-
+    // bit j 表示已吃掉 j 个字母。相同进度只保留最早的起点，因此不会丢掉前缀，
+    // 也不必再用第二套位图把前缀的所有读音重走一遍。bit 0 允许在当前字重新起步。
+    let mut reach = 1u64;
+    let mut starts = [0u16; PINYIN_MAX_QUERY + 1];
+    let mut hit = None;
     for (i, ch) in name.chars().enumerate() {
-        let mut next_any: u64 = 1;
-        let mut next_start = [0u16; PINYIN_MAX_QUERY + 1];
+        let mut next = 1u64;
+        let mut next_start = [u16::MAX; PINYIN_MAX_QUERY + 1];
         next_start[0] = (i + 1) as u16;
-        for_each_reading(ch, &mut |r| {
-            let mut bits = any_reach;
+        let mut prefix_pending = false;
+        for_each_reading(ch, primary_only, &mut |r| {
+            let mut bits = reach;
             while bits != 0 {
                 let j = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                if let Some(k) = eat(q, j, r) {
-                    if k <= PINYIN_MAX_QUERY {
-                        next_any |= 1 << k;
-                        next_start[k] = if j == 0 { i as u16 } else { any_start[j] };
+                if let Some(k) = eat(query.as_bytes(), j, r) {
+                    next_start[k] = next_start[k].min(starts[j]);
+                    if k < n {
+                        next |= 1 << k;
+                        prefix_pending |= starts[j] == 0;
                     }
                 }
             }
         });
-        any_reach = next_any;
-        any_start = next_start;
-
-        let mut next_prefix: u64 = 0;
-        if prefix_reach != 0 {
-            for_each_reading(ch, &mut |r| {
-                let mut bits = prefix_reach;
-                while bits != 0 {
-                    let j = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    if let Some(k) = eat(q, j, r) {
-                        if k <= PINYIN_MAX_QUERY {
-                            next_prefix |= 1 << k;
-                        }
-                    }
-                }
-            });
+        reach = next;
+        starts = next_start;
+        if starts[n] != u16::MAX && (hit.is_none() || starts[n] == 0) {
+            hit = Some(PinyinHit { start: starts[n] as usize, end: i + 1 });
         }
-        prefix_reach = next_prefix;
-
-        if hit.is_none() && any_reach & full_bit != 0 {
-            hit = Some((any_start[n] as usize, i + 1, full_bit));
+        // 一个异读已吃完时，另一条从首字出发的路径仍可能正好匹配整名。
+        if hit.is_some() && !prefix_pending {
+            break;
         }
-        if prefix_reach & full_bit != 0 {
-            // 从第一个字一路吃满：就是前缀命中，优先返回它。
-            return Some(PinyinHit {
-                start: 0,
-                end: i + 1,
-            });
-        }
-        let _ = name_chars;
     }
-    hit.map(|(start, end, _)| PinyinHit { start, end })
+    hit
 }
 
-/// 拼音命中分档：整串吃完 > 从第一个字开始 > 中间某段。
-fn pinyin_tier(name: &str, q: &str, full: &str) -> u16 {
-    let Some(hit) = pinyin_match(name, q, full) else {
-        return 0;
-    };
-    let total = name.chars().count();
-    if hit.start == 0 {
-        if hit.end >= total {
-            SCORE_PINYIN_EXACT
-        } else {
-            SCORE_PINYIN_PREFIX
-        }
-    } else {
-        SCORE_PINYIN_CONTAINS
-    }
-}
-
-/// 查询里带非 ASCII（汉字）时只能命中原文：拼音字段里没有汉字。
+/// 非 ASCII 关键词或拼音缓存尚未就绪时直接查原名。
 fn literal_tier(name: &str, q: &str) -> u16 {
     // 深搜每一条名字都要过这里。绝大多数名字里既没有大写字母也没有 `ü`，
     // 那种情况 `to_lowercase()` 只是白分配一份字符串（整盘五十万条 = 五十万次
@@ -496,258 +376,160 @@ fn literal_tier(name: &str, q: &str) -> u16 {
     if !needs_fold {
         return substring_tier(name, q);
     }
-    let lower = name.to_lowercase();
-    if lower.contains('ü') {
-        let folded = lower.replace('ü', "v");
-        substring_tier(&folded, q)
-    } else {
-        substring_tier(&lower, q)
-    }
+    substring_tier(&normalize_query(name), q)
 }
 
-pub fn matches_query(
-    name: &str,
-    fields: &PinyinFields,
-    query_lower: &str,
-    _matcher: &mut Matcher,
-    _bufs: &mut (Vec<char>, Vec<char>, Vec<char>),
-) -> bool {
-    score_parts(name, fields.abbr_str(), &fields.full, query_lower, _matcher, _bufs).is_some()
+/// 一次输入只做一次分词、大小写和 ü/v 归一化，不为每条索引记录分配查询串。
+pub struct Query {
+    words: Vec<String>,
 }
 
-/// 打分（越大越好）：用于结果排序。None = 不匹配。
-///
-/// 生产代码请走 `score_ranked`（带文件夹/短名加权）；这个不带加权的版本只有
-/// 测试在用，用来单独验证档位本身。
-#[cfg(test)]
-pub fn score(
-    name: &str,
-    fields: &PinyinFields,
-    query_lower: &str,
-    _matcher: &mut Matcher,
-    _bufs: &mut (Vec<char>, Vec<char>, Vec<char>),
-) -> Option<u16> {
-    score_parts(name, fields.abbr_str(), &fields.full, query_lower, _matcher, _bufs)
-}
+impl Query {
+    pub fn new(text: &str) -> Self {
+        Self { words: text.split_whitespace().map(normalize_query).collect() }
+    }
 
-/// 同上，但拼音字段是**借用**的切片。
-///
-/// 全局索引现在是映射在磁盘文件上的：名字和拼音都在映射区里，拿不到
-/// `PinyinFields`（那是 `Box<str>` 所有权类型）。为此多开一个纯借用版本，
-/// 避免为了打一次分就把每条记录的名字和拼音复制一遍。
-///
-/// 顺序：原文/全拼/简拼的连续子串分档（带空格时按词分别判定，见
-/// [`multi_word_tier`]）。ASCII 查询在 `full`
-/// 里就能命中（ASCII 名的 `full` 就是小写后的原文，中文名的 `full` 里含
-/// 原有的拉丁片段），所以快路径不需要为每个条目再小写化一次原文。
-pub fn score_parts(
-    name: &str,
-    abbr: &str,
-    full: &str,
-    query_lower: &str,
-    _matcher: &mut Matcher,
-    _bufs: &mut (Vec<char>, Vec<char>, Vec<char>),
-) -> Option<u16> {
-    let q = normalize_query(query_lower);
-    if q.is_empty() {
-        return None;
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
     }
-    // 带空格的查询按「每个词都得连续出现」处理（AND）。用户自己加空格是唯一
-    // 放宽匹配的方式：打 `m 4` 能命中 `mp4`，因为 `m` 和 `4` 各自连续出现；
-    // 而打 `ziyan` 不会命中那些只是「字符顺序对得上、位置全散着」的名字。
-    let mut words = q.split_whitespace();
-    let first = words.next()?;
-    if words.next().is_some() {
-        return multi_word_tier(name, abbr, full, &q);
-    }
-    let tier = word_tier(name, abbr, full, first);
-    (tier > 0).then_some(tier)
-}
 
-/// 单个词的档位（0 = 不匹配）。**只认连续命中**，拼音是唯一允许「跨字」的地方
-/// （整音节按字对齐，见 [`pinyin_tier`]）。
-fn word_tier(name: &str, abbr: &str, full: &str, q: &str) -> u16 {
-    // 1) 字面：ASCII 查询在 `full` 里就能命中（ASCII 名的 `full` 就是小写后的
-    //    原文，中文名的 `full` 里含原有的拉丁片段），这样不必为每个条目再
-    //    小写化一次原文。前缀及以上的档位就是它，不再往下比。
-    let literal = if q.is_ascii() {
-        substring_tier(full, q)
-    } else {
-        literal_tier(name, q)
-    };
-    if literal >= SCORE_PINYIN_EXACT {
-        return literal;
+    /// 深搜只对可能用到拼音的查询建字段。混合查询要逐词判断（例如「合集 yy」）。
+    fn needs_pinyin(&self) -> bool {
+        self.words.iter().any(|word| word.is_ascii() || word.bytes().any(|b| b.is_ascii_alphabetic()))
     }
-    // 2) 逐字拼音（整音节，多音字按任一读音）。**必须排在「扁平串子串」之前
-    //    判**：`ziyan` 在「紫颜」里是两个字整段拼出来的，在「子压你」「子様」
-    //    里只是切在半个音节上的一截，前者该排在前面。
-    //
-    //    纯 ASCII 名字不走这条路：那里的「音节」就是单个字母，对齐不对齐没
-    //    意义，而字面档已经分出前缀/词首/子串了。
-    let pinyin_score = if name.is_ascii() {
-        0
-    } else {
-        pinyin_tier(name, q, full)
-    };
-    if pinyin_score > literal {
-        return pinyin_score;
-    }
-    if literal > 0 {
-        return literal;
-    }
-    // 3) 简拼（首字母串）。
-    abbr_tier(abbr, q)
-}
 
-/// 多词查询：每个词都必须连续命中，取**最弱**的那一档做整体分
-/// （有一个词只是勉强命中，整条就不该排前面）。
-fn multi_word_tier(name: &str, abbr: &str, full: &str, q: &str) -> Option<u16> {
-    let mut worst = u16::MAX;
-    let mut count = 0usize;
-    for word in q.split_whitespace() {
-        let tier = word_tier(name, abbr, full, word);
-        if tier == 0 {
-            return None;
+    /// 所有词都得连续命中，取最弱一档。直接借用映射区里的名字和拼音。
+    fn score_parts(&self, name: &str, abbr: &str, full: &str) -> Option<u16> {
+        let mut worst = u16::MAX;
+        for word in &self.words {
+            let (tier, _) = word_match(name, abbr, full, word)?;
+            worst = worst.min(tier);
         }
-        worst = worst.min(tier);
-        count += 1;
+        (!self.is_empty()).then_some(worst)
     }
-    (count > 0).then_some(worst)
-}
 
-/// 打分 + 排序加权（文件夹 +40、名字短优先）。
-///
-/// **搜索结果只该走这个入口**：主窗口列表、吸附窗、全局索引共用一套加权。
-/// 以前每个调用点自己 `score(...) + rank_bonus(...)`，漏掉一处就会出现「同一
-/// 批结果里短名字反而排在长名字后面」这种说不清的次序。
-pub fn score_parts_ranked(
-    name: &str,
-    abbr: &str,
-    full: &str,
-    query_lower: &str,
-    matcher: &mut Matcher,
-    bufs: &mut (Vec<char>, Vec<char>, Vec<char>),
-    is_dir: bool,
-) -> Option<u16> {
-    score_parts(name, abbr, full, query_lower, matcher, bufs)
-        .map(|s| s + rank_bonus(is_dir, name.chars().count()))
-}
-
-/// 同上，拼音字段是带所有权的那份（界面侧 / 吸附窗用）。
-pub fn score_ranked(
-    name: &str,
-    fields: &PinyinFields,
-    query_lower: &str,
-    matcher: &mut Matcher,
-    bufs: &mut (Vec<char>, Vec<char>, Vec<char>),
-    is_dir: bool,
-) -> Option<u16> {
-    score_parts_ranked(
-        name,
-        fields.abbr_str(),
-        &fields.full,
-        query_lower,
-        matcher,
-        bufs,
-        is_dir,
-    )
-}
-
-/// 在原文里找查询（大小写 / `ü` 折叠后按字节找），返回 (起始 char, char 数)。
-fn find_in_name(name: &str, q: &str) -> Option<(usize, usize)> {
-    let lower = name.to_lowercase();
-    let hay = if lower.contains('ü') {
-        lower.replace('ü', "v")
-    } else {
-        lower
-    };
-    let byte = hay.find(q)?;
-    Some((hay[..byte].chars().count(), q.chars().count()))
-}
-
-/// 命中高亮:返回 name 中需要高亮的 char 索引区间(闭开,升序不重叠)。
-///
-/// 先按原文子串定位（打分用的就是这条路），再试简拼 / 全拼的子串，
-/// 都不中就不高亮 —— 与打分顺序一致，否则会出现「排在前面却不高亮」。
-pub fn highlight_ranges(
-    name: &str,
-    fields: &PinyinFields,
-    query_lower: &str,
-    _matcher: &mut Matcher,
-    _bufs: &mut (Vec<char>, Vec<char>, Vec<char>),
-) -> Vec<(usize, usize)> {
-    let query_owned = normalize_query(query_lower);
-    let total = name.chars().count();
-    if query_owned.is_empty() || total == 0 {
-        return Vec::new();
+    pub fn score(&self, name: &str, fields: &PinyinFields) -> Option<u16> {
+        self.score_parts(name, &fields.abbr, &fields.full)
     }
-    // 多词查询：每个词单独定位，高亮取并集（与打分的「每词都要连续命中」对齐）。
-    if query_owned.split_whitespace().count() > 1 {
-        let mut indices: Vec<usize> = Vec::new();
-        for word in query_owned.split_whitespace() {
-            for (start, end) in token_ranges(name, fields, word, total) {
-                indices.extend(start..end);
+
+    fn score_parts_ranked(&self, name: &str, abbr: &str, full: &str, is_dir: bool) -> Option<u16> {
+        self.score_parts(name, abbr, full).map(|s| s + rank_bonus(is_dir, name.chars().count()))
+    }
+
+    /// 主窗口、跳转和全局索引共用文件夹和短名加权。
+    pub fn score_ranked(&self, name: &str, fields: &PinyinFields, is_dir: bool) -> Option<u16> {
+        self.score_parts_ranked(name, &fields.abbr, &fields.full, is_dir)
+    }
+
+    fn highlight_ranges(&self, name: &str, fields: &PinyinFields) -> Vec<(usize, usize)> {
+        let mut ranges = Vec::with_capacity(self.words.len());
+        for word in &self.words {
+            let Some((_, source)) = word_match(name, &fields.abbr, &fields.full, word) else {
+                // 多词查询是 AND，未命中的条目（例如缓存未到时的兜底行）不部分高亮。
+                return Vec::new();
+            };
+            let range = match source {
+                MatchAt::Chars(hit) => Some((hit.start, hit.end)),
+                MatchAt::Name => original_range(name, &normalize_query(name), word, |ch| {
+                    ch.to_lowercase().count()
+                }),
+                MatchAt::Full => original_range(name, &folded_field(&fields.full, word), word, |ch| {
+                    ch.to_pinyin_multi().map_or(1, |m| m.get(0).plain().chars().count())
+                }),
+            };
+            if let Some(range) = range {
+                ranges.push(range);
             }
         }
-        return merge_ranges(indices, total);
+        // 直接合并相邻或重叠区间，不再拆成逐字下标后重新拼回去。
+        ranges.sort_unstable();
+        ranges.dedup_by(|next, prev| {
+            if next.0 <= prev.1 {
+                prev.1 = prev.1.max(next.1);
+                true
+            } else {
+                false
+            }
+        });
+        ranges
     }
-    token_ranges(name, fields, &query_owned, total)
+
+    pub fn highlight_parts(&self, name: &str, fields: &PinyinFields) -> Vec<(String, bool)> {
+        split_highlight(name, &self.highlight_ranges(name, fields))
+    }
 }
 
-/// 单个词的命中区间（连续命中优先，拼音图省事按整音节推进）。
-fn token_ranges(
-    name: &str,
-    fields: &PinyinFields,
-    query_owned: &str,
-    total: usize,
-) -> Vec<(usize, usize)> {
+enum MatchAt {
+    Name,
+    Full,
+    Chars(PinyinHit),
+}
 
-    // 1) 原文命中（大小写不敏感）。
-    if let Some((start, len)) = find_in_name(name, query_owned) {
-        return merge_ranges((start..start + len).collect(), total);
+/// 打分与高亮共用同一次选路。按字命中时一并返回原文区间；原文和扁平全拼
+/// 的反查只在渲染时做，避免遍历全盘索引时为每一条建立定位表。
+fn word_match(name: &str, abbr: &str, full: &str, q: &str) -> Option<(u16, MatchAt)> {
+    // 空字段表示后台缓存还没到，不能在界面线程现算，也不能拿空串查英文名。
+    if full.is_empty() || !q.is_ascii() {
+        let tier = literal_tier(name, q);
+        if tier > 0 {
+            return Some((tier, MatchAt::Name));
+        }
+        if full.is_empty() {
+            return None;
+        }
+        return abbr_match(name, abbr, q).map(|(tier, hit)| (tier, MatchAt::Chars(hit)));
     }
-    // 2) 全拼里的子串。**这一条必须排在逐字推进之前**：打分的第一个非零档
-    //    就是「`full` 里有这段」，而 `full` 是所有读音首尾相接的扁平串，
-    //    命中可以停在某个字的中间（`leiyin` 命中「雷颖 leiying」的前 6 个字母）。
-    //    以前这里没有这一条，于是会出现「分数排第一、名字却一个字都不高亮」。
-    for (field, is_abbr) in [(fields.abbr_str(), true), (&*fields.full, false)] {
-        let Some(byte) = field.find(query_owned) else {
-            continue;
+    // full 包含首选读音和原有的拉丁片段。前缀、词首已经比整音节子串分高。
+    if name.is_ascii() {
+        let flat = substring_tier(full, q);
+        return (flat > 0).then_some((flat, MatchAt::Full));
+    }
+    let full = folded_field(full, q);
+    let flat = substring_tier(&full, q);
+    if flat >= SCORE_PINYIN_CONTAINS {
+        return Some((flat, MatchAt::Full));
+    }
+    if let Some(hit) = pinyin_match(name, q, &full, flat != 0) {
+        let tier = if flat != 0 {
+            SCORE_PINYIN_CONTAINS
+        } else {
+            // 首选全拼里没有这段，逐字匹配一定借用了异读（如音乐 → yinyue）。
+            hit.tier(name, SCORE_ALT_EXACT, SCORE_ALT_PREFIX, SCORE_ALT_CONTAINS)
         };
-        // `find` 给的是**字节**偏移，而定位表是按**字符**位置建的。名字里只要有
-        // 多字节的非汉字符号（`“”···《》，`）两者就不相等，映射会整体后移，
-        // 高亮的字跟着错位（实测 `ziyan-` 在「…“她们3个…”@紫颜-小仙紫…」里
-        // 高亮到了 `紫颜-小`）。先换成字符偏移。
-        let pos = field[..byte].chars().count();
-        let table = indices_for(name);
-        let len = query_owned.chars().count();
-        let mapped: Vec<usize> = (pos..pos + len)
-            .filter_map(|i| lookup_indices(&table, i, is_abbr))
-            .collect();
-        if !mapped.is_empty() {
-            return merge_ranges(mapped, total);
-        }
+        return Some((tier, MatchAt::Chars(hit)));
     }
-    // 3) 逐字推进的拼音（多音字：`yinyue` 要能跨过「乐」的另一个读音）。
-    if let Some(hit) = pinyin_match(name, query_owned, &fields.full) {
-        return merge_ranges((hit.start..hit.end).collect(), total);
+    if flat > 0 {
+        return Some((flat, MatchAt::Full));
     }
-    Vec::new()
+    abbr_match(name, abbr, q).map(|(tier, hit)| (tier, MatchAt::Chars(hit)))
 }
 
-/// 把命中的 char 索引集合整理成升序不重叠的闭开区间(相邻合并)。
-fn merge_ranges(mut indices: Vec<usize>, total: usize) -> Vec<(usize, usize)> {
-    indices.retain(|&i| i < total);
-    indices.sort_unstable();
-    indices.dedup();
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    for i in indices {
-        match ranges.last_mut() {
-            Some((_, end)) if *end == i => *end = i + 1,
-            _ => ranges.push((i, i + 1)),
+/// 将全拼或小写原文中的连续命中映射到原名。一个原字符可能展开为整个音节，
+/// 也可能在小写化时展开（İ → i + 组合点）。只走到命中结尾，无需建整张定位表。
+fn original_range(
+    name: &str,
+    field: &str,
+    word: &str,
+    width: impl Fn(char) -> usize,
+) -> Option<(usize, usize)> {
+    let byte = field.find(word)?;
+    if name.is_ascii() {
+        return Some((byte, byte + word.len()));
+    }
+    let start = field[..byte].chars().count();
+    let end = start + word.chars().count();
+    let mut offset = 0;
+    let mut first = None;
+    for (i, ch) in name.chars().enumerate() {
+        offset += width(ch);
+        if offset > start {
+            first.get_or_insert(i);
+        }
+        if offset >= end {
+            return Some((first?, i + 1));
         }
     }
-    ranges
+    None
 }
 
 /// 按高亮区间把 name 切成 (文本, 是否高亮) 片段;无命中时返回单段原文。
@@ -774,18 +556,6 @@ pub fn split_highlight(name: &str, ranges: &[(usize, usize)]) -> Vec<(String, bo
         parts.push((cur, cur_hl));
     }
     parts
-}
-
-/// 一步到位:计算命中片段。结果用于 UI 的名称高亮渲染。
-pub fn highlight_parts(
-    name: &str,
-    fields: &PinyinFields,
-    query_lower: &str,
-    matcher: &mut Matcher,
-    bufs: &mut (Vec<char>, Vec<char>, Vec<char>),
-) -> Vec<(String, bool)> {
-    let ranges = highlight_ranges(name, fields, query_lower, matcher, bufs);
-    split_highlight(name, &ranges)
 }
 
 /// 索引、跳转历史和 Slint 平台都是进程单例。只重跑当前用例，在子进程里换
@@ -820,18 +590,10 @@ pub(crate) fn isolated_test(run: impl FnOnce(&std::path::Path)) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nucleo_matcher::Config;
-
-    fn m() -> Matcher {
-        Matcher::new(Config::DEFAULT)
-    }
 
     fn matched(name: &str, query: &str) -> bool {
-        let f = pinyin_fields(name);
-        let mut bufs = (Vec::new(), Vec::new(), Vec::new());
-        matches_query(name, &f, query, &mut m(), &mut bufs)
+        Query::new(query).score(name, &pinyin_fields(name)).is_some()
     }
-
 
     #[test]
     fn pinyin_fields_are_computed() {
@@ -854,12 +616,8 @@ mod tests {
         // 一票否决的字母表也必须覆盖非首选读音：`乐` 的首选是 le。
         assert!(matched("乐", "yue"));
         assert!(matched("音乐", "yinyue"));
-        // 半截音节仍然只是「子串档」，压不过整音节对齐。
-        let f = pinyin_fields("吖静sizu");
-        let mut m = Matcher::new(nucleo_matcher::Config::DEFAULT);
-        let mut b = (Vec::new(), Vec::new(), Vec::new());
-        let half = score("吖静sizu", &f, "yajin", &mut m, &mut b).unwrap();
-        let whole = score("吖静sizu", &f, "yajing", &mut m, &mut b).unwrap();
+        let half = score_tiers_cmp("吖静sizu", "yajin");
+        let whole = score_tiers_cmp("吖静sizu", "yajing");
         assert_eq!(half, whole, "现在两条都是前缀档（以前一整条根本搜不到）");
     }
 
@@ -867,10 +625,8 @@ mod tests {
     fn ascii_fast_path() {
         let f = pinyin_fields("Firefox");
         assert_eq!(&*f.full, "firefox");
-        // 简拼留空表示「与 full 相同」，不再重复存一份小写名。
         assert!(f.abbr.is_empty());
-        assert_eq!(f.abbr_str(), "firefox");
-        assert!(indices_for("Firefox").is_empty());
+        assert_eq!(Query::new("Firefox").score("Firefox", &f), Some(SCORE_EXACT));
     }
 
     #[test]
@@ -932,30 +688,23 @@ mod tests {
         let p = parts("video.mp4", "m 4");
         let hl: String = p.iter().filter(|(_, h)| *h).map(|(t, _)| t.as_str()).collect();
         assert_eq!(hl, "m4");
+        assert_eq!(parts("abcdef", "ef cd bc ab"), [("abcdef".into(), true)]);
+        assert_eq!(parts("abcdef", "ab xyz"), [("abcdef".into(), false)]);
     }
 
     /// 多词命中取最弱的一档：有一个词只是勉强命中，整体就不该排前面。
     #[test]
     fn multi_word_takes_the_weakest_tier() {
-        let f = pinyin_fields("abc-xyz.mp4");
-        let bufs = &mut (Vec::new(), Vec::new(), Vec::new());
-        let prefix = score("abc-xyz.mp4", &f, "abc xyz", &mut m(), bufs).unwrap();
-        assert!(prefix > SCORE_ABBR_EXACT, "两个词都是词首/前缀：{prefix}");
+        assert_eq!(score_tiers_cmp("abc-xyz.mp4", "abc xyz"), SCORE_WORD);
     }
 
     #[test]
     fn score_ranks_prefix_higher() {
-        let a = pinyin_fields("abcdef");
-        let bufs = &mut (Vec::new(), Vec::new(), Vec::new());
-        let s1 = score("abcdef", &a, "abc", &mut m(), bufs);
-        let s2 = score("abcdef", &a, "def", &mut m(), bufs);
-        assert!(s1.unwrap() > s2.unwrap());
+        assert!(score_tiers_cmp("abcdef", "abc") > score_tiers_cmp("abcdef", "def"));
     }
 
     fn parts(name: &str, query: &str) -> Vec<(String, bool)> {
-        let f = pinyin_fields(name);
-        let bufs = &mut (Vec::new(), Vec::new(), Vec::new());
-        highlight_parts(name, &f, query, &mut m(), bufs)
+        Query::new(query).highlight_parts(name, &pinyin_fields(name))
     }
 
     #[test]
@@ -1034,12 +783,7 @@ mod tests {
 
     #[test]
     fn score_tiers_are_ordered() {
-        let bufs = &mut (Vec::new(), Vec::new(), Vec::new());
-        let mut m = m();
-        let mut sc = |name: &str, q: &str| {
-            let f = pinyin_fields(name);
-            score(name, &f, q, &mut m, bufs).unwrap()
-        };
+        let sc = score_tiers_cmp;
         let exact = sc("bengugu", "bengugu");
         // 前缀命中后面紧跟分隔符（完整音节）多 30 分。
         let prefix = sc("bengugu-4k.mp4", "bengugu");
@@ -1061,19 +805,118 @@ mod tests {
         assert!(py_contains > half, "整音节必须压过半个音节");
     }
 
-    /// 多音字：`full` 里读音是首尾相接的（乐 = le + yue），
-    /// 连续子串匹配会被打断，逐字推进才不会。
+    /// `full` 里只有 le，音乐的 yue 要靠逐字匹配。
     #[test]
     fn pinyin_spans_heteronyms() {
         assert!(matched("网易云音乐", "yinyue"));
         assert!(!matched("网易云音乐", "yinyuejishu"));
-        assert_eq!(score_tiers_cmp("网易云音乐", "yinyue") > 0, true);
+        assert_eq!(score_tiers_cmp("网易云音乐", "yinyue"), SCORE_ALT_CONTAINS);
     }
 
     fn score_tiers_cmp(name: &str, q: &str) -> u16 {
-        let f = pinyin_fields(name);
-        let bufs = &mut (Vec::new(), Vec::new(), Vec::new());
-        score(name, &f, q, &mut m(), bufs).unwrap_or(0)
+        Query::new(q).score(name, &pinyin_fields(name)).unwrap()
+    }
+
+    #[test]
+    fn primary_spelling_outranks_alternate_readings_even_with_dir_bonus() {
+        for (query, primary, alternate) in [
+            ("xuxu", "春风徐徐吹过湖面.mp4", "姐姐"),
+            ("xuxu", "archiveXUXU2026.txt", "姐姐"),
+            ("chichi", "天气预报迟迟没更新.txt", "喜喜"),
+            ("titi", "试题题库.pdf", "弟弟"),
+            ("xujie", "合影里的徐姐.jpg", "姐姐"),
+            ("xu", "会议记录里有徐老师.txt", "姐"),
+            ("xx", "春风徐徐吹过湖面.mp4", "姐姐"),
+            ("xuxu mp4", "春风徐徐吹过湖面.mp4", "姐姐.mp4"),
+        ] {
+            let q = Query::new(query);
+            let ranked = |name, dir| q.score_ranked(name, &pinyin_fields(name), dir).unwrap();
+            let good = ranked(primary, false);
+            let weak = ranked(alternate, true);
+            assert!(good > weak, "{query}: {primary} ({good}) 应排在 {alternate} ({weak}) 前面");
+        }
+    }
+
+    #[test]
+    fn alternate_readings_are_still_searchable_and_highlighted() {
+        for (query, name) in [
+            ("yinyue", "音乐"),
+            ("chongqing", "重庆"),
+            ("yinhang", "银行"),
+            ("lvyouyinyue", "旅游音乐"),
+        ] {
+            assert!(matched(name, query));
+            assert_eq!(parts(name, query), [(name.to_owned(), true)]);
+        }
+    }
+
+    #[test]
+    fn longer_alternate_alignment_can_complete_the_name() {
+        // 和有 he / hu / huo 等读法。不能刚匹配到 huo 就错过 hu + o。
+        assert_eq!(score_tiers_cmp("和O", "huo"), SCORE_ALT_EXACT);
+        assert_eq!(parts("和O", "huo"), [("和O".into(), true)]);
+    }
+
+    #[test]
+    fn umlaut_in_literal_text_also_folds_in_initials() {
+        for (name, query) in [("Ü姐姐", "vjj"), ("ü徐徐", "Üxx")] {
+            assert!(matched(name, query));
+            assert_eq!(parts(name, query), [(name.to_owned(), true)]);
+        }
+        let old = PinyinFields { full: "Üjiejie".into(), abbr: "Üjxzjxz".into() };
+        for word in ["vjj", "vjieji"] {
+            let q = Query::new(word);
+            assert!(q.score("Ü姐姐", &old).is_some());
+            assert_eq!(q.highlight_ranges("Ü姐姐", &old), [(0, 3)]);
+        }
+    }
+
+    #[test]
+    fn aligned_match_respects_query_limit_without_losing_flat_matches() {
+        let name = "乐".repeat(PINYIN_MAX_QUERY / 3);
+        let word = "yue".repeat(PINYIN_MAX_QUERY / 3);
+        assert_eq!(score_tiers_cmp(&name, &word), SCORE_ALT_EXACT);
+        assert_eq!(parts(&name, &word), [(name.clone(), true)]);
+        assert!(!matched(&format!("{name}a"), &format!("{word}a")));
+        assert!(matched(&"乐".repeat(25), &"le".repeat(25)));
+    }
+
+    #[test]
+    fn primary_spelling_wins_within_one_name() {
+        let name = "姐姐和徐徐";
+        assert_eq!(score_tiers_cmp(name, "xuxu"), SCORE_PINYIN_CONTAINS);
+        assert_eq!(parts(name, "xuxu"), [("姐姐和".into(), false), ("徐徐".into(), true)]);
+        assert_eq!(parts("姐姐", "jiejie"), [("姐姐".into(), true)]);
+    }
+
+    #[test]
+    fn highlight_follows_the_scored_prefix_even_with_a_literal_suffix() {
+        let name = "徐徐-XuXu";
+        assert_eq!(score_tiers_cmp(name, "xuxu"), SCORE_PREFIX + SCORE_BOUNDARY);
+        assert_eq!(parts(name, "xuxu"), [("徐徐".into(), true), ("-XuXu".into(), false)]);
+    }
+
+    #[test]
+    fn literal_highlight_uses_original_positions_after_case_expansion() {
+        assert_eq!(parts("İ徐徐.txt", "徐徐"), [
+            ("İ".into(), false), ("徐徐".into(), true), (".txt".into(), false),
+        ]);
+    }
+
+    #[test]
+    fn initials_consume_one_letter_per_character() {
+        // 现有索引把每个字的全部首字母并排存下：姐 → jxz，乐 → ly。
+        assert_eq!(pinyin_fields("姐姐").abbr.as_ref(), "jxzjxz");
+        for (name, q) in [("姐", "jx"), ("姐姐", "jxz"), ("乐", "ly"), ("音乐", "yly")] {
+            assert!(!matched(name, q), "{name} 不应命中 {q}");
+            assert_eq!(parts(name, q), [(name.to_owned(), false)]);
+        }
+        for (name, q) in [("姐姐", "jj"), ("网易云音乐", "wyyyy"), ("重庆", "cq"), ("银行", "yh")] {
+            assert!(matched(name, q), "{name} 应能搜到 {q}");
+            assert_eq!(parts(name, q), [(name.to_owned(), true)]);
+        }
+        assert_eq!(parts("姐姐和徐徐", "xx"), [("姐姐和".into(), false), ("徐徐".into(), true)]);
+        assert_eq!(parts("《姐姐》", " JJ "), [("《".into(), false), ("姐姐".into(), true), ("》".into(), false)]);
     }
 
     /// 打分走了「全拼扁平串的子串」这条路时，高亮也必须能标出来。
@@ -1132,12 +975,11 @@ mod tests {
             "どう？ 王子様はどっちが好み？ ✨#NIKKE#NIKKE夏2026 [YL3BozmHAgw].webm",
             "踊りを楽しみましょう、王子様。 🙂✨#NIKKE#NIKKE夏2026 [IdDWj_z9ny0].webm",
         ];
-        let mut m = m();
+        let query = Query::new("ziyan");
         let mut scored: Vec<(u16, &str)> = Vec::new();
         for name in ziyan_rows.iter().chain(half_rows.iter()) {
             let f = pinyin_fields(name);
-            let bufs = &mut (Vec::new(), Vec::new(), Vec::new());
-            let s = score_ranked(name, &f, "ziyan", &mut m, bufs, false).unwrap_or(0);
+            let s = query.score_ranked(name, &f, false).unwrap_or(0);
             scored.push((s, name));
         }
         let min_ziyan = ziyan_rows
@@ -1203,8 +1045,7 @@ mod tests {
 
     /// 不变量：**能命中就必须能高亮**。
     ///
-    /// 打分和高亮是两条独立实现，一旦某条打分路径在高亮里没有对应分支，
-    /// 用户看到的就是「排第一却没有一个字是亮的」。
+    /// 打分和高亮共用命中来源，反查也应覆盖每种命中方式。
     #[test]
     fn every_hit_path_has_highlight() {
         let names = [
@@ -1227,16 +1068,14 @@ mod tests {
             // 多音字后面的半截音节（真机 bug：yajin 搜不到 吖静sizu）。
             "yajin", "yajing", "ajing",
         ];
-        let mut m = m();
-        let bufs = &mut (Vec::new(), Vec::new(), Vec::new());
         for name in names {
             let f = pinyin_fields(name);
             for q in queries {
-                let Some(score) = score(name, &f, q, &mut m, bufs) else {
+                let query = Query::new(q);
+                let Some(score) = query.score(name, &f) else {
                     continue;
                 };
-                let ranges =
-                    highlight_ranges(name, &f, q, &mut m, &mut (Vec::new(), Vec::new(), Vec::new()));
+                let ranges = query.highlight_ranges(name, &f);
                 assert!(
                     !ranges.is_empty(),
                     "{name:?} 命中 {q:?}（分数 {score}）却没有高亮区间"
@@ -1248,12 +1087,10 @@ mod tests {
     #[test]
     fn dir_name_beats_file_on_tie() {
         // 同分时文件夹赢：靠的是 rank_bonus，而不是比较名字。
-        let q = "bengugu";
-        let bufs = &mut (Vec::new(), Vec::new(), Vec::new());
+        let q = Query::new("bengugu");
         let f = pinyin_fields("bengugu");
-        let base = score("bengugu", &f, q, &mut m(), bufs).unwrap();
-        let dir = base + rank_bonus(true, 7);
-        let file = base + rank_bonus(false, 7);
+        let dir = q.score_ranked("bengugu", &f, true).unwrap();
+        let file = q.score_ranked("bengugu", &f, false).unwrap();
         assert!(dir > file);
     }
 

@@ -738,7 +738,7 @@ impl PaneState {
         self.display_rev += 1;
         // 剥离盘符限定词（如 c:），避免冒号误杀文件名里的无关字符
         let (_, clean_query) = crate::search::parse_drive_prefix(&self.filter);
-        let query = clean_query.trim().to_lowercase();
+        let query = crate::search::Query::new(clean_query);
         if query.is_empty() {
             self.display = (0..self.entries.len())
                 .filter(|&i| self.matches_type_filter(&self.entries[i]))
@@ -747,28 +747,16 @@ impl PaneState {
         }
         // 拼音缓存由后台线程算（大目录里同步算要十几到几十毫秒，会在输入
         // 第一个字符时明显卡一下）。还没算好就先用纯文本匹配兜底 ——
-        // `matches_query` 对空的拼音字段会退化成只匹配文件名；算好后
+        // 空的拼音字段会退化成只匹配文件名；算好后
         // App 那边会再调一次本函数，拼音命中与高亮随之补上。
         let no_pinyin = crate::search::PinyinFields::default();
-        let mut matcher = nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT);
-        let mut bufs = (Vec::new(), Vec::new(), Vec::new());
         let mut scored: Vec<(usize, u16)> = Vec::new();
         for (i, e) in self.entries.iter().enumerate() {
+            if !self.matches_type_filter(e) {
+                continue;
+            }
             let fields = self.pinyin_cache.get(i).unwrap_or(&no_pinyin);
-            if self.matches_type_filter(e)
-                && crate::search::matches_query(&e.name, fields, &query, &mut matcher, &mut bufs)
-            {
-                // 加分（文件夹 +40、短名优先）跟着分数一起排：同分时文件夹在前，
-                // 这也是资源管理器 / pulse 的次序。
-                let s = crate::search::score_ranked(
-                    &e.name,
-                    fields,
-                    &query,
-                    &mut matcher,
-                    &mut bufs,
-                    e.is_dir,
-                )
-                .unwrap_or(0);
+            if let Some(s) = query.score_ranked(&e.name, fields, e.is_dir) {
                 scored.push((i, s));
             }
         }
@@ -782,9 +770,7 @@ impl PaneState {
             let s = self
                 .deep_pinyin
                 .get(j)
-                .and_then(|f| {
-                    crate::search::score_ranked(&e.name, f, &query, &mut matcher, &mut bufs, e.is_dir)
-                })
+                .and_then(|f| query.score_ranked(&e.name, f, e.is_dir))
                 .unwrap_or(0);
             scored.push((local_len + j, s));
         }
@@ -815,7 +801,7 @@ impl PaneState {
     /// `rebuild_display`，由 App 在用户停手或扫描结束时调用。
     pub fn extend_display_streaming(&mut self) {
         let (_, clean_query) = crate::search::parse_drive_prefix(&self.filter);
-        let query = clean_query.trim().to_lowercase();
+        let query = crate::search::Query::new(clean_query);
         if query.is_empty() {
             self.rebuild_display();
             return;
@@ -825,9 +811,6 @@ impl PaneState {
         // 拼音缓存没算好时只做「纯文本」判定会漏掉拼音命中，进而把已经显示的
         // 条目踢掉（闪一下空列表再回来）—— 那种情况保留原样，等缓存到了再说。
         let pinyin_ready = self.pinyin_cache.len() == local_len;
-        let no_pinyin = crate::search::PinyinFields::default();
-        let mut matcher = nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT);
-        let mut bufs = (Vec::new(), Vec::new(), Vec::new());
         let mut keep: Vec<usize> = Vec::with_capacity(self.display.len());
         let mut present = vec![false; total];
         for &idx in &self.display {
@@ -844,13 +827,7 @@ impl PaneState {
                 match self.entries.get(idx) {
                     Some(e) => {
                         self.matches_type_filter(e)
-                            && crate::search::matches_query(
-                                &e.name,
-                                self.pinyin_cache.get(idx).unwrap_or(&no_pinyin),
-                                &query,
-                                &mut matcher,
-                                &mut bufs,
-                            )
+                            && query.score(&e.name, &self.pinyin_cache[idx]).is_some()
                     }
                     None => false,
                 }
@@ -868,13 +845,7 @@ impl PaneState {
                 }
                 let e = &self.entries[i];
                 if self.matches_type_filter(e)
-                    && crate::search::matches_query(
-                        &e.name,
-                        self.pinyin_cache.get(i).unwrap_or(&no_pinyin),
-                        &query,
-                        &mut matcher,
-                        &mut bufs,
-                    )
+                    && query.score(&e.name, &self.pinyin_cache[i]).is_some()
                 {
                     present[i] = true;
                     keep.push(i);
@@ -1645,6 +1616,9 @@ mod tests {
             crate::fs::dir::test_entry("测试文件.txt", false, 0),
             crate::fs::dir::test_entry("readme.txt", false, 0),
         ];
+        p.filter = "ReadMe".into();
+        p.rebuild_display();
+        assert_eq!(p.display, vec![1], "拼音未就绪时仍应按文件名过滤");
         p.filter = "ceshi".into();
         // 缓存还没算好：纯文本匹配不到中文名的拼音，此时不能清空列表
         // （会让界面闪「此文件夹为空」），而是先显示全部条目。

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nucleo_matcher::Matcher;
+use super::Query;
 
 /// 一条跳转命中结果。
 pub struct JumpHit {
@@ -137,7 +137,7 @@ fn path_key(p: &Path) -> String {
 /// 双轨检索。
 pub fn search(query: &str, current_dir: Option<&Path>) -> Vec<JumpHit> {
     let (drive_filter, clean_query) = crate::search::parse_drive_prefix(query);
-    let query_lower = clean_query.to_lowercase();
+    let keywords = Query::new(clean_query);
 
     // 构建历史记录的时间索引，用于快速判断某个命中项是否为历史记录
     let mut history_map: HashMap<String, u64> = HashMap::new();
@@ -149,7 +149,7 @@ pub fn search(query: &str, current_dir: Option<&Path>) -> Vec<JumpHit> {
     }
 
     // 无盘符且查询词为空：返回最新的 5 个历史记录
-    if drive_filter.is_none() && query_lower.is_empty() {
+    if drive_filter.is_none() && keywords.is_empty() {
         let store = history_store().lock().unwrap();
         let mut items = store.clone();
         items.sort_by(|a, b| b.last_time.cmp(&a.last_time));
@@ -184,8 +184,14 @@ pub fn search(query: &str, current_dir: Option<&Path>) -> Vec<JumpHit> {
 
     let mut hits = Vec::new();
     let mut seen = HashSet::new();
-    let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
-    let mut bufs = (Vec::new(), Vec::new(), Vec::new());
+    // 只输入盘符时，历史和当前子目录都按盘符筛选，与全盘索引一致。
+    let score_dir = |name: &str, fields: &super::PinyinFields| {
+        if keywords.is_empty() {
+            Some(100)
+        } else {
+            keywords.score_ranked(name, fields, true)
+        }
+    };
 
     // 轨道 0：历史记录
     {
@@ -200,34 +206,9 @@ pub fn search(query: &str, current_dir: Option<&Path>) -> Vec<JumpHit> {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| item.path.to_string_lossy().into_owned());
             let fields = crate::search::pinyin_fields(&name);
-            let score_opt = if query_lower.is_empty() {
-                Some(100u16)
-            } else {
-                // 吸附窗只搜文件夹，但仍走带加权的统一入口：同一目录下的长短
-                // 名字要按「名字短优先」排，和主窗口一致。
-                crate::search::score_ranked(
-                    &name,
-                    &fields,
-                    &query_lower,
-                    &mut matcher,
-                    &mut bufs,
-                    true,
-                )
-            };
-
-            if let Some(score) = score_opt {
+            if let Some(score) = score_dir(&name, &fields) {
                 if seen.insert(path_key(&item.path)) {
-                    let parts = if query_lower.is_empty() {
-                        vec![(name.clone(), false)]
-                    } else {
-                        crate::search::highlight_parts(
-                            &name,
-                            &fields,
-                            &query_lower,
-                            &mut matcher,
-                            &mut bufs,
-                        )
-                    };
+                    let parts = keywords.highlight_parts(&name, &fields);
                     let is_local = current_dir.map_or(false, |dir| item.path.parent() == Some(dir));
                     hits.push(JumpHit {
                         name,
@@ -254,25 +235,12 @@ pub fn search(query: &str, current_dir: Option<&Path>) -> Vec<JumpHit> {
                     let name = entry.file_name().to_string_lossy().into_owned();
                     let path = entry.path();
                     let fields = crate::search::pinyin_fields(&name);
-                    if let Some(score) = crate::search::score_ranked(
-                        &name,
-                        &fields,
-                        &query_lower,
-                        &mut matcher,
-                        &mut bufs,
-                        true,
-                    ) {
+                    if let Some(score) = score_dir(&name, &fields) {
                         let key = path_key(&path);
                         if !seen.insert(key.clone()) {
                             continue;
                         }
-                        let parts = crate::search::highlight_parts(
-                            &name,
-                            &fields,
-                            &query_lower,
-                            &mut matcher,
-                            &mut bufs,
-                        );
+                        let parts = keywords.highlight_parts(&name, &fields);
                         let is_history = history_map.contains_key(&key);
                         let last_time = *history_map.get(&key).unwrap_or(&0);
                         hits.push(JumpHit {
@@ -304,29 +272,18 @@ pub fn search(query: &str, current_dir: Option<&Path>) -> Vec<JumpHit> {
                 res.hits.iter().filter(|h| h.is_dir).count()
             );
             for entry in res.hits {
-                if entry.is_dir {
-                    let crate::search::index::Hit { path, name, fields, score, .. } = entry;
-                    let key = path_key(&path);
-                    if !seen.contains(&key) {
-                        let parts = crate::search::highlight_parts(
-                            &name,
-                            &fields,
-                            &query_lower,
-                            &mut matcher,
-                            &mut bufs,
-                        );
-                        let is_history = history_map.contains_key(&key);
-                        let last_time = *history_map.get(&key).unwrap_or(&0);
-                        hits.push(JumpHit {
-                            name: name.clone(),
-                            path,
-                            score,
-                            name_parts: parts,
-                            is_local: false,
-                            is_history,
-                            last_time,
-                        });
-                    }
+                let crate::search::index::Hit { path, name, fields, score, .. } = entry;
+                let key = path_key(&path);
+                if seen.insert(key.clone()) {
+                    hits.push(JumpHit {
+                        name_parts: keywords.highlight_parts(&name, &fields),
+                        name,
+                        path,
+                        score,
+                        is_local: false,
+                        is_history: history_map.contains_key(&key),
+                        last_time: *history_map.get(&key).unwrap_or(&0),
+                    });
                 }
             }
         }
@@ -345,6 +302,20 @@ pub fn search(query: &str, current_dir: Option<&Path>) -> Vec<JumpHit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_only_query_keeps_local_folders_without_an_index() {
+        crate::search::isolated_test(|root| {
+            let dir = root.join("徐徐");
+            std::fs::create_dir(&dir).unwrap();
+            let drive = root.to_str().unwrap().chars().next().unwrap();
+            let hits = search(&format!("{drive}:"), Some(root));
+            assert!(hits.iter().any(|h| h.is_local && h.path == dir));
+            let hits = search(&format!("{drive}: XX"), Some(root));
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].name_parts, [("徐徐".into(), true)]);
+        });
+    }
 
     /// 失效路径既不留在历史里，也不会被 `prune_missing` 漏掉。
     #[test]

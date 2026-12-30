@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use super::pinyin_fields;
+use super::{pinyin_fields, Query};
 use crate::fs::entry::is_dir_entry;
 
 /// 内存里的一条索引记录（**测试与兜底**用；正常构建直接流式写盘，不经过它）。
@@ -76,10 +76,18 @@ impl View {
     /// 一条记录的 (父下标, 名字或完整路径)。
     fn parts(&self, i: u32) -> (u32, &str) {
         let r = self.rec(i);
-        (
-            u32::from_le_bytes([r[0], r[1], r[2], r[3]]),
-            self.slot(u32::from_le_bytes([r[4], r[5], r[6], r[7]])),
-        )
+        (u32_at(r, 0), self.slot(u32_at(r, 4)))
+    }
+
+    /// 根层和孤儿记录存的是完整路径，但拼音字段只对应末段。
+    /// 逐字匹配、短名加分和展示必须使用同一个名字，不能把父目录也搜进来。
+    fn name(&self, record: &[u8]) -> &str {
+        let text = self.slot(u32_at(record, 4));
+        if u32_at(record, 0) == REC_ROOT {
+            text.rsplit(['\\', '/']).find(|p| !p.is_empty()).unwrap_or(text)
+        } else {
+            text
+        }
     }
 
     /// 按父指针拼出完整路径。只对进入结果集的条目调用（≤ `limit` 条）。
@@ -247,9 +255,9 @@ impl GlobalIndex {
                 f(Row {
                     view: vi as u32,
                     id: i,
-                    name: v.slot(u32::from_le_bytes([r[4], r[5], r[6], r[7]])),
-                    full: v.slot(u32::from_le_bytes([r[8], r[9], r[10], r[11]])),
-                    abbr: v.slot(u32::from_le_bytes([r[12], r[13], r[14], r[15]])),
+                    name: v.name(r),
+                    full: v.slot(u32_at(r, 8)),
+                    abbr: v.slot(u32_at(r, 12)),
                     is_dir: u16::from_le_bytes([r[16], r[17]]) & 1 != 0,
                     vol: r[18],
                 });
@@ -261,7 +269,7 @@ impl GlobalIndex {
                 id: i as u32,
                 name: &e.name,
                 full: &e.fields.full,
-                abbr: if e.fields.abbr.is_empty() { &e.fields.full } else { &e.fields.abbr },
+                abbr: &e.fields.abbr,
                 is_dir: e.is_dir,
                 vol: drive_letter_of(&e.path),
             });
@@ -275,8 +283,7 @@ impl GlobalIndex {
                 id: i as u32,
                 name: &e.name,
                 full: &e.fields.full,
-                // 空简拼表示「与全拼相同」（纯 ASCII 名的快路径）。
-                abbr: if e.fields.abbr.is_empty() { &e.fields.full } else { &e.fields.abbr },
+                abbr: &e.fields.abbr,
                 is_dir: e.is_dir,
                 vol: drive_letter_of(&e.path),
             });
@@ -297,18 +304,11 @@ impl GlobalIndex {
             };
         }
         if let Some(v) = self.views.get(view as usize).map(|d| &d.view) {
-            let (parent, text) = v.parts(id);
             let r = v.rec(id);
-            // 盘符根 / 孤儿条目的名字槽装的是完整路径，展示时只取末段。
-            let name = if parent == REC_ROOT {
-                text.rsplit('\\').find(|p| !p.is_empty()).unwrap_or(text).to_string()
-            } else {
-                text.to_string()
-            };
             return (
-                name,
-                v.slot(u32::from_le_bytes([r[8], r[9], r[10], r[11]])).to_string(),
-                v.slot(u32::from_le_bytes([r[12], r[13], r[14], r[15]])).to_string(),
+                v.name(r).to_string(),
+                v.slot(u32_at(r, 8)).to_string(),
+                v.slot(u32_at(r, 12)).to_string(),
                 u16::from_le_bytes([r[16], r[17]]) & 1 != 0,
             );
         }
@@ -359,15 +359,13 @@ impl GlobalIndex {
 
     fn search_filtered(&self, query: &str, limit: usize, dirs_only: bool) -> SearchHits {
         let (drive_filter, clean_query) = crate::search::parse_drive_prefix(query);
-        let query_lower = clean_query.to_lowercase();
+        let query = Query::new(clean_query);
 
-        if drive_filter.is_none() && query_lower.is_empty() {
+        if drive_filter.is_none() && query.is_empty() {
             return SearchHits { hits: Vec::new(), total: 0 };
         }
 
         let want_drive = drive_filter.map(|c| c.to_ascii_uppercase() as u8);
-        let mut matcher = nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT);
-        let mut bufs = (Vec::new(), Vec::new(), Vec::new());
         let mut scored: Vec<(u32, u32, u16)> = Vec::new();
         self.for_each_row(|row| {
             // 0. 只要文件夹时先筛掉文件：过滤必须在收集阶段完成（见上文）。
@@ -380,18 +378,10 @@ impl GlobalIndex {
                     return;
                 }
             }
-            let hit = if query_lower.is_empty() {
+            let hit = if query.is_empty() {
                 Some(100u16)
             } else {
-                crate::search::score_parts_ranked(
-                    row.name,
-                    row.abbr,
-                    row.full,
-                    &query_lower,
-                    &mut matcher,
-                    &mut bufs,
-                    row.is_dir,
-                )
+                query.score_parts_ranked(row.name, row.abbr, row.full, row.is_dir)
             };
             if let Some(score) = hit {
                 scored.push((row.view, row.id, score));
@@ -2280,7 +2270,7 @@ const DEEP_MAX_DEPTH: usize = 16;
 /// 也只要扫过同一条路径上的几层就能碰到，不会被同一层里的大目录挡在后面。
 /// 顺序本身不影响排序 —— 结果按得分重排，精确同名的那条一出现就跳到第一行。
 pub struct DeepScan {
-    query: String,
+    query: Query,
     /// 名字本身命中查询的目录：**优先深入**。用户要找的东西常常就在同名/近名
     /// 文件夹里，先进这些目录就能早点把高分结果放出来，而不是等整盘扫完
     /// （真机：整盘搜 `ziyan` 头一条要等 10 秒、扫过 6.4 万项）。
@@ -2296,8 +2286,6 @@ pub struct DeepScan {
     emitted: usize,
     /// 其中「低档命中」的条数：只有这部分受 `DEEP_MAX_RESULTS` 约束。
     weak: usize,
-    matcher: nucleo_matcher::Matcher,
-    bufs: (Vec<char>, Vec<char>, Vec<char>),
     /// 目录名剪枝规则（与全局建库同一份名单，用户改了设置这里立刻跟着变）。
     names: DirNames,
 }
@@ -2305,19 +2293,20 @@ pub struct DeepScan {
 impl DeepScan {
     /// `root` 的直接子项不返回（它们就在当前视图里，由本地过滤负责），
     /// 只把 root 的子目录排进队列。
-    pub fn new(root: &Path, query_lower: &str) -> Self {
+    pub fn new(root: &Path, text: &str) -> Self {
+        let query = Query::new(text);
         let names = DirNames::from_config();
         let mut hot = std::collections::VecDeque::new();
         let mut cold = std::collections::VecDeque::new();
-        let mut matcher = nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT);
-        let mut bufs = (Vec::new(), Vec::new(), Vec::new());
+        let needs_pinyin = query.needs_pinyin();
         if let Ok(entries) = std::fs::read_dir(root) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if !entry.file_type().is_ok_and(|ft| ft.is_dir()) || names.matches(&name) {
                     continue;
                 }
-                let bucket = if dir_name_matches(&name, query_lower, &mut matcher, &mut bufs) {
+                let fields = if needs_pinyin { pinyin_fields(&name) } else { Default::default() };
+                let bucket = if query.score(&name, &fields).is_some() {
                     &mut hot
                 } else {
                     &mut cold
@@ -2326,15 +2315,13 @@ impl DeepScan {
             }
         }
         Self {
-            query: query_lower.to_string(),
+            query,
             hot,
             cold,
             cur: None,
             scanned: 0,
             emitted: 0,
             weak: 0,
-            matcher,
-            bufs,
             names,
         }
     }
@@ -2372,6 +2359,7 @@ impl DeepScan {
         let started = std::time::Instant::now();
         let mut out: Vec<DeepItem> = Vec::new();
         let mut scanned_here = 0usize;
+        let needs_pinyin = self.query.needs_pinyin();
         // 本批里「低档命中」的条数。
         let mut weak_here = 0usize;
         loop {
@@ -2411,39 +2399,19 @@ impl DeepScan {
                 let depth = *depth;
                 self.scanned += 1;
                 scanned_here += 1;
-                // 中文/日文查询只走字面匹配，拼音串一点用不上：这里就别为每个
-                // 条目（含子目录）现算一遍拼音了。整盘遍历时这是最贵的一步。
-                let fields = if self.query.is_ascii() {
-                    crate::search::pinyin_fields(&name)
-                } else {
-                    crate::search::PinyinFields::default()
-                };
+                // 纯汉字查询不建拼音。目录优先级和结果配额共用这一次打分。
+                let fields = if needs_pinyin { pinyin_fields(&name) } else { Default::default() };
+                let score = self.query.score_ranked(&name, &fields, is_dir_entry(ft));
                 // 只进入真实目录，不能沿目录链接循环搜索。
                 if ft.is_dir() && depth < DEEP_MAX_DEPTH && !self.names.matches(&name) {
                     // 目录名本身就命中查询（`紫颜` 之于 `ziyan`）→ 丢进热队列，
                     // 下一个就进它；否则照旧深度优先（插队头，先把子树走完）。
-                    let hot = crate::search::matches_query(
-                        &name,
-                        &fields,
-                        &self.query,
-                        &mut self.matcher,
-                        &mut self.bufs,
-                    );
-                    let bucket = if hot { &mut self.hot } else { &mut self.cold };
+                    let bucket = if score.is_some() { &mut self.hot } else { &mut self.cold };
                     bucket.push_front((path.clone(), depth + 1));
                 }
                 // 打分（而不是只问「匹配吗」）：要区分高档命中（整串相等 / 名字
                 // 以查询开头）和只是沾边的低档命中，两者的配额不同。
-                let Some(score) = crate::search::score_ranked(
-                    &name,
-                    &fields,
-                    &self.query,
-                    &mut self.matcher,
-                    &mut self.bufs,
-                    is_dir_entry(ft),
-                ) else {
-                    continue;
-                };
+                let Some(score) = score else { continue };
                 let strong = score >= crate::search::SCORE_PREFIX;
                 if !strong && self.weak + weak_here >= DEEP_MAX_RESULTS {
                     // 低档配额用完：连这一批也不用再扫了（否则还要白翻两万个
@@ -2480,17 +2448,6 @@ impl DeepScan {
     }
 }
 
-/// 目录名本身是不是命中查询（命中就往热队列放，优先深入）。
-fn dir_name_matches(
-    name: &str,
-    query_lower: &str,
-    matcher: &mut nucleo_matcher::Matcher,
-    bufs: &mut (Vec<char>, Vec<char>, Vec<char>),
-) -> bool {
-    let fields = crate::search::pinyin_fields(name);
-    crate::search::matches_query(name, &fields, query_lower, matcher, bufs)
-}
-
 #[cfg(test)]
 mod stream_tests {
     use super::*;
@@ -2525,6 +2482,29 @@ mod stream_tests {
         assert!(!view.parts(3).1.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mapped_pinyin_matches_only_the_displayed_name() {
+        crate::search::isolated_test(|dir| {
+            let target = dir.join("index.D.bin");
+            let mut b = super::super::index_builder::Builder::create_at(target.clone()).unwrap();
+            b.push(REC_ROOT, r"D:\姐姐\相册", &pinyin_fields("相册"), true, b'D');
+            b.push(REC_ROOT, r"D:\备份\徐徐", &pinyin_fields("徐徐"), true, b'D');
+            b.push(REC_ROOT, "D:/姐姐/照片", &pinyin_fields("照片"), true, b'D');
+            b.finish().unwrap();
+
+            let mut idx = GlobalIndex::default();
+            idx.views.push(DriveView { vol: b'D', view: open_view(&target).unwrap() });
+            for q in ["xuxu", "xx", "徐徐"] {
+                let hits = idx.search(q, 10);
+                assert_eq!(hits.total, 1, "{q} 只应匹配末段");
+                assert_eq!(hits.hits[0].name, "徐徐");
+                assert_eq!(hits.hits[0].path, Path::new(r"D:\备份\徐徐"));
+            }
+            assert_eq!(idx.search("姐姐", 10).total, 0);
+            assert_eq!(idx.search("zhaopian", 10).hits[0].name, "照片");
+        });
     }
 
     /// 写入器中途放弃时不能留下能冒充成品的东西。
@@ -3512,6 +3492,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn deep_scan_matches_the_index_for_mixed_queries() {
+        crate::search::isolated_test(|root| {
+            let dir = root.join("sub");
+            std::fs::create_dir(&dir).unwrap();
+            let name = "旅行音乐合集.MP3";
+            std::fs::write(dir.join(name), b"x").unwrap();
+            let mut idx = GlobalIndex::default();
+            idx.entries.push(entry(name));
+            for q in ["合集 yy", "音乐 lvxing", "lüxing", "合集 mp3", "合集 无关"] {
+                let mut scan = DeepScan::new(root, q);
+                let (count, _) = drain(&mut scan);
+                assert_eq!(count, idx.search(q, 10).total, "{q}");
+            }
+        });
+    }
+
     /// 吸附窗只要文件夹：过滤必须在截断之前，否则文件占满名额会让文件夹消失。
     /// 深度搜索必须能「分批续跑」：第一批只给 `want` 条，剩下的还在队列里，
     /// 再调一次能继续拿到，扫完才 `is_done`（批次由后台线程连续拉，
@@ -3726,6 +3723,25 @@ mod tests {
         assert!(total <= DEEP_MAX_TOTAL, "绝对上限没兜住：{total}");
         assert!(scan.hit_cap());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn primary_spelling_beats_heteronyms_before_truncation() {
+        let mut idx = GlobalIndex::default();
+        // 姐 = jie / ju / xu / zu。即使是短目录的整名命中，也不能靠异读抢走名额。
+        idx.entries.push(named("姐姐", true));
+        idx.entries.push(named("姐姐的相册", true));
+        idx.entries.push(entry("春风徐徐吹过湖面的录音.mp3"));
+        idx.entries.push(entry("archiveXUXU2026.txt"));
+        idx.entries.push(named("备份里的旭旭相册", true));
+
+        let hits = idx.search("D:XuXu", 3).hits;
+        let names: Vec<_> = hits.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["备份里的旭旭相册", "春风徐徐吹过湖面的录音.mp3", "archiveXUXU2026.txt"]
+        );
+        assert_eq!(idx.search_dirs("xuxu", 1).hits[0].name, "备份里的旭旭相册");
     }
 
     #[test]

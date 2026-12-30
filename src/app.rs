@@ -3797,16 +3797,12 @@ impl App {
         // `rebuild_display` 同源），子目录里搜到的命中本身就是这次查询的结果，
         // 直接算进来。否则下拉里只有当前目录出现过的类型，别的类型根本选不到。
         let searching = !pane.filter.is_empty();
-        let query = if searching && pane.path.is_some() {
-            let (_, clean) = crate::search::parse_drive_prefix(&pane.filter);
-            clean.trim().to_lowercase()
+        let query = crate::search::Query::new(if searching && pane.path.is_some() {
+            crate::search::parse_drive_prefix(&pane.filter).1
         } else {
-            String::new()
-        };
-        let mut matcher = nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT);
-        let mut bufs = (Vec::new(), Vec::new(), Vec::new());
+            ""
+        });
         let pinyin_ready = pane.pinyin_cache.len() == pane.entries.len();
-        let no_pinyin = crate::search::PinyinFields::default();
         // 拼音缓存没算好时不做查询判定（与 rebuild_display 的兜底一致）：
         // 否则中文名一个都匹配不上，下拉会空掉。
         let local: Vec<&crate::fs::entry::FileEntry> = pane
@@ -3816,13 +3812,7 @@ impl App {
             .filter(|(i, e)| {
                 query.is_empty()
                     || !pinyin_ready
-                    || crate::search::matches_query(
-                        &e.name,
-                        pane.pinyin_cache.get(*i).unwrap_or(&no_pinyin),
-                        &query,
-                        &mut matcher,
-                        &mut bufs,
-                    )
+                    || query.score(&e.name, &pane.pinyin_cache[*i]).is_some()
             })
             .map(|(_, e)| e)
             .collect();
@@ -4879,7 +4869,8 @@ fn spawn_deep_worker(rx: Receiver<DeepRequest>, tx: Sender<DeepResult>) {
                             });
                         }
                     }
-                    let query = req.query.trim().to_lowercase();
+                    // 和本地过滤一样剥离盘符；结果仍回传原查询，用于判定是否过期。
+                    let (_, query) = crate::search::parse_drive_prefix(&req.query);
                     if query.is_empty() || req.root.as_os_str().is_empty() {
                         let _ = tx.send(DeepResult {
                             tab_id: req.tab_id,
@@ -4896,7 +4887,7 @@ fn spawn_deep_worker(rx: Receiver<DeepRequest>, tx: Sender<DeepResult>) {
                         continue;
                     }
                     logln!("deep req tab={} root={:?} q={query}", req.tab_id, req.root);
-                    let scan = crate::search::index::DeepScan::new(&req.root, &query);
+                    let scan = crate::search::index::DeepScan::new(&req.root, query);
                     active = Some((req, scan));
                 }
                 let Some((req, scan)) = active.as_mut() else {
@@ -10464,10 +10455,8 @@ impl App {
             let grid_view = is_grid_icons_view(&view_mode);
             // 剥离盘符前缀（如 c:），避免在文件名中误匹配 c: 里的无关字符
             let (_, clean_filter) = crate::search::parse_drive_prefix(&pane.filter);
-            let hl_query = clean_filter.trim().to_lowercase();
+            let hl_query = crate::search::Query::new(clean_filter);
             let cut = &self.state.cut_paths;
-            let mut hl_matcher = nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT);
-            let mut hl_bufs = (Vec::new(), Vec::new(), Vec::new());
             let collected: Vec<PreRow> = (first..first + count)
                     .filter_map(|di| {
                         let entry = pane.display_entry(di)?;
@@ -10494,18 +10483,12 @@ impl App {
                                     // 高亮区间按**真实名字**算（拼音/匹配缓存都是按
                                     // 它建的），再对每段补 emoji 选择符 —— 插入不影响
                                     // 字符顺序，所以区间不会错位。
-                                    crate::search::highlight_parts(
-                                        &e.name,
-                                        fields,
-                                        &hl_query,
-                                        &mut hl_matcher,
-                                        &mut hl_bufs,
-                                    )
-                                    .into_iter()
-                                    .map(|(t, hl)| {
-                                        (crate::emoji::display_name(&t).into_owned(), hl)
-                                    })
-                                    .collect::<Vec<_>>()
+                                    hl_query.highlight_parts(&e.name, fields)
+                                        .into_iter()
+                                        .map(|(t, hl)| {
+                                            (crate::emoji::display_name(&t).into_owned(), hl)
+                                        })
+                                        .collect::<Vec<_>>()
                                 })
                                 .unwrap_or_default()
                         };
