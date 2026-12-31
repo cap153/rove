@@ -23,5 +23,7 @@ desktop.ini
 # release 产物（just all 的输出）
 /dist
 
-# `just notes` 用的小工具的独立构建目录（见 tools/notes/Cargo.toml）
+# 独立工具的构建目录。图标要逐字节校验，锁定栅格化和 PNG 编码依赖。
 /tools/notes/target
+/tools/icons/target
+!/tools/icons/Cargo.lock

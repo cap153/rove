@@ -20,6 +20,14 @@ debug:
 debug-femtovg:
     cargo build{{ if os() == "windows" { "" } else { " --target " + femtovg_target } }}
 
+# 单独更新图标，无需编译应用（正常构建已自动同步）
+icons:
+    cargo run --quiet --locked --manifest-path tools/icons/Cargo.toml -- --write
+
+# 只检查图标源和生成产物，不写入资源；缺失或过期时返回失败
+icons-check:
+    cargo run --quiet --locked --manifest-path tools/icons/Cargo.toml -- --check
+
 # femtovg 发布构建 → dist/rove_.exe
 rel: (_release "cargo" femtovg_target "rove_.exe")
 

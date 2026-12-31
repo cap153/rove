@@ -1,4 +1,4 @@
-//! 构建脚本：编译 Slint、嵌 exe 资源，并把「更新日志」在编译期算好写进
+//! 构建脚本：同步图标、编译 Slint、嵌 exe 资源，并把「更新日志」在编译期算好写进
 //! `$OUT_DIR/release_notes.rs`。
 //!
 //! 为什么要在这儿做更新日志：manifest 手写每版日志非常耗力，而这个仓库的提交
@@ -15,6 +15,13 @@
 fn main() {
     // 告知共用的生成器「这次是构建脚本」：只有它才该打印 cargo 指令。
     release_notes::run_as_build_script();
+
+    // 同时跟踪源图和产物（包括新增、删除）。Slint 读取 PNG 之前必须完成同步；
+    // 作为 build-dependency 直接在宿主运行，无需再启动 Cargo 或争用 target 锁。
+    println!("cargo:rerun-if-changed=assets/menu-icons");
+    println!("cargo:rerun-if-changed=assets/ui");
+    rove_icons::sync(std::path::Path::new("assets"), rove_icons::Mode::Write)
+        .unwrap_or_else(|err| panic!("图标生成失败：{err}"));
 
     // 编译 ui/ 下的 Slint 代码（入口为 main_window.slint，其余经 import 引入）。
     slint_build::compile("ui/main_window.slint").unwrap();

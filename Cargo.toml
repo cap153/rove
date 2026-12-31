@@ -130,6 +130,8 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [build-dependencies]
+# 仅在宿主机生成资源；与 slint-build 共用 resvg，不随应用分发。
+rove-icons = { path = "tools/icons" }
 slint-build = "1.11"
 # 写入 exe 图标与版本信息（见 build.rs）。
 winresource = "0.1"

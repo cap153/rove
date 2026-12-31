@@ -1,0 +1,16 @@
+[package]
+name = "rove-icons"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# 既是 Rove 的构建依赖，也可独立运行，不需要编译 Slint。
+[workspace]
+
+[dependencies]
+# 独立运行与应用构建由不同的 Cargo.lock 解析，固定渲染和编码版本。
+png = "=0.18.1"
+resvg = { version = "=0.49.0", default-features = false }
+# 与 usvg 共用同一个解析器，但不能像显示图片时那样忽略损坏的路径。
+svgtypes = "0.16"
+tempfile = { version = "3.27", default-features = false }
