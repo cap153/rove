@@ -17185,14 +17185,15 @@ impl App {
         }
 
         // 2. 需要操作目标的常规文件动作
-        let Some(target) = request.scope.clone() else {
+        // 菜单请求已持有选中项快照，只在任务确实需要带走路径时复制。
+        let Some(target) = &request.scope else {
             return;
         };
         // actions.toml 驱动的动作。
         if let Some(action_id) = id.strip_prefix("act:") {
             match action_id {
                 "builtin.copy_path" => {
-                    if let MenuScope::Selection(paths) = &target {
+                    if let MenuScope::Selection(paths) = target {
                         if paths.is_empty() {
                             return;
                         }
@@ -17229,9 +17230,8 @@ impl App {
                 }
                 "builtin.batch_rename" => {
                     // 独立顶层窗口：可同时开多个，各自记住自己的选项。
-                    if let MenuScope::Selection(paths) = &target {
-                        let paths = paths.clone();
-                        self.open_batch_rename(paths);
+                    if let MenuScope::Selection(paths) = target {
+                        self.open_batch_rename(paths.clone());
                     }
                     return;
                 }
@@ -17252,31 +17252,30 @@ impl App {
                 // 属性 / 重命名：系统菜单也有这两项，但自己实现才能保证
                 // 系统菜单被关键词过滤掉以后功能还在（重命名还要接 F2 那条路）。
                 "builtin.properties" => {
-                    if let MenuScope::Selection(paths) = &target {
+                    if let MenuScope::Selection(paths) = target {
                         // Shell 的 properties 动词一次只处理一个条目，多选时显示第一项。
                         if let Some(p) = paths.first() {
                             if let Err(e) = crate::sys::shell::show_properties(p) {
-                                self.set_status_job(self.trf("无法显示属性：{}", &[e.to_string()]));
+                                self.set_status_job(self.trf("无法显示属性：{}", &[e]));
                             }
                         }
                     }
                     return;
                 }
                 "builtin.rename" => {
-                    if let MenuScope::Selection(paths) = &target {
-                        if paths.len() == 1 {
-                            let path = paths[0].clone();
+                    if let MenuScope::Selection(paths) = target {
+                        if let [path] = paths.as_slice() {
                             // 与 F2 同一条路：先清拖拽上睾锁，否则输入框接管鼠标后
                             // TouchArea 收不到 up 事件，滚轮/滚动会永久冻住。
                             self.drag_pending = None;
                             self.ui.invoke_set_drag_armed(false);
-                            self.begin_rename(&path);
+                            self.begin_rename(path);
                         }
                     }
                     return;
                 }
                 "builtin.edit" => {
-                    if let MenuScope::Selection(paths) = &target {
+                    if let MenuScope::Selection(paths) = target {
                         // 一次一个：让系统给每个文件各开一个编辑器窗口没有意义，
                         // 而且「编辑」本来就是针对单个文件的动作。
                         if let Some(first) = paths.first().cloned() {
@@ -17335,7 +17334,7 @@ impl App {
                     return;
                 }
                 "builtin.open_with" => {
-                    if let MenuScope::Selection(paths) = &target {
+                    if let MenuScope::Selection(paths) = target {
                         // Shell 的选择器一次只处理一个文件（与「属性」同规矩）。
                         if let Some(first) = paths.first().cloned() {
                             // 「选择应用」对话框会把焦点拿走再还回来，和双击打开
@@ -17369,7 +17368,7 @@ impl App {
                 }
                 "builtin.create_shortcut" | "builtin.send_to_desktop" => {
                     let to_desktop = action_id == "builtin.send_to_desktop";
-                    if let MenuScope::Selection(paths) = &target {
+                    if let MenuScope::Selection(paths) = target {
                         let paths = paths.clone();
                         // 「- 快捷方式」这半截跟着界面语言走（资源管理器也是用系统语言）。
                         let suffix = self.tr("快捷方式").to_string();
@@ -17398,8 +17397,7 @@ impl App {
                                     }
                                     Err(e) => {
                                         crate::logal!("!! shortcut failed: {e}");
-                                        let msg =
-                                            app.trf("创建快捷方式失败：{}", &[e.to_string()]);
+                                        let msg = app.trf("创建快捷方式失败：{}", &[e]);
                                         app.set_status_job(msg);
                                     }
                                 }
@@ -17409,13 +17407,13 @@ impl App {
                     return;
                 }
                 "builtin.stage" => {
-                    if let MenuScope::Selection(paths) = &target {
+                    if let MenuScope::Selection(paths) = target {
                         self.stage_paths_checked(paths);
                     }
                     return;
                 }
                 "builtin.terminal" => {
-                    let dir = match &target {
+                    let dir = match target {
                         MenuScope::Selection(paths) => paths.first().cloned(),
                         MenuScope::Background => self.state.active().active().path.clone(),
                     };
@@ -17423,18 +17421,13 @@ impl App {
                     return;
                 }
                 "builtin.pin_quick" => {
-                    let dirs: Vec<PathBuf> = match &target {
-                        MenuScope::Selection(paths) => paths.clone(),
-                        MenuScope::Background => self
-                            .state
-                            .active()
-                            .active()
-                            .path
-                            .clone()
-                            .into_iter()
-                            .collect(),
+                    let added = match target {
+                        MenuScope::Selection(paths) => self.pin_quick_folders(paths),
+                        MenuScope::Background => {
+                            let dir = self.state.active().active().path.clone();
+                            self.pin_quick_folders(dir.as_slice())
+                        }
                     };
-                    let added = self.pin_quick_folders(&dirs);
                     self.set_status_job(if added > 0 {
                         self.trf("已固定 {} 个文件夹到快速访问", &[added.to_string()])
                     } else {
@@ -17449,7 +17442,7 @@ impl App {
                 "builtin.archive_extract_files"
                 | "builtin.archive_extract_here"
                 | "builtin.archive_extract" => {
-                    let MenuScope::Selection(paths) = &target else {
+                    let MenuScope::Selection(paths) = target else {
                         return;
                     };
                     let archives = crate::ops::actions::extractable_archives(paths);
@@ -17507,7 +17500,7 @@ impl App {
                 }
                 _ => {
                     if let Some(entry) = self.actions.iter().find(|a| a.id == action_id) {
-                        let MenuScope::Selection(paths) = &target else { return };
+                        let MenuScope::Selection(paths) = target else { return };
                         match crate::ops::actions::run_action(entry, paths, request.anchor.as_ref()) {
                             Ok(()) => {
                                 self.set_status_job(format!(
@@ -17517,7 +17510,7 @@ impl App {
                                 ));
                                 self.reload_active();
                             }
-                            Err(e) => self.set_status_job(self.trf("执行失败：{}", &[e.to_string()])),
+                            Err(e) => self.set_status_job(self.trf("执行失败：{}", &[e])),
                         }
                     }
                     return;
@@ -17532,7 +17525,7 @@ impl App {
         // 回收站视图动作。
         match id {
             "recycle-restore" => {
-                if let MenuScope::Selection(paths) = &target {
+                if let MenuScope::Selection(paths) = target {
                     // 还原会在原目录凭空多出一个文件：作废「Shell 新建」快照，
                     // 否则回到那个目录时它会被当成新建、直接进重命名。
                     self.shell_new_watch = None;
@@ -17552,17 +17545,16 @@ impl App {
             // 粘贴到普通目录时按唯一 Shell id 还原后再移动到目标目录。
             "recycle-cut" => self.copy_selection(true),
             "recycle-purge" => {
-                if let MenuScope::Selection(paths) = &target {
+                if let MenuScope::Selection(paths) = target {
                     self.purge_items_with_confirm(paths.clone());
                 }
             }
-            "recycle-empty" => self.empty_recycle_bin_action(),
             "recycle-properties" => {
-                if let MenuScope::Selection(paths) = &target {
+                if let MenuScope::Selection(paths) = target {
                     // Shell 的 properties 动词一次只处理一个条目，多选时显示第一项。
                     if let Some(p) = paths.first() {
                         if let Err(e) = crate::sys::shell::show_properties(p) {
-                            self.set_status_job(self.trf("无法显示属性：{}", &[e.to_string()]));
+                            self.set_status_job(self.trf("无法显示属性：{}", &[e]));
                         }
                     }
                 }
@@ -17575,14 +17567,14 @@ impl App {
         match id {
             CMD_PASTE => self.paste_clipboard(),
             CMD_TERMINAL => {
-                let dir = match &target {
+                let dir = match target {
                     MenuScope::Selection(paths) => paths.first().cloned(),
                     MenuScope::Background => self.state.active().active().path.clone(),
                 };
                 self.open_terminal_at(dir);
             }
             CMD_OPEN_LOCATION => {
-                if let MenuScope::Selection(paths) = &target {
+                if let MenuScope::Selection(paths) = target {
                     // 多选时优先定位「鼠标右键所在的那一行」，而不是选中集里
                     // 按显示顺序排第一的那个（否则定位到別的文件去了）。
                     if let Some(p) = request.chosen_path(paths) {
@@ -17614,13 +17606,10 @@ impl App {
             }
             #[cfg(windows)]
             CMD_REVEAL_EXPLORER => {
-                if let MenuScope::Selection(paths) = &target {
+                if let MenuScope::Selection(paths) = target {
                     if let Some(p) = request.chosen_path(paths) {
-                        let arg = format!("/select,{}", p.to_string_lossy());
-                        if let Err(e) = std::process::Command::new("explorer")
-                            .arg(arg)
-                            .spawn()
-                        {
+                        note_external_open();
+                        if let Err(e) = crate::sys::shell::reveal_in_explorer(p) {
                             self.set_status_job(self.trf("打开路径失败：{}", &[e.to_string()]));
                         }
                     }

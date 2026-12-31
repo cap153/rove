@@ -581,6 +581,36 @@ mod imp {
         event
     }
 
+    /// 让系统资源管理器打开父目录并选中目标，不走可能回调 Rove 的 Shell 窗口查找。
+    pub fn reveal_in_explorer(path: &Path) -> std::io::Result<()> {
+        use std::os::windows::process::CommandExt;
+
+        std::process::Command::new("explorer.exe")
+            .raw_arg(explorer_select_arg(path)?)
+            .spawn()?;
+        Ok(())
+    }
+
+    /// Explorer 要求 /select,"路径"。用 arg 传整串时，空格会让 Rust 连 /select, 一起加引号。
+    pub(super) fn explorer_select_arg(path: &Path) -> std::io::Result<std::ffi::OsString> {
+        use std::ffi::OsString;
+
+        // raw_arg 不做转义；拒绝可能截断路径或提前结束引号的输入。
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if bytes.is_empty() || bytes.contains(&b'"') || bytes.contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let mut arg = OsString::from("/select,\"");
+        // 地址栏允许相对路径和正斜杠。按 Rove 的工作目录展开，不查磁盘、不跟随链接。
+        if path.is_relative() || bytes.contains(&b'/') {
+            arg.push(std::path::absolute(path)?);
+        } else {
+            arg.push(path);
+        }
+        arg.push("\"");
+        Ok(arg)
+    }
+
     /// 用默认程序打开一个文件 / 文件夹 / 脚本。
     ///
     /// 直接检查 `ShellExecuteExW` 的返回值和 `GetLastError`，避免通过 PowerShell
@@ -1341,6 +1371,40 @@ pub use imp::*;
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn explorer_select_quotes_only_the_absolute_target() {
+        for (path, expected) in [
+            (r"C:\Work\notes.txt", r#"/select,"C:\Work\notes.txt""#),
+            (r"C:\My Work\目录 名", r#"/select,"C:\My Work\目录 名""#),
+            (r"\\server\share\甲,乙.txt", r#"/select,"\\server\share\甲,乙.txt""#),
+            (r"C:/Work/子目录/a b.txt", r#"/select,"C:\Work\子目录\a b.txt""#),
+        ] {
+            assert_eq!(imp::explorer_select_arg(Path::new(path)).unwrap(), expected);
+        }
+        let relative = Path::new(r".\My Work\notes.txt");
+        let full = std::env::current_dir().unwrap().join(r"My Work\notes.txt");
+        assert_eq!(
+            imp::explorer_select_arg(relative).unwrap(),
+            imp::explorer_select_arg(&full).unwrap()
+        );
+    }
+
+    #[test]
+    fn explorer_select_preserves_windows_names_and_rejects_invalid_input() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let path = Path::new(r"C:\资料").join(OsString::from_wide(&[0xd800, 32, 0xdfff]));
+        let mut expected = OsString::from("/select,\"");
+        expected.push(&path);
+        expected.push("\"");
+        assert_eq!(imp::explorer_select_arg(&path).unwrap(), expected);
+        for invalid in ["", "C:\\bad\"name", "C:\\bad\0name"] {
+            let err = imp::explorer_select_arg(Path::new(invalid)).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
 
     #[test]
     fn symlink_target_is_relative_to_its_own_parent_and_uses_list_paths() {
