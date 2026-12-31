@@ -13,12 +13,11 @@
 //
 // ⚠ mouse-pressed 必须由调用方绑定：Slint 的 TextInput 拖选时会抓住鼠标，
 //   组件内部拿不到按下状态，贴边自动滚动会静默失效。
-//   主窗口里绑 root.mouse-left-pressed（Rust 从 winit MouseInput 回填）；
-//   独立弹窗（dialog_jump / action_editor / settings 等）目前没接，
-//   它们的拖选贴边不会自动滚 —— 要补就照着这里加一条同样的绑定。
+//   绑定所在窗口的左键状态；独立窗口（吸附窗、批量重命名）需各自监听事件。
 //
 // 新增单行输入框时直接用它，不要再各自实现滚动：
 //   SingleLineEdit {
+//       mouse-pressed: root.mouse-left-pressed;
 //       text <=> some-writable-string;      // 必须用双向绑定（<=>），组件内部也靠它写回
 //       font-size: 12px;
 //       edited(t) => { ... }
@@ -36,7 +35,7 @@ export component SingleLineEdit inherits Rectangle {
     in property <color> selection-background: Theme.accent;
     in property <color> selection-foreground: Theme.accent-text;
     in property <bool> enabled: true;
-    /// 光标离右边界多近时开始推动文本（也是光标两侧保留的最小可见余量）
+    /// 光标靠近右边界时开始推动文本，给文末留出可点击的空白。
     in property <length> caret-margin: 10px;
     /// 鼠标左键是否按住（由 Rust 从 winit 窗口事件回填）。Slint 的 TextInput
     /// 拖选期间抓住鼠标，任何 TouchArea 都收不到事件，只能从这里拿按下状态。
@@ -73,9 +72,6 @@ export component SingleLineEdit inherits Rectangle {
     public function select-range(anchor: int, focus: int) {
         input.set-selection-offsets(anchor, focus);
     }
-    public function clear-text-selection() {
-        input.clear-selection();
-    }
     /// 把光标放到指定 UTF-8 字节偏移（不选中任何文本）。
     public function put-caret(byte-offset: int) {
         input.set-selection-offsets(byte-offset, byte-offset);
@@ -89,17 +85,14 @@ export component SingleLineEdit inherits Rectangle {
     preferred-width: 0px;
     min-width: 0px;
 
-    // 光标提示背景层：`TextInput` 自身只在**文字实际宽度**内报 I 形光标，
-    // 文字右边的空白拿到的是默认箭头（点在那里也不会落光标）。
-    // 这一层垫在输入框下面，把整块矩形都变成文本光标；点击仍归 TextInput。
+    // 底层只兜底显示 I 形光标和聚焦。文末留白的按下事件也要交给上层 TextInput，
+    // 否则只能聚焦，不能从这里开始拖选。
     TouchArea {
         width: 100%;
         height: 100%;
+        enabled: root.enabled;
         // 注意：本组件有同名属性 `text`，裸写 `text` 会被解析成它，必须写全限定名。
         mouse-cursor: MouseCursor.text;
-        // 这一层会吃掉"文字右边空白"上的点击（以前那里会穿到父级的
-        // "点空白也聚焦"兜底层）。所以这里自己补上聚焦，行为才不会退化。
-        // 光标位置保持原样（Slint 拿不到按字节算的文本末尾偏移，不硬猜）。
         clicked => {
             input.focus();
         }
@@ -121,7 +114,9 @@ export component SingleLineEdit inherits Rectangle {
     private property <bool> overflows: root.content-w > root.width + 2px;
     /// 文本向左偏移的量（0 = 显示文本开头）
     private property <length> scroll-x: 0px;
-    /// 用户是否已真正动过这个框（敲键盘）。
+    /// 光标在文本内的位置。布局变窄时光标本身不动，不会再触发位置回调。
+    private property <length> caret-x: 0px;
+    /// 用户是否已通过键盘或鼠标动过这个框。
     /// 没动过时不做光标跟随：刚打开重命名/地址栏编辑时通常会 select-all，
     /// 光标在文末，若立即跟随会一开始就只看到名字尾巴；
     /// 保持 0 偏移就能像资源管理器一样先看到开头的名字。
@@ -132,10 +127,8 @@ export component SingleLineEdit inherits Rectangle {
     // 只随鼠标移动产生（光标贴边后鼠标已到窗口/视口边缘，几乎无余量可动）。
     // 这里用定时器持续把光标往端点推进（set-selection-offsets 自动收敛到
     // 字符边界），推进触发 cursor-position-changed → scroll-x 跟随 → 文字平移。
-    private property <bool> auto-left: false;
-    private property <bool> auto-right: false;
-    /// 光标已到文本端点（推进无进展），停表避免空转。
-    private property <bool> at-limit: false;
+    /// -1 向左，1 向右，0 停止。到达端点只停止当前方向，不锁住反向拖选。
+    private property <int> drag-direction: 0;
     /// 按住期间光标移动次数：按下本身算 1 次，真正拖动 ≥2 次。
     /// 用来区分「在边缘单击」与「拖选」，单击不自动滚。
     private property <int> drag-ticks: 0;
@@ -145,7 +138,7 @@ export component SingleLineEdit inherits Rectangle {
     // 编辑框右键菜单：Slint 内置 ContextMenuArea（官方文档中 LineEdit 同款实现）。
     // 之前地址栏 / 搜索框 / 重命名框右键完全没有反应；这里统一补齐标准的
     // 撤消 / 重做 / 剪切 / 复制 / 粘贴 / 全选，且只在可编辑时启用破坏性命令。
-    ctx-area := ContextMenuArea {
+    ContextMenuArea {
         Menu {
             MenuItem {
                 title: I18n.strings[235]; // 撤消 / Undo
@@ -179,12 +172,12 @@ export component SingleLineEdit inherits Rectangle {
 
     // 注意：TextInput 是 ContextMenuArea 的子元素（不能改成兄弟节点）。
     // 右键菜单靠容器向下派发点击；一旦并列，输入框会先吃掉右键，
-    // 菜单就弹不出来了。下面那个多余的缩进层级对应 ctx-area 的闭合括号。
+    // 菜单就弹不出来了。
     input := TextInput {
         x: -root.scroll-x;
         y: 0px;
-        // 输入框按“文本宽度”撑开，绝不小于视口，否则光标定位会错位
-        width: max(root.width, root.content-w + 2px);
+        // 宽度补回 x 的左移量并留 2px 余量，保证滚到文末时仍覆盖整个视口。
+        width: max(root.width + root.scroll-x + 2px, root.content-w + 2px);
         height: 100%;
         text <=> root.text;
         font-size: root.font-size;
@@ -210,7 +203,7 @@ export component SingleLineEdit inherits Rectangle {
             return root.key-pressed(event);
         }
 
-        // 光标跟随：把光标保持在视口内（左右各留 caret-margin 余量）。
+        // 光标跟随：保持在视口内，右侧留出 caret-margin。
         cursor-position-changed(pos) => {
             // 左键按住时发生的任何光标移动，都是用户用鼠标在定位/拖选光标，
             // 与键盘操作同等对待：必须先置 user-touched，否则重命名框刚打开
@@ -220,66 +213,33 @@ export component SingleLineEdit inherits Rectangle {
                 root.drag-ticks = root.drag-ticks + 1;
                 root.user-touched = true;
             }
-            // 文字本来就放得下时**绝不偏移**：形如 `pos.x - width + caret-margin`
-            // 的跟随在「刚好放得下、还差几个像素」的情况下会算出个位数偏移，
-            // 于是字先向左滚一点点，开头的笔画被浮层左边裁掉半截 ——
-            // 表现就是「框明明还有空余，字却先吃掉一点开头」。
-            if (root.user-touched && root.overflows) {
-                let visible-x = pos.x - root.scroll-x;
-                if (visible-x < 0px) {
-                    root.scroll-x = max(0px, pos.x);
-                } else if (visible-x > root.width - root.caret-margin) {
-                    root.scroll-x = pos.x - root.width + root.caret-margin;
-                }
-            }
-            // 拖选贴边检测：无论是否 user-touched 都要判定（拖选选字与
-            // 打字是两条路径），但定时器只在左键按住 + 真拖动时才会跑。
-            //
-            // 判定必须用 `>=` / `<=` 而不是严格大于：上面的跟随把光标推到正好
-            // 距边缘 caret-margin 处（visible-x == width - margin），用严格大于
-            // 时贴边标志会在推完第一次后立刻变 false，定时器随即停摆，
-            // 表现为“只滚一点点、之后按住鼠标不动就再也不滚了”。
+            root.caret-x = pos.x;
+            root.follow-caret();
+            // 光标跟随后恰好停在边界上，所以包含等号。快速反向时可能没有中间帧。
             let visible-x = pos.x - root.scroll-x;
-            root.auto-left = visible-x <= 0px;
-            root.auto-right = visible-x >= root.width - root.caret-margin;
-            if (!root.auto-left && !root.auto-right) {
-                root.at-limit = false;
+            let direction = visible-x <= 0px ? -1 : visible-x >= root.width - root.caret-margin ? 1 : 0;
+            if (direction != root.drag-direction) {
+                root.drag-direction = direction;
                 root.hold-ticks = 0;
             }
         }
-
-        // 光标到左端点：按 4 字节/16ms 向后推进选区焦点端。
-        auto-scroll-l := Timer {
-            interval: 16ms;
-            running: root.auto-left && root.mouse-pressed
-                && root.drag-ticks > 1 && !root.at-limit;
-            triggered => {
-                let before = input.cursor-position-byte-offset;
-                let anchor = input.anchor-position-byte-offset;
-                input.set-selection-offsets(anchor, before - root.step-bytes());
-                if (input.cursor-position-byte-offset == before) {
-                    root.at-limit = true;
-                }
-                root.hold-ticks = root.hold-ticks + 1;
-            }
-        }
-
-        // 光标到右端点：按 4 字节/16ms 向前推进选区焦点端。
-        auto-scroll-r := Timer {
-            interval: 16ms;
-            running: root.auto-right && root.mouse-pressed
-                && root.drag-ticks > 1 && !root.at-limit;
-            triggered => {
-                let before = input.cursor-position-byte-offset;
-                let anchor = input.anchor-position-byte-offset;
-                input.set-selection-offsets(anchor, before + root.step-bytes());
-                if (input.cursor-position-byte-offset == before) {
-                    root.at-limit = true;
-                }
-                root.hold-ticks = root.hold-ticks + 1;
-            }
-        }
     }
+    }
+
+    Timer {
+        interval: 16ms;
+        running: root.has-focus && root.mouse-pressed && root.overflows
+            && root.drag-ticks > 1 && root.drag-direction != 0;
+        triggered => {
+            let before = input.cursor-position-byte-offset;
+            let next = max(0, before + root.drag-direction * root.step-bytes());
+            input.set-selection-offsets(input.anchor-position-byte-offset, next);
+            if (input.cursor-position-byte-offset == before) {
+                root.drag-direction = 0;
+            } else {
+                root.hold-ticks = root.hold-ticks + 1;
+            }
+        }
     }
 
     // 文本变短 / 视口变宽后，把偏移拉回有效范围，避免右侧出现空白。
@@ -288,17 +248,20 @@ export component SingleLineEdit inherits Rectangle {
         root.text-changed(root.text);
     }
     changed width => {
+        // 例如首次粘贴长搜索词后，清空按钮出现，视口会在光标定位后再变窄。
+        if (root.has-focus) {
+            root.follow-caret();
+        }
         root.clamp-scroll();
     }
     changed has-focus => {
         root.focus-changed(root.has-focus);
     }
-    // 松开鼠标即结束一轮拖选：清拖动计数、解除端点停表，
-    // 否则下次单击（只有一次光标移动）会因残留计数被误判成拖选。
+    // 松开即结束一轮拖选，避免下次单击被误判为拖动。
     changed mouse-pressed => {
         if (!root.mouse-pressed) {
             root.drag-ticks = 0;
-            root.at-limit = false;
+            root.drag-direction = 0;
             root.hold-ticks = 0;
         }
     }
@@ -307,6 +270,16 @@ export component SingleLineEdit inherits Rectangle {
     // set-selection-offsets 内部按 ceil 对齐到字符边界，不会卡在半字节上。
     function step-bytes() -> int {
         return min(24, 4 + (root.hold-ticks / 4) * 4);
+    }
+    function follow-caret() {
+        if (root.user-touched && root.overflows && root.width > 0px) {
+            let visible-x = root.caret-x - root.scroll-x;
+            if (visible-x < 0px) {
+                root.scroll-x = max(0px, root.caret-x);
+            } else if (visible-x > root.width - root.caret-margin) {
+                root.scroll-x = root.caret-x - root.width + root.caret-margin;
+            }
+        }
     }
     function clamp-scroll() {
         // 余量只在真正溢出时才给：以前一律按 `content-w - width + caret-margin`

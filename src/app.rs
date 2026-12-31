@@ -26451,12 +26451,33 @@ fn jump_poll() {
     reanchor_jump(false);
 }
 
+/// 独立窗口收不到主窗口的鼠标事件。各自跟踪左键，失焦时即使没收到松开也停止拖选。
+fn track_window_left_button<W: ComponentHandle + 'static>(ui: &W, set_pressed: fn(&W, bool)) {
+    use slint::winit_030::winit::event::{ElementState, MouseButton, WindowEvent};
+    use slint::winit_030::{EventResult, WinitWindowAccessor};
+
+    let weak = ui.as_weak();
+    ui.window().on_winit_window_event(move |_, event| {
+        let pressed = match event {
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
+                *state == ElementState::Pressed
+            }
+            WindowEvent::Focused(false) => false,
+            _ => return EventResult::Propagate,
+        };
+        if let Some(ui) = weak.upgrade() {
+            set_pressed(&ui, pressed);
+        }
+        EventResult::Propagate
+    });
+}
+
 /// 建好吸附窗并接线。进程内只做一次（见 `run()`），与主窗口生命周期无关。
 pub(crate) fn init_dialog_jump(language: &str, theme: ThemeChoice) {
     let window = DialogJumpWindow::new().unwrap();
     // 吸附窗是独立的组件树，主题全局要单独下发一次（否则深色下它是白的）。
     apply_theme_to(&window.global::<Theme>(), resolve_theme(theme));
-    window.set_mouse_left_pressed(false);
+    track_window_left_button(&window, DialogJumpWindow::set_mouse_left_pressed);
     // 后台常驻时没有主窗口的空闲轮询，吸附窗自己看着点。
     let unload_timer = Timer::default();
     unload_timer.start(TimerMode::Repeated, Duration::from_secs(60), || {
@@ -26551,29 +26572,6 @@ pub(crate) fn init_dialog_jump(language: &str, theme: ThemeChoice) {
         // 清空输入必须放在释放借用之后：它会同步触发 text-changed。
         window.invoke_clear_query();
     });
-
-    // 吸附窗是独立 Window，主窗口的 winit 钩子收不到它的鼠标事件；单独挂一个，
-    // 把左键按住状态回填给输入框（拖选贴边自动滚动用）。
-    {
-        use slint::winit_030::winit::event::{ElementState, MouseButton, WindowEvent};
-        use slint::winit_030::{EventResult, WinitWindowAccessor};
-        let jw = window.clone_strong();
-        window.window().on_winit_window_event(move |_w, event| {
-            if let WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Left,
-                ..
-            } = event
-            {
-                jw.set_mouse_left_pressed(matches!(state, ElementState::Pressed));
-            }
-            // 失焦后「松开」可能收不到，先清掉按住态，避免自动滚动定时器在后台继续跑。
-            if matches!(event, WindowEvent::Focused(false)) {
-                jw.set_mouse_left_pressed(false);
-            }
-            EventResult::Propagate
-        });
-    }
 
     // 文件对话框吸附轮询：跑在事件循环线程上（钩子线程会被 WINEVENT 洪水饿死）。
     // 定时器必须存活到进程结束，所以由 JUMP 之外的一个进程级 Timer 承载。
@@ -29399,6 +29397,7 @@ fn batch_push_static(ui: &BatchRenameWindow, lang: &str) {
 
 /// 接线：所有控件回调都作用在自己的 session 上，窗口之间互不干扰。
 fn batch_wire(ui: &BatchRenameWindow, state: &Rc<RefCell<BatchSession>>, id: u64) {
+    track_window_left_button(ui, BatchRenameWindow::set_mouse_left_pressed);
     let weak = ui.as_weak();
 
     {

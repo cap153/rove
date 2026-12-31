@@ -376,6 +376,8 @@ export component BatchRenameWindow inherits Window {
     in property <string> text-show-renamed: "";
     in property <[string]> regex-tokens: [];
 
+    // 独立窗口的左键状态，供搜索和替换框拖选时贴边滚动。
+    in property <bool> mouse-left-pressed;
     in-out property <string> search-text: "";
     in-out property <string> replace-text: "";
     in-out property <bool> opt-regex: false;
@@ -474,14 +476,12 @@ export component BatchRenameWindow inherits Window {
                             clip: true;
 
                             search := SingleLineEdit {
+                                mouse-pressed: root.mouse-left-pressed;
                                 x: 8px;
                                 width: parent.width - 16px;
                                 height: parent.height;
                                 text <=> root.search-text;
                                 font-size: 12.5px;
-                                text-color: Theme.text-primary;
-                                selection-background: Theme.accent;
-                                selection-foreground: Theme.accent-text;
                                 edited(t) => { root.search-edited(t); }
                             }
                         }
@@ -542,14 +542,12 @@ export component BatchRenameWindow inherits Window {
                             clip: true;
 
                             replace := SingleLineEdit {
+                                mouse-pressed: root.mouse-left-pressed;
                                 x: 8px;
                                 width: parent.width - 16px;
                                 height: parent.height;
                                 text <=> root.replace-text;
                                 font-size: 12.5px;
-                                text-color: Theme.text-primary;
-                                selection-background: Theme.accent;
-                                selection-foreground: Theme.accent-text;
                                 edited(t) => { root.replace-edited(t); }
                             }
                         }
