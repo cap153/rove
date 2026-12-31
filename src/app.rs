@@ -26541,33 +26541,10 @@ pub(crate) fn init_dialog_jump(language: &str, theme: ThemeChoice) {
             return;
         }
         #[cfg(windows)]
-        {
-            match crate::sys::dialog_jump::navigate_dialog(hwnd as _, Path::new(path.as_str())) {
-                Ok(()) => {
-                    logln!("[rove:dialog_jump] 跳转已发起 -> {}", path);
-                    // 历史记录写盘丢到后台线程：同步磁盘 IO 会破坏输入法的 IME 上下文。
-                    let recorded = path.to_string();
-                    spawn_detached(move || {
-                        crate::search::jump::record_history(Path::new(&recorded));
-                    });
-                }
-                Err(err) => {
-                    logln!("!! [rove:dialog_jump] 跳转失败：{}（目标 {}）", err, path);
-                    // 失败**不写历史**：否则这条死路径会一直挂在「最近」里，
-                    // 下次再点还是失败。已经写过的顺手剔掉。
-                    let dead = path.to_string();
-                    spawn_detached(move || {
-                        crate::search::jump::forget(Path::new(&dead));
-                    });
-                    // 失效跳转会改写对话框地址栏、可能顺带让它挪位置/改大小：
-                    // 用最新几何重新锚定，否则吸附条会留在对话框中部。
-                    if let Some((x, y, w, placement)) =
-                        crate::sys::dialog_jump::dialog_geom(hwnd as _)
-                    {
-                        update_dialog_jump_position(x, y, w, placement);
-                    }
-                }
-            }
+        if let Err(err) = crate::sys::dialog_jump::navigate_dialog(hwnd as _, Path::new(path.as_str())) {
+            // 连点被拒绝不代表目录已失效；保留历史和当前输入。
+            logv!("[rove:dialog_jump] 未发起跳转：{}", err);
+            return;
         }
         // 清空输入必须放在释放借用之后：它会同步触发 text-changed。
         window.invoke_clear_query();

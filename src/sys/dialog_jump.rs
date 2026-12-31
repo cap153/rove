@@ -10,7 +10,8 @@
 #[cfg(windows)]
 mod imp {
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::time::{Duration, Instant};
     use windows_sys::core::w;
     use windows_sys::Win32::Foundation::{HMODULE, HWND, LPARAM, RECT};
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
@@ -20,8 +21,8 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, EnumChildWindows, FindWindowExW, GetAncestor, GetClassNameW, GetDlgCtrlID,
         GetDlgItem, GetForegroundWindow, GetMessageW, GetParent, GetSystemMetrics, GetWindowLongW, GetWindowRect,
-        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-        PostMessageW, SendMessageTimeoutW, SendMessageW, SetForegroundWindow, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+        GetWindowThreadProcessId, IsChild, IsIconic, IsWindow, IsWindowVisible,
+        PostMessageW, SendMessageTimeoutW, SetForegroundWindow, SMTO_ABORTIFHUNG, SMTO_BLOCK,
         SM_CYSCREEN, TranslateMessage, BN_CLICKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE,
         EVENT_SYSTEM_FOREGROUND, GA_ROOT, GWL_EXSTYLE, IDOK, WM_COMMAND, WM_GETTEXT, WM_GETTEXTLENGTH,
         WM_SETTEXT, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
@@ -165,73 +166,70 @@ mod imp {
     /// 跨进程子控件一律返回 0 / 空串（防止目标进程挂起时拖死调用方）。用它会导致永远
     /// 误判「文件名为空」，进而还原逻辑被整段跳过。跨进程读取必须发 WM_GETTEXT。
     fn get_window_text(hwnd: HWND) -> String {
-        let Some(len) = send_sync(hwnd, WM_GETTEXTLENGTH, 0, 0, 100) else {
-            return String::new();
-        };
+        try_window_text(hwnd).unwrap_or_default()
+    }
+
+    // 读不到和读到空串不同：拿不到原输入时不能清空它，超时也不代表跳转成功。
+    fn try_window_text(hwnd: HWND) -> Option<String> {
+        let len = send_sync(hwnd, WM_GETTEXTLENGTH, 0, 0, 100)?;
         if len == 0 {
-            return String::new();
+            return Some(String::new());
+        }
+        // 不接受超出 Windows 路径长度上限的控件内容，更不能保存截断的原输入。
+        if len > 32_767 {
+            return None;
         }
         let mut buf = vec![0u16; len + 1];
         let cap = buf.len();
-        let Some(copied) = send_sync(hwnd, WM_GETTEXT, cap, buf.as_mut_ptr() as LPARAM, 100) else {
-            return String::new();
-        };
-        buf.truncate(copied.min(cap));
-        String::from_utf16_lossy(&buf)
+        let copied = send_sync(hwnd, WM_GETTEXT, cap, buf.as_mut_ptr() as LPARAM, 100)?;
+        (copied < cap).then(|| String::from_utf16_lossy(&buf[..copied]))
     }
 
     /// 写入控件文本，返回是否写入成功（读回校验：僵尸句柄 / 只读控件会失败）。
     fn set_window_text(hwnd: HWND, text: &str) -> bool {
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        if send_sync(hwnd, WM_SETTEXT, 0, wide.as_ptr() as LPARAM, 200).is_none() {
+        if send_sync(hwnd, WM_SETTEXT, 0, wide.as_ptr() as LPARAM, 200).unwrap_or(0) == 0 {
             return false;
         }
-        let got = get_window_text(hwnd);
         // 严格比对（忽略结尾反斜杠）：避免 "C:\foo" 把 "C:\foobar" 误判为写入成功
-        got.trim_end_matches('\\') == text.trim_end_matches('\\')
+        try_window_text(hwnd)
+            .is_some_and(|got| got.trim_end_matches('\\') == text.trim_end_matches('\\'))
     }
 
-    /// 跳转并发守卫：同一时刻只允许一个跳转线程改写文件名框，避免连点 / 回车+点击互相覆盖。
-    static NAVIGATING: AtomicBool = AtomicBool::new(false);
+    // 检查、接管、释放共用一把锁，避免旧线程退出时清掉新跳转的状态。
+    static NAV_STARTED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    const NAV_TIMEOUT: Duration = Duration::from_secs(20);
 
-    /// 跳转线程开始时间：用于给并发守卫加超时。否则线程一旦卡死（对话框进程挂起、
-    /// 跨进程消息迟迟不返回），之后每一次点击都只会得到「已有跳转进行中」，
-    /// 表现为「只跳转成功一次，后面点击全部没反应」。
-    static NAV_STARTED: std::sync::Mutex<Option<std::time::Instant>> =
-        std::sync::Mutex::new(None);
-
-    /// 单次跳转的最长允许时间：正常流程 50ms + (10ms + 400ms) × 3 个候选 ≈ 1.4s，
-    /// 20s 只为兜住「线程卡死」，不参与正常判定。
-    const NAV_TIMEOUT_MS: u128 = 20_000;
-
-    /// 当前跳转已进行多久（毫秒）；没有跳转时为 None。
-    fn nav_age_ms() -> Option<u128> {
+    fn is_navigating() -> bool {
         NAV_STARTED
             .lock()
-            .ok()
-            .and_then(|g| g.map(|t| t.elapsed().as_millis()))
+            .unwrap()
+            .is_some_and(|t| t.elapsed() < NAV_TIMEOUT)
     }
 
-    /// 暴露给外部，用于判断是否正在执行跳转（超时后视为未在跳转）。
-    pub fn is_navigating() -> bool {
-        matches!(nav_age_ms(), Some(ms) if ms < NAV_TIMEOUT_MS)
+    struct NavGuard(Instant);
+    impl NavGuard {
+        fn acquire() -> Option<Self> {
+            let mut active = NAV_STARTED.lock().unwrap();
+            if active.is_some_and(|t| t.elapsed() < NAV_TIMEOUT) {
+                return None;
+            }
+            let started = Instant::now();
+            *active = Some(started);
+            Some(Self(started))
+        }
+
+        fn current(&self) -> bool {
+            self.0.elapsed() < NAV_TIMEOUT && *NAV_STARTED.lock().unwrap() == Some(self.0)
+        }
     }
 
-    /// RAII 守卫：无论跳转线程正常结束还是 panic，都复位守卫位。
-    ///
-    /// 带上自己的开始时间：守卫超时被强制接管后，旧线程晚一点才结束时
-    /// **不能**把新跳转的状态一起清掉（否则新跳转期间隐藏判定会误以为空闲）。
-    struct NavGuard(std::time::Instant);
     impl Drop for NavGuard {
         fn drop(&mut self) {
-            if let Ok(mut g) = NAV_STARTED.lock() {
-                if g.as_ref() != Some(&self.0) {
-                    // 已被更新的跳转接管，不要动它的状态。
-                    return;
-                }
-                *g = None;
+            let mut active = NAV_STARTED.lock().unwrap();
+            if *active == Some(self.0) {
+                *active = None;
             }
-            NAVIGATING.store(false, Ordering::SeqCst);
         }
     }
 
@@ -246,20 +244,15 @@ mod imp {
         combo_edit: HWND,
         /// 任意 Edit（最后兜底）
         any_edit: HWND,
-        /// 确定 / 保存 / 打开按钮
-        ok: HWND,
     }
 
     unsafe extern "system" fn scan_tree(hwnd: HWND, lparam: LPARAM) -> i32 {
         let ctx = &mut *(lparam as *mut ScanCtx);
-        let class = get_class_name(hwnd);
-        let id = GetDlgCtrlID(hwnd);
-
-        if class == "Edit" {
+        if get_class_name(hwnd) == "Edit" && is_usable(hwnd) {
             if ctx.any_edit.is_null() {
                 ctx.any_edit = hwnd;
             }
-            if id == 0x0480 && ctx.id_edit.is_null() {
+            if GetDlgCtrlID(hwnd) == 0x0480 && ctx.id_edit.is_null() {
                 ctx.id_edit = hwnd;
             }
             // 父级为 ComboBox / ComboBoxEx32 时，极可能就是文件名框
@@ -277,21 +270,6 @@ mod imp {
             }
         }
 
-        if ctx.ok.is_null() {
-            if id == 1 {
-                ctx.ok = hwnd;
-            } else if class == "Button" {
-                // 仅在必要时才跨进程读文本（每次读都要发消息等目标线程处理）
-                let text = get_window_text(hwnd);
-                if text.contains("保存")
-                    || text.contains("打开")
-                    || text.contains("Save")
-                    || text.contains("Open")
-                {
-                    ctx.ok = hwnd;
-                }
-            }
-        }
         1
     }
 
@@ -307,7 +285,7 @@ mod imp {
 
     /// 按可靠性从高到低列出文件名输入框候选（已去重并过滤不可用控件）。
     ///
-    /// 顺序：控件 ID 0x0480 / 0x047C → DirectUI 五层链路 → 经典直接子控件 → 组合框 / 任意 Edit 兜底。
+    /// 仅在找不到标准输入框时尝试旧式对话框的 Edit，不能在跳转失败后改写搜索框。
     fn edit_candidates(dialog: HWND) -> Vec<HWND> {
         // 策略 1：递归扫描全树按控件 ID 定位（ID 最稳定，跳转后句柄会变但 ID 不变）。
         let mut scan = ScanCtx::default();
@@ -317,10 +295,8 @@ mod imp {
 
         // 策略 2：现代 Windows 10/11 IFileDialog 标准五层链路。
         // #32770 -> DUIViewWndClassName -> DirectUIHWND -> FloatNotifySink -> ComboBox -> Edit
-        // 拆成两组：带 Edit 子控件的可编辑组合框（文件名框）优先；
-        // 无 Edit 子控件的只读下拉（「保存类型」等）排到最后兜底。
+        // 没有 Edit 的只读下拉（「保存类型」等）不是文件名框。
         let mut dui_edits: Vec<HWND> = Vec::new();
-        let mut dui_readonly: Vec<HWND> = Vec::new();
         unsafe {
             let dui = FindWindowExW(dialog, 0 as HWND, w!("DUIViewWndClassName"), std::ptr::null::<u16>());
             if !dui.is_null() {
@@ -337,9 +313,7 @@ mod imp {
                             FindWindowExW(sink, 0 as HWND, w!("ComboBox"), std::ptr::null::<u16>());
                         if !combo.is_null() {
                             let edit = FindWindowExW(combo, 0 as HWND, w!("Edit"), std::ptr::null::<u16>());
-                            if edit.is_null() {
-                                dui_readonly.push(combo);
-                            } else {
+                            if !edit.is_null() {
                                 dui_edits.push(edit);
                             }
                         }
@@ -354,54 +328,53 @@ mod imp {
             }
         }
 
-        // 策略 3：经典对话框直接子控件（ID 0x0480 / 0x047C）。
-        let classic = unsafe {
-            let e = GetDlgItem(dialog, 0x0480);
-            if !e.is_null() {
-                e
-            } else {
-                let c = GetDlgItem(dialog, 0x047C);
-                if !c.is_null() {
-                    let sub = FindWindowExW(c, 0 as HWND, w!("Edit"), std::ptr::null::<u16>());
-                    if sub.is_null() {
-                        c
-                    } else {
-                        sub
-                    }
-                } else {
-                    0 as HWND
-                }
-            }
-        };
-
         let mut out: Vec<HWND> = Vec::new();
-        for cand in [scan.id_edit, scan.id_combo_edit]
-            .into_iter()
-            .chain(dui_edits)
-            .chain([classic, scan.combo_edit, scan.any_edit])
-            .chain(dui_readonly)
-        {
+        for cand in [scan.id_edit, scan.id_combo_edit].into_iter().chain(dui_edits) {
             if is_usable(cand) && !out.contains(&cand) {
                 out.push(cand);
+            }
+        }
+        if out.is_empty() {
+            if let Some(edit) = [scan.combo_edit, scan.any_edit].into_iter().find(|&h| is_usable(h)) {
+                out.push(edit);
             }
         }
         out
     }
 
-    /// 确定 / 保存 / 打开按钮。
-    fn find_ok_button(dialog: HWND) -> HWND {
-        let mut scan = ScanCtx::default();
-        unsafe {
-            EnumChildWindows(dialog, Some(scan_tree), &mut scan as *mut ScanCtx as LPARAM);
-        }
-        if !scan.ok.is_null() {
-            scan.ok
-        } else {
-            unsafe { GetDlgItem(dialog, 1) }
-        }
+    /// 对话框标题可由应用自定义。只认系统的输入框标签或明确的选目录按钮；
+    /// 认不出来时仍按打开 / 另存为处理，避免丢失用户输入的文件名。
+    fn is_folder_picker(dialog: HWND) -> bool {
+        let caption = |id, class: &str| {
+            let item = unsafe { GetDlgItem(dialog, id) };
+            if item.is_null()
+                || unsafe { IsWindowVisible(item) } == 0
+                || get_class_name(item) != class
+            {
+                return String::new();
+            }
+            get_window_text(item)
+        };
+        folder_captions(&caption(0x0442, "Static"), &caption(IDOK, "Button"))
     }
 
-
+    fn folder_captions(label: &str, button: &str) -> bool {
+        // 去掉中英文快捷键标记，如「文件夹(&F):」和「Select &Folder」。
+        fn normalize(text: &str) -> String {
+            let text = text.trim().trim_end_matches([':', '：']).trim_end();
+            let text = match text.rsplit_once("(&") {
+                Some((name, key)) if key.len() == 2 && key.ends_with(')') => name.trim_end(),
+                _ => text,
+            };
+            text.replace('&', "").to_ascii_lowercase()
+        }
+        // “打开”也常用来确认文件夹；明确的文件名标签或保存按钮才排除目录框。
+        match (normalize(label).as_str(), normalize(button).as_str()) {
+            ("文件名" | "file name", _) | (_, "保存" | "另存为" | "save" | "save as") => false,
+            ("文件夹" | "folder", _) | (_, "选择文件夹" | "select folder" | "choose folder") => true,
+            _ => false,
+        }
+    }
 
     pub fn probe_file_dialog(hwnd: HWND) -> bool {
         if hwnd.is_null() || get_class_name(hwnd) != "#32770" {
@@ -489,33 +462,25 @@ mod imp {
         }
     }
 
-    /// 读出对话框当前所在目录。
-    ///
-    /// 地址栏并不可靠：对话框停在「此电脑 > 文档」这类虚拟位置时，`ToolbarWindow32`
-    /// 的文本只有**叶子名**（"地址: Documents"），拿它当路径会得到相对路径，
-    /// 之后 `read_dir` 相对进程工作目录必然失败 —— 表现就是「当前目录子文件夹」
-    /// 这一轨（权重最高）一条都没有。所以按可靠性分层：
-    ///
-    /// 1. 地址栏给的是绝对路径 → 直接用（不查存在性，网络路径 exists() 会卡 SMB）；
-    /// 2. 叶子名能在用户目录里对上号 → 用（本地 `is_dir` 很快）；
-    /// 3. 我们最近亲手把这个对话框跳到过的目录 → 用（跳转后地址栏就变成虚拟位置了）。
-    pub fn extract_current_folder(dialog: HWND) -> Option<PathBuf> {
+    #[derive(Default)]
+    struct DialogAddress {
+        absolute: Option<PathBuf>,
+        leaf: Option<String>,
+    }
+
+    /// 只读地址栏，不用上次跳转记录推断本次是否到达。
+    fn read_address(dialog: HWND) -> Option<DialogAddress> {
         // 派工到真正执行之间目标可能已经销毁。空 HWND 不能交给 EnumChildWindows。
         if dialog.is_null() || unsafe { IsWindow(dialog) } == 0 {
             return None;
         }
-        struct SearchCtx {
-            absolute: Option<PathBuf>,
-            leaf: Option<String>,
-        }
-
         unsafe extern "system" fn enum_child(hwnd: HWND, lparam: LPARAM) -> i32 {
-            let ctx = &mut *(lparam as *mut SearchCtx);
+            let ctx = &mut *(lparam as *mut DialogAddress);
             let class = get_class_name(hwnd);
 
             if class == "ToolbarWindow32" {
                 let text = get_window_text(hwnd);
-                for prefix in ["地址: ", "Address: ", "地址:"] {
+                for prefix in ["地址:", "地址：", "Address:"] {
                     if let Some(rest) = text.strip_prefix(prefix) {
                         let trimmed = rest.trim();
                         if trimmed.is_empty() {
@@ -543,23 +508,23 @@ mod imp {
             1
         }
 
-        let mut ctx = SearchCtx {
-            absolute: None,
-            leaf: None,
-        };
+        let mut ctx = DialogAddress::default();
         unsafe {
-            EnumChildWindows(dialog, Some(enum_child), &mut ctx as *mut SearchCtx as LPARAM);
+            EnumChildWindows(dialog, Some(enum_child), &mut ctx as *mut DialogAddress as LPARAM);
         }
-        if let Some(p) = ctx.absolute {
+        Some(ctx)
+    }
+
+    /// 虚拟位置的地址栏可能只显示「文档」这样的叶子名，不能当成相对路径使用。
+    /// 搜索时优先用绝对路径，其次匹配用户目录，最后才回退到最近成功的跳转。
+    pub fn extract_current_folder(dialog: HWND) -> Option<PathBuf> {
+        let DialogAddress { absolute, leaf } = read_address(dialog)?;
+        if let Some(p) = absolute {
             logv!("[rove:dialog_jump] root via address bar: {:?}", p);
             return Some(p);
         }
-        if let Some(p) = ctx.leaf.as_deref().and_then(resolve_leaf) {
-            logv!(
-                "[rove:dialog_jump] root via leaf {:?} -> {:?}",
-                ctx.leaf,
-                p
-            );
+        if let Some(p) = leaf.as_deref().and_then(resolve_leaf) {
+            logv!("[rove:dialog_jump] root via leaf {:?} -> {:?}", leaf, p);
             return Some(p);
         }
         if let Some(p) = last_nav_dir(dialog) {
@@ -570,7 +535,7 @@ mod imp {
         if ROOT_FAIL_LOGGED.swap(key, Ordering::Relaxed) != key {
             logln!(
                 "[rove:dialog_jump] !! 解析不出对话框当前目录（地址栏 leaf={:?}）",
-                ctx.leaf
+                leaf
             );
         }
         None
@@ -689,7 +654,6 @@ mod imp {
     ///
     /// 不用 `SHGetFileInfoW(SHGFI_DISPLAYNAME)`：对目录它常返回空串。走
     /// `IShellItem::GetDisplayName(NORMALDISPLAY)` 才拿得到本地化名字。
-    #[cfg(windows)]
     fn display_name(dir: &Path) -> Option<String> {
         use windows::core::{PCWSTR, PWSTR};
         use windows::Win32::System::Com::CoTaskMemFree;
@@ -711,17 +675,11 @@ mod imp {
         }
     }
 
-    #[cfg(not(windows))]
-    fn display_name(_dir: &Path) -> Option<String> {
-        None
-    }
-
     /// 文件夹的**本地化**名字（`desktop.ini` 的 `LocalizedResourceName`），
     /// 也就是文件对话框地址栏/面包屑里显示的那一串（`Documents` → 「文档」）。
     ///
     /// 这是唯一跟对话框所见一致的名字来源：`IShellItem` 的 NORMALDISPLAY 在
     /// 英文文件名的情况下还是回英文。
-    #[cfg(windows)]
     fn localized_name(dir: &Path) -> Option<String> {
         use windows::core::PCWSTR;
         use windows::Win32::UI::Shell::{SHGetLocalizedName, SHLoadIndirectString};
@@ -754,13 +712,7 @@ mod imp {
         }
     }
 
-    #[cfg(not(windows))]
-    fn localized_name(_dir: &Path) -> Option<String> {
-        None
-    }
-
     /// 已知文件夹的真实路径（跟随用户的重定向设置）。
-    #[cfg(windows)]
     fn known_dirs() -> Vec<PathBuf> {
         use windows::Win32::System::Com::CoTaskMemFree;
         use windows::Win32::UI::Shell::{
@@ -791,12 +743,6 @@ mod imp {
         }
         out
     }
-
-    #[cfg(not(windows))]
-    fn known_dirs() -> Vec<PathBuf> {
-        Vec::new()
-    }
-
 
     /// 用户目录下的一层子目录（名字是英文，显示名可能是中文）。
     fn profile_children(profile: &Path) -> Vec<PathBuf> {
@@ -834,7 +780,7 @@ mod imp {
     }
 
     /// 触发对话框接受。
-    fn trigger_accept(dialog: HWND, _ok_btn: HWND) {
+    fn trigger_accept(dialog: HWND) -> bool {
         unsafe {
             // 直接向对话框发送 IDOK 命令，不再依赖按钮句柄（跨线程句柄极易失效）
             PostMessageW(
@@ -842,193 +788,166 @@ mod imp {
                 WM_COMMAND,
                 (BN_CLICKED << 16 | IDOK as u32) as usize,
                 0,
-            );
+            ) != 0
         }
     }
 
-    /// 还原原始文件名。
-    ///
-    /// 跳转后 DirectUI 子树会重建、旧句柄可能失效，因此需**重新查找**文件名框；
-    /// 且候选里可能混入只读下拉（「保存类型」等），必须逐个试写直到真正写进去，
-    /// 否则还原会静默失败（表现为文件名停在对话框初始值）。
-    fn restore_filename(dialog: HWND, preferred: HWND, name: &str) {
-        if name.is_empty() {
-            return;
-        }
-        // 1) 优先复用刚成功注入的那个控件，避免再次选错
-        if is_usable(preferred) && set_window_text(preferred, name) {
-            unsafe {
-                SendMessageW(preferred, EM_SETSEL, 0, -1);
-            }
-            return;
-        }
-        // 2) 回退：重新查找，逐个试写
-        for edit in edit_candidates(dialog) {
-            if set_window_text(edit, name) {
-                unsafe {
-                    SendMessageW(edit, EM_SETSEL, 0, -1);
-                }
-                return;
-            }
-        }
-        logv!("[rove:dialog_jump] filename restore failed: no writable edit");
-    }
-
-    /// 驱动对话框跳转（Win32 消息流）。
-    ///
-    /// 跳转会让 DirectUI 子树重建（句柄失效、枚举顺序也会变），因此：
-    /// 1) 注入前用「写入 + 读回」校验候选控件，排除僵尸 / 隐藏 Edit；
-    /// 2) 触发后等待目录加载，若文件名框仍持有注入的路径说明没跳成功，换下一个候选；
-    /// 3) 还原文件名时重新查找控件。
-    pub fn navigate_dialog(dialog: HWND, target_dir: &Path) -> Result<(), String> {
-        if !target_dir.exists() {
-            return Err("目标目录不存在".into());
-        }
-        // 并发守卫：连点 / 回车 + 点击会让多个线程同时改写文件名框、各自触发确认并还原，
-        // 目录与文件名都不可预测。已在进行中则直接放弃本次。
-        if NAVIGATING.swap(true, Ordering::SeqCst) {
-            let age = nav_age_ms().unwrap_or(0);
-            if age < NAV_TIMEOUT_MS {
-                logln!(
-                    "[rove:dialog_jump] 跳转被拒绝：上一个跳转仍在进行中（{}ms）",
-                    age
-                );
-                return Err("已有跳转进行中".into());
-            }
-            // 超时：上一个线程卡死了（对话框进程挂起等）。这里不能继续沉默 ——
-            // 否则用户会觉得「只成功跳转一次，之后再点都没反应」。
-            logln!(
-                "!! [rove:dialog_jump] 上一个跳转已卡住 {}ms，强制接管本次跳转",
-                age
-            );
-        }
-        // 记下本次跳转的开始时间：既是超时判定的基准，也是本线程守卫的身份。
-        let started = std::time::Instant::now();
-        if let Ok(mut g) = NAV_STARTED.lock() {
-            *g = Some(started);
-        }
-        let nav_pid = {
-            let mut pid = 0u32;
-            unsafe {
-                GetWindowThreadProcessId(dialog, &mut pid);
-            }
-            pid
+    /// DirectUI 可能在切换目录时重建输入框，旧句柄不可再用。
+    fn read_edit(dialog: HWND, preferred: HWND) -> Option<(HWND, String)> {
+        let edit = if is_usable(preferred) && unsafe { IsChild(dialog, preferred) } != 0 {
+            preferred
+        } else {
+            edit_candidates(dialog).into_iter().next()?
         };
-        let nav_target = target_dir.to_path_buf();
+        Some((edit, try_window_text(edit)?))
+    }
 
-        // 末尾反斜杠：Windows 对话框识别到目录后直接跳转，而不是当成文件名保存
-        let mut target_str = target_dir.to_string_lossy().into_owned();
-        if !target_str.ends_with('\\') {
-            target_str.push('\\');
+    fn restore_filename(edit: HWND, name: &str) {
+        if set_window_text(edit, name) && !name.is_empty() {
+            send_sync(edit, EM_SETSEL, 0, -1, 100);
         }
+    }
 
-        // 候选枚举 / 按钮查找较耗时（递归枚举 + 跨进程读文本），且会与文件对话框同进程交互，
-        // 放进后台线程，避免点击瞬间主线程卡顿。
-        let dialog_as = dialog as usize;
+    // 文件框有时重置为空，有时回到应用提供的默认名。记下首次重置值，
+    // 目录加载完成后若内容又变了，说明用户已经选择文件或输入新名字。
+    fn wait_for_reset(dialog: HWND, edit: HWND, target: &str) -> Option<String> {
+        let start = Instant::now();
+        let settle = Duration::from_millis(400);
+        loop {
+            if let Some((_, text)) = read_edit(dialog, edit) {
+                if text.trim_end_matches('\\') != target.trim_end_matches('\\') {
+                    std::thread::sleep(settle.saturating_sub(start.elapsed()));
+                    return Some(text);
+                }
+            }
+            if start.elapsed() >= settle || !is_usable(dialog) {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    fn should_restore(folder_picker: bool, original: &str, reset: &str, now: &str) -> bool {
+        !folder_picker && !original.is_empty() && original != reset && now == reset
+    }
+
+    fn drive_dialog(dialog: HWND, target: &str, guard: &NavGuard) -> bool {
+        unsafe { SetForegroundWindow(dialog) };
+        std::thread::sleep(Duration::from_millis(50));
+        let folder_picker = is_folder_picker(dialog);
+        for edit in edit_candidates(dialog).into_iter().take(3) {
+            if !guard.current() || !is_usable(dialog) {
+                return false;
+            }
+            let Some(original) = try_window_text(edit) else {
+                continue;
+            };
+            let reset = if set_window_text(edit, target) && trigger_accept(dialog) {
+                wait_for_reset(dialog, edit, target)
+            } else {
+                None
+            };
+            // 仅靠输入变化会把「确认被忽略后用户自己改名」误判为跳转成功。
+            // 地址栏能给出绝对路径时以它为准，虚拟位置仍需依赖输入框的重置。
+            let address = read_address(dialog).and_then(|a| a.absolute);
+            if !guard.current() || !is_usable(dialog) {
+                return false;
+            }
+            let Some((current, now)) = read_edit(dialog, edit) else {
+                return false;
+            };
+            if now.trim_end_matches('\\') == target.trim_end_matches('\\') {
+                // 确认失败：只撤销本次写入，原来为空也不能留下临时路径。
+                restore_filename(current, &original);
+                continue;
+            }
+            let Some(reset) = reset else { continue };
+            if address.is_some_and(|p| !crate::fs::dir::same_path_loose(&p, Path::new(target))) {
+                return false;
+            }
+            if should_restore(folder_picker, &original, &reset, &now) {
+                restore_filename(current, &original);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// 只在界面线程预留跳转。检查目录（尤其是失联的网络共享）及写历史均在后台。
+    pub fn navigate_dialog(dialog: HWND, target_dir: &Path) -> Result<(), String> {
+        let guard = NavGuard::acquire().ok_or("已有跳转进行中")?;
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(dialog, &mut pid) };
+        let hwnd = dialog as isize;
+        let path = target_dir.to_path_buf();
         std::thread::spawn(move || {
-            let _guard = NavGuard(started);
-            let dialog = dialog_as as HWND;
-            logln!("[rove:dialog_jump] thread started for target: {}", target_str);
-            let candidates: Vec<usize> =
-                edit_candidates(dialog).into_iter().map(|h| h as usize).take(3).collect();
-            if candidates.is_empty() {
-                logln!(
-                    "!! [rove:dialog_jump] 跳转失败：对话框里找不到文件名输入框（句柄可能已失效） dialog={:#x}",
-                    dialog as usize
-                );
+            use std::io::ErrorKind::{NotADirectory, NotFound};
+
+            let metadata = path.metadata();
+            if !guard.current() {
                 return;
             }
-            // 强制抢回前台焦点，防止后台消息被文件对话框忽略
-            unsafe {
-                SetForegroundWindow(dialog);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-
-            // (实际跳转成功的控件句柄, 原始文件名)
-            let mut restore: Option<(HWND, String)> = None;
-            // 首个候选的原始名：全部候选失败时回退用，避免吃掉用户已输入的文件名
-            let first_edit = *candidates.first().unwrap() as HWND;
-            let first_name = if is_usable(first_edit) {
-                get_window_text(first_edit)
-            } else {
-                String::new()
-            };
-
-            for (idx, cand) in candidates.iter().enumerate() {
-                let edit = *cand as HWND;
-                if !is_usable(edit) {
-                    continue;
+            match metadata {
+                Ok(meta) if meta.is_dir() => {}
+                Err(e) if !matches!(e.kind(), NotFound | NotADirectory) => {
+                    logv!("[rove:dialog_jump] 目标目录暂不可用：{}", e);
+                    return;
                 }
-
-                // 1. 记下原本文件名（必须在注入动作之前）
-                let original_name = get_window_text(edit);
-                logv!(
-                    "[rove:dialog_jump] navigating dialog={:#x}, edit_ctrl={:#x}, filename={:?}",
-                    dialog as usize,
-                    edit as usize,
-                    original_name
-                );
-
-                // 每次尝试前，重新找一次确认按钮（防止上一轮跳转导致按钮重建失效）
-                let current_ok_btn = find_ok_button(dialog);
-
-                // 2. 注入带尾斜杠的目标目录路径 + 触发跳转
-                set_window_text(edit, ""); // 先清空，打破旧的 UI 状态
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                if !set_window_text(edit, &target_str) {
-                    logv!("[rove:dialog_jump] candidate #{} rejected: write failed", idx);
-                    continue;
+                _ => {
+                    if !crate::fs::dir::is_remote_path(&path) {
+                        crate::search::jump::forget(&path);
+                    }
+                    return;
                 }
-                trigger_accept(dialog, current_ok_btn);
-
-                // 3. 等待系统加载目标目录
-                std::thread::sleep(std::time::Duration::from_millis(400));
-
-                // 4. 校验：跳转成功后文件名框会被清空/重置；仍持有注入路径说明没跳成
-                if get_window_text(edit).trim_end_matches('\\')
-                    == target_str.trim_end_matches('\\')
-                {
-                    logv!("[rove:dialog_jump] candidate #{} did not navigate", idx);
-                    set_window_text(edit, "");
-                    continue;
-                }
-                restore = Some((edit, original_name));
-                // 只有真的跳成功了才记：失败时记下来，下一次「当前目录」解析
-                // 就会跑到一个对话框根本没到达过的目录上。
-                if let Ok(mut g) = LAST_NAV.lock() {
-                    *g = Some((
-                        dialog as isize,
-                        nav_pid,
-                        nav_target.clone(),
-                        std::time::Instant::now(),
-                    ));
-                }
-                break;
             }
-
-            // 5. 还原文件名；全部失败时回退首个候选的原始名
-            if restore.is_none() && !first_name.is_empty() {
-                restore_filename(dialog, first_edit, &first_name);
-            } else if let Some((edit, name)) = restore.as_ref() {
-                restore_filename(dialog, *edit, name);
+            let dialog = hwnd as HWND;
+            let mut current_pid = 0;
+            unsafe { GetWindowThreadProcessId(dialog, &mut current_pid) };
+            if pid == 0 || current_pid != pid || !target_still_valid(dialog) {
+                return;
             }
-            unsafe {
-                SetForegroundWindow(dialog);
+            // 尾斜杠让系统把它当作目录，而不是待保存的文件名。
+            let mut target = path.to_string_lossy().into_owned();
+            if !target.ends_with('\\') {
+                target.push('\\');
             }
-            if restore.is_none() {
-                logln!(
-                    "!! [rove:dialog_jump] 跳转未生效：{} 个候选控件都没能驱动对话框",
-                    candidates.len()
-                );
+            if !drive_dialog(dialog, &target, &guard) {
+                logln!("!! [rove:dialog_jump] 跳转未生效");
+                return;
             }
-            logv!(
-                "[rove:dialog_jump] navigation completed, filename restored: {}",
-                restore.as_ref().map(|(_, n)| n.as_str()).unwrap_or("")
-            );
-            logv!("[rove:dialog_jump] thread completed, NavGuard released");
+            if let Ok(mut last) = LAST_NAV.lock() {
+                *last = Some((hwnd, pid, path.clone(), Instant::now()));
+            }
+            drop(guard);
+            crate::search::jump::record_history(&path);
         });
-
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn folder_picker_uses_controls_not_the_application_title() {
+            assert!(folder_captions("文件夹(&F)：", "打开(&O)"));
+            assert!(folder_captions("&Folder:", "Use"));
+            assert!(folder_captions("", "Select &Folder"));
+            assert!(!folder_captions("File &name:", "Choose folder"));
+            assert!(!folder_captions("文件夹:", "保存(&S)"));
+            assert!(!folder_captions("", "Open"));
+            assert!(!folder_captions("", ""));
+        }
+
+        #[test]
+        fn restore_only_an_unchanged_file_dialog_reset() {
+            assert!(should_restore(false, "typed", "", ""));
+            assert!(should_restore(false, "typed", "default", "default"));
+            assert!(!should_restore(false, "typed", "default", "new"));
+            assert!(!should_restore(false, "typed", "default", ""));
+            assert!(!should_restore(true, "before", "after", "after"));
+            assert!(!should_restore(true, "before", "after", "child"));
+        }
     }
 
     /// 获取对话框的精确可视边界，并判定吸附位置（bottom 或 top）。
