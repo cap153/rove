@@ -535,12 +535,12 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
             file-list.set-col-widths(n, m, t, s, p);
         }
     }
-    /// 清掉某一栏的悬停路径浮层（换模型 / 切视图时调用，见 FileList.clear-path-tip）。
-    public function clear-path-tip(pane: int) {
+    /// 清除指定行的名称和路径悬停；换模型或切视图时传 -1 清除整栏。
+    public function clear-file-hover(pane: int, idx: int) {
         if (pane == 1) {
-            file-list-right.clear-path-tip();
+            file-list-right.clear-hover(idx);
         } else {
-            file-list.clear-path-tip();
+            file-list.clear-hover(idx);
         }
     }
     // 在 Slint 侧切换“名称列窗口自适应”开关（见 FileList.set-auto-col-widths 说明）。
@@ -701,14 +701,13 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
     /// 仅在用户拖拽结束时上报（落盘用）；窗口尺寸变化导致的被动收缩不上报。
     callback sidebar_width_changed(float);
     callback file_row_pointer_event(index: int, event: PointerEvent, x: length, y: length, on_name: bool);
-    callback file_name_overlay_clicked(pane: int, owner: int, hit: int, x: length, y: length);
-    callback file_name_overlay_right_clicked(pane: int, owner: int, hit: int, x: length, y: length);
-    callback file_overlay_hover(pane: int, inside: bool);
-    /// 图标格子悬停（pane, 显示索引；index=-1 表示离开格子）。
-    callback file_hover_row(pane: int, index: int);
+    out property <int> file-hover-row: file-list.name-hover-index;
+    out property <int> file-hover-row-right: root.is-split ? file-list-right.name-hover-index : -1;
+    callback file-hover-changed();
+    changed file-hover-row => { root.file-hover-changed(); }
+    changed file-hover-row-right => { root.file-hover-changed(); }
     /// Ctrl+滚轮切换视图；返回 true 表示已消费滚轮事件。
     callback file_wheel_view(delta_y: length) -> bool;
-    callback file_row_double_clicked(index: int);
     callback file_header_clicked(key: string);
     /// 「类型」表头小箭头：打开筛选下拉（窗格号）。
     callback file_type_filter_open(pane: int);
@@ -731,8 +730,8 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
     callback file_name_debug(pane: int, info: string, name: string);
     /// 排查用：列表/滚动条宽度几何。
     callback file_sb_debug(pane: int, info: string);
-    /// 重命名输入内容变了（Rust 用它把超长名字截到 Windows 上限）。
-    callback file_rename_text_changed(pane: int, text: string);
+    /// Rust 从共享的重命名状态读取栏号和编辑文本。
+    callback file_rename_text_changed();
     // 分屏右栏滚动 / 分隔条比例落盘
     callback file_scroll_changed_right(offset: length);
     callback split_ratio_changed(ratio: float);
@@ -1850,13 +1849,6 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                         }
                         root.file_row_pointer_event(index, event, x, y, on_name);
                     }
-                    name_overlay_clicked(owner, hit, x, y) => { root.file_name_overlay_clicked(0, owner, hit, x, y); }
-                    name_overlay_right_clicked(owner, hit, x, y) => { root.file_name_overlay_right_clicked(0, owner, hit, x, y); }
-                    overlay-hover(inside) => { root.file_overlay_hover(0, inside); }
-                    hover_row(index) => { root.file_hover_row(0, index); }
-                    row_double_clicked(index) => {
-                        root.file_row_double_clicked(index);
-                    }
                     mouse-left-pressed: root.mouse-left-pressed;
                     single-selection: root.file-single-selection;
                     show-path-tip: root.file-path-tip;
@@ -1899,9 +1891,7 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                     sb_debug(info) => {
                         root.file_sb_debug(0, info);
                     }
-                    rename_text_changed(t) => {
-                        root.file_rename_text_changed(0, t);
-                    }
+                    rename_text_changed => { root.file_rename_text_changed(); }
                     background_pointer_event(event, x, y) => {
                         if (event.kind == PointerEventKind.down) {
                             root.clear-all-focus();
@@ -2032,13 +2022,6 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                                 root.file_row_pointer_event(index, event, x, y, on_name);
                             }
                         }
-                        name_overlay_clicked(owner, hit, x, y) => { root.file_name_overlay_clicked(1, owner, hit, x, y); }
-                        name_overlay_right_clicked(owner, hit, x, y) => { root.file_name_overlay_right_clicked(1, owner, hit, x, y); }
-                        overlay-hover(inside) => { root.file_overlay_hover(1, inside); }
-                        hover_row(index) => { root.file_hover_row(1, index); }
-                        row_double_clicked(index) => {
-                            root.file_row_double_clicked(index);
-                        }
                         mouse-left-pressed: root.mouse-left-pressed;
                         single-selection: root.file-single-selection-right;
                         show-path-tip: root.file-path-tip-right;
@@ -2082,9 +2065,7 @@ out property <length> row-height-out-right: file-list-right.row-height-out;
                         sb_debug(info) => {
                             root.file_sb_debug(1, info);
                         }
-                        rename_text_changed(t) => {
-                            root.file_rename_text_changed(1, t);
-                        }
+                        rename_text_changed => { root.file_rename_text_changed(); }
                         background_pointer_event(event, x, y) => {
                             if (event.kind == PointerEventKind.down) {
                                 root.clear-all-focus();

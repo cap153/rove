@@ -1060,9 +1060,22 @@ fn global_dir_sizes() -> &'static Mutex<DirSizeStore> {
     GLOBAL_DIR_SIZES.get_or_init(|| Mutex::new(DirSizeStore::new()))
 }
 
-/// 图标视图浮层签名：(选中项索引, 框宽, 行哈希, 名字哈希,
-/// 悬停项索引, 悬停框宽, 悬停行哈希)。
-type ExpandSig = (i32, u32, u64, u64, i32, u32, u64);
+/// 缓存切行前的输入。选中与悬停各自比较，移动鼠标不必重建重命名框的行模型。
+#[derive(Default)]
+struct ExpandCache {
+    selected: Option<ExpandTarget>,
+    hover: Option<ExpandTarget>,
+}
+
+#[derive(PartialEq)]
+struct ExpandTarget {
+    index: i32,
+    name: SharedString,
+    parts: Vec<(String, bool)>,
+    renaming: bool,
+    base_box: f32,
+    box_w: f32,
+}
 
 /// 「独立视图和排序」打开后，没记过的目录默认用哪种视图。
 const DEFAULT_VIEW: &str = "details";
@@ -1538,12 +1551,8 @@ pub struct App {
     rows_sig: Option<(u64, usize, usize, usize)>,
     /// 右分屏同名指纹：右栏重命名期间也要抑制无谓的行模型重建。
     rows_sig_right: Option<(u64, usize, usize, usize)>,
-    /// 图标视图展开浮层的签名（索引 / 框宽 / 行内容哈希，左右各一份）。
-    /// 未变时跳过重建嵌套 ModelRc 与 set —— 本函数每帧都会走到。
-    /// 图标视图浮层签名：(选中项索引, 框宽, 行哈希, 名字哈希,
-    /// 悬停项索引, 悬停框宽, 悬停行哈希)。悬停单独占一格，因为它与选中项
-    /// 是两层独立浮层，不能共用一个索引。
-    expand_sig: Option<[ExpandSig; 2]>,
+    /// 左右栏上一次实际下发的展开目标，含重命名中的实时文本。
+    expand_cache: [ExpandCache; 2],
     /// 侧边栏条目行的窗口逻辑矩形（key = `SidebarItem.id`）。
     /// 独立借用，便于布局回调在 App 被借用期间同步上报。
     #[cfg(windows)]
@@ -1603,15 +1612,10 @@ pub struct App {
     /// 中/大/超大图标视图「展开名称」浮层的定位缓存：每栏记住上次
     /// （目标路径 → 显示行号）。先用它验一次，命中就不必扫整个显示列表。
     expand_row_cache: [Option<(PathBuf, i32)>; 2],
-    /// 图标视图鼠标悬停的格子显示索引（分屏各一份，-1 = 无）。
-    hover_display_index: [i32; 2],
-    /// 鼠标是否压在展开的完整名浮层上（分屏各一份）。
-    /// 浮层盖住名称区：鼠标下移到文件名上时格子自己的 hover 会变 false，
-    /// 若不拦住就会「浮层消失 → 鼠标落回格子 → 浮层重现」来回闪。
-    overlay_hovered: [bool; 2],
-    /// 格子自己的 hover 上报值（-1 = 指针不在任何格子上）。
-    /// 与 overlay_hovered 取或，决定最终悬停索引。
-    cell_hovered: [i32; 2],
+    /// 悬停变化发生在借用期间时，由主轮询读取两栏最新的目标。
+    expand_refresh_pending: Rc<std::cell::Cell<bool>>,
+    /// 编辑回调重入时，长度检查与展开行刷新都要补做。
+    rename_edit_pending: Rc<std::cell::Cell<bool>>,
     /// 名称浮层诊断日志的节流签名（视图 / 分屏）——**左右各一格**。
     ///
     /// 单格会被两个分屏互相顶掉：pane 0 打完 pane 1 打，下一次回到 pane 0 时
@@ -2131,7 +2135,7 @@ impl App {
             col_layout_cache: std::cell::RefCell::new([None, None]),
             rows_sig: None,
             rows_sig_right: None,
-            expand_sig: None,
+            expand_cache: Default::default(),
             #[cfg(windows)]
             sidebar_rects: std::rc::Rc::new(std::cell::RefCell::new(
                 std::collections::HashMap::new(),
@@ -2155,9 +2159,8 @@ impl App {
             scroll_to_pane: None,
             pending_shell_new_rename: None,
             expand_row_cache: [None, None],
-            hover_display_index: [-1, -1],
-            overlay_hovered: [false, false],
-            cell_hovered: [-1, -1],
+            expand_refresh_pending: Rc::new(std::cell::Cell::new(false)),
+            rename_edit_pending: Rc::new(std::cell::Cell::new(false)),
             tip_log_sig: [None, None],
             crumb_log_sig: None,
             collay_sig: [None, None],
@@ -5635,6 +5638,8 @@ mod tests {
             index: i,
             name: format!("row{i}").into(),
             path_text: format!("C:\\row{i}").into(),
+            row_name_lines: 1,
+            plain_inline: false,
             type_text: "txt".into(),
             size_text: "10 B".into(),
             modified_text: "2024-01-01 00:00".into(),
@@ -5704,6 +5709,17 @@ mod tests {
         assert_eq!(rows_to_patch(Some(&prev), &c, &changed, 2), Some(vec![0]));
     }
 
+    #[test]
+    fn rows_to_patch_reacts_to_name_layout() {
+        let c = ctx("C:\\a", 1);
+        let mut stamps = vec![stamp(0, 0), stamp(1, 0)];
+        let prev = diff_state(c.clone(), stamps.clone());
+        // 相邻长名影响整排的大小行位置；多列中列宽变化会改变行内高亮。
+        stamps[0].row_name_lines = 3;
+        stamps[1].plain_inline = true;
+        assert_eq!(rows_to_patch(Some(&prev), &c, &stamps, 2), Some(vec![0, 1]));
+    }
+
     /// 缩略图缓存淘汰：挑最久未用的那条（命中路径不再维护顺序表）。
     #[test]
     fn lru_victim_picks_least_recently_used() {
@@ -5743,6 +5759,170 @@ mod tests {
             expand_locate(&pane, std::path::Path::new("zzz.txt"), &mut cache),
             None
         );
+    }
+
+    #[test]
+    fn grid_name_hover_after_caption_click() {
+        use slint::platform::{update_timers_and_animations, PointerEventButton, WindowEvent};
+        use slint::LogicalPosition;
+
+        let mut app = search_ui_tests::headless_app();
+        let ui = app.ui.clone_strong();
+        ui.window().set_size(slint::PhysicalSize::new(1200, 760));
+        let pane = app.state.active_mut().active_mut();
+        pane.path = Some(PathBuf::from("C:/folder"));
+        pane.view_mode = "icons-medium".into();
+        ui.set_view_mode(pane.view_mode.clone().into());
+        let name = "long-filename-for-hover-expansion-".repeat(4) + "test.txt";
+        pane.entries = vec![crate::fs::dir::test_entry(&name, false, 0)];
+        pane.rebuild_display();
+        ui.set_file_total(1);
+        let batch = |name: &str, thumb| RowBatch {
+            rows: vec![FileRow { name: name.into(), path: name.into(), ..Default::default() }],
+            stamps: vec![RowStamp { name: name.into(), path_text: name.into(), ..stamp(0, thumb) }],
+            name_w_q: 200,
+        };
+        app.write_rows(0, batch(&name, 0));
+        update_timers_and_animations();
+        let app = Rc::new(RefCell::new(app));
+        wire_callbacks(&app);
+
+        let send = |event| {
+            ui.window().dispatch_event(event);
+            update_timers_and_animations();
+        };
+        // 用地址栏退出编辑确认点击确实落在标题栏空白区。
+        ui.set_path_editing(true);
+        let position = LogicalPosition::new(600., 18.);
+        let button = PointerEventButton::Left;
+        send(WindowEvent::PointerMoved { position });
+        assert!(ui.get_path_editing());
+        send(WindowEvent::PointerPressed { position, button });
+        send(WindowEvent::PointerReleased { position, button });
+        assert!(!ui.get_path_editing());
+
+        // 用实际命中测试定位首格，不依赖标题栏和工具栏高度。
+        let x = ui.get_sidebar_w() + ui.get_grid_gap_out() + ui.get_cell_w_out() / 2.;
+        let top = (0..760)
+            .find(|&y| ui.invoke_get_drop_target(x, y as f32).row_data(1) == Some(0))
+            .expect("首格应在视口内") as f32;
+        let hover = |x, dy, expected| {
+            send(WindowEvent::PointerMoved {
+                position: LogicalPosition::new(x, top + dy),
+            });
+            assert_eq!(ui.get_file_hover_row(), expected, "目标行，dy={dy}");
+            assert_eq!(ui.get_file_hover_expand_index(), expected, "浮层，dy={dy}");
+        };
+        hover(x, 30., -1); // 从上方先经过缩略图
+        hover(x, 80., 0); // 首次移到名称，无需先离开格子
+        hover(x, 30., -1);
+        hover(x, ui.get_cell_h_out() - 8., 0); // 从缩略图直接移到名称下方
+        hover(x, -10., -1);
+        hover(x, 80., 0); // 离开后直接进入名称
+
+        // 滚动清除悬停后，即使只横向移动，也要重新命中。
+        ui.invoke_clear_file_hover(0, -1);
+        update_timers_and_animations();
+        assert_eq!(ui.get_file_hover_expand_index(), -1);
+        hover(x + 1., 80., 0);
+
+        // 增量补图不能打断悬停，同一位置换成另一个文件则要清掉旧目标。
+        app.borrow_mut().write_rows(0, batch(&name, 1));
+        update_timers_and_animations();
+        assert_eq!(ui.get_file_hover_row(), 0);
+        let replacement = format!("new-{name}");
+        {
+            let mut app = app.borrow_mut();
+            let pane = app.state.active_mut().active_mut();
+            pane.entries[0] = crate::fs::dir::test_entry(&replacement, false, 0);
+            pane.rebuild_display();
+            app.write_rows(0, batch(&replacement, 0));
+        }
+        update_timers_and_animations();
+        assert_eq!(ui.get_file_hover_row(), -1);
+        assert_eq!(ui.get_file_hover_expand_index(), -1);
+        hover(x + 2., 80., 0);
+    }
+
+    #[test]
+    fn grid_cancel_rename_restores_expanded_name() {
+        let mut app = search_ui_tests::headless_app();
+        let ui = app.ui.clone_strong();
+        let name = "long-filename-".repeat(9) + "test.txt";
+        let path = PathBuf::from(&name);
+        let pane = app.state.active_mut().active_mut();
+        pane.view_mode = "icons-medium".into();
+        ui.set_view_mode(pane.view_mode.clone().into());
+        pane.entries = vec![crate::fs::dir::test_entry(&name, false, 0)];
+        pane.rebuild_display();
+        pane.selection.insert(path.clone());
+        let app = Rc::new(RefCell::new(app));
+        wire_callbacks(&app);
+        app.borrow_mut().begin_rename(&path);
+        assert_eq!(ui.get_file_expand_index(), 0);
+        let expanded = || {
+            let mut text = String::new();
+            for line in ui.get_file_expand_lines().iter() {
+                for part in line.parts.iter() {
+                    text.push_str(&part.text);
+                }
+            }
+            text
+        };
+        // 模拟 TextInput 的双向绑定与 edited 回调，紧接着按 Esc，不等下一轮刷新。
+        ui.set_rename_text("edit.txt".into());
+        ui.invoke_file_rename_text_changed();
+        assert_eq!(expanded(), "edit.txt");
+        ui.invoke_file_rename_cancelled();
+        assert_eq!(ui.get_file_expand_index(), 0);
+        assert_eq!(expanded(), name);
+
+        // 超限退出也必须恢复原名，不能把编辑中的行留在选中层。
+        app.borrow_mut().begin_rename(&path);
+        ui.set_rename_text("x".repeat(MAX_FILE_NAME_UNITS).into());
+        ui.invoke_file_rename_text_changed();
+        assert!(!ui.get_rename_path().is_empty());
+        ui.set_rename_text("x".repeat(MAX_FILE_NAME_UNITS + 1).into());
+        ui.invoke_file_rename_text_changed();
+        assert!(ui.get_rename_path().is_empty());
+        assert_eq!(expanded(), name);
+    }
+
+    #[test]
+    fn grid_recycle_expansion_keeps_highlights_for_the_selected_row() {
+        let mut app = search_ui_tests::headless_app();
+        let pane = app.state.active_mut().active_mut();
+        pane.view_mode = "icons-medium".into();
+        app.ui.set_view_mode(pane.view_mode.clone().into());
+        let name = "long-filename-".repeat(9) + "match.txt";
+        let original = PathBuf::from("C:/folder").join(&name);
+        // 同一个文件删除两次，原路径相同，内部标识与显示行号不同。
+        pane.entries = ["item-1", "item-2"].map(|id| {
+            let mut entry = crate::fs::dir::test_entry(&name, false, 0);
+            entry.path = id.into();
+            entry.original_path = Some(original.clone());
+            entry
+        }).into();
+        pane.rebuild_display();
+        pane.selection.insert(PathBuf::from("item-2"));
+        let mut row = FileRow {
+            name: name.as_str().into(),
+            path: original.to_string_lossy().as_ref().into(),
+            ..Default::default()
+        };
+        let first = row.clone();
+        row.index = 1;
+        row.tip_parts = ModelRc::new(VecModel::from(vec![
+            NamePart { text: name.trim_end_matches("match.txt").into(), hl: false },
+            NamePart { text: "match".into(), hl: true },
+            NamePart { text: ".txt".into(), hl: false },
+        ]));
+        app.ui.set_file_rows(ModelRc::new(VecModel::from(vec![first, row])));
+        app.sync_expand_targets();
+        assert_eq!(app.ui.get_file_expand_index(), 1);
+        assert!(app.ui.get_file_expand_lines().iter().any(|line| {
+            line.parts.iter().any(|part| part.hl && part.text == "match")
+        }));
     }
 
     /// 新建会话时初始路径只能顶掉「那个还没列举过的默认此电脑标签」。
@@ -6539,8 +6719,8 @@ mod tests {
     fn grid_row_lines_keep_highlight_unless_translated() {
         let parts = vec![("Video".to_string(), true), ("Assets".to_string(), false)];
         let layout = grid_display_lines(&parts, 200.0, 3);
-        let kept = grid_row_lines(&layout, "VideoAssets", "VideoAssets", 200.0);
-        assert_eq!(kept, layout, "显示名未变时不该重排");
+        let kept = grid_row_lines(&parts, "VideoAssets", "VideoAssets", 200.0);
+        assert_eq!(kept, layout, "显示名未变时应按原分段切行");
         assert!(
             kept
                 .iter()
@@ -6548,7 +6728,7 @@ mod tests {
             "高亮标记丢了: {kept:?}"
         );
         // 卷标被翻译：段文本对不上，按纯文本重排。
-        let tr = grid_row_lines(&layout, "本地磁盘 (C:)", "OS (C:)", 200.0);
+        let tr = grid_row_lines(&parts, "本地磁盘 (C:)", "OS (C:)", 200.0);
         assert!(
             tr.iter().all(|l| l.iter().all(|(_, hl)| !*hl)),
             "翻译后的名字不该带旧的高亮段: {tr:?}"
@@ -7116,8 +7296,8 @@ impl App {
             }
         }
         // 切视图后格子布局全变，旧的悬停浮层不能再指下去。
-        self.ui.invoke_clear_path_tip(0);
-        self.ui.invoke_clear_path_tip(1);
+        self.ui.invoke_clear_file_hover(0, -1);
+        self.ui.invoke_clear_file_hover(1, -1);
         self.repaint_after_state_change();
     }
 
@@ -10058,6 +10238,7 @@ impl App {
             self.ui.set_file_total_right(0);
             self.row_diff_right = None;
             if self.ui.get_file_rows_right().row_count() != 0 {
+                self.ui.invoke_clear_file_hover(1, -1);
                 self.ui
                     .set_file_rows_right(ModelRc::new(VecModel::from(Vec::<FileRow>::new())));
             }
@@ -10129,310 +10310,101 @@ impl App {
         }
     }
 
-    /// 算出图标视图“展开名称层”的目标：正在重命名的条目，或本栏只选中一个条目时。
-    ///
-    /// 给出的是**绝对显示索引**（与 `FileRow.index` 同一坐标系）。
-    /// 只在中/大/超大图标视图生效——小图标视图是横排单行，保持原样。
-    /// 另外顺带下发“重命名行号”（详细信息 / 列表 / 小图标的固定浮层要用）。
-    fn sync_expand_targets(&mut self) {
-        self.sync_rename_row();
-        let grid = [
-            is_grid_icons_view(&self.pane_view_mode(0)),
-            is_grid_icons_view(&self.pane_view_mode(1)),
-        ];
-        if !grid[0] && !grid[1] {
-            self.ui.set_file_expand_index(-1);
-            self.ui.set_file_expand_name(SharedString::default());
-            self.ui.set_file_expand_box_w(0.0);
-            self.ui.set_file_expand_line_ws(empty_lengths());
-            self.ui
-                .set_file_expand_lines(ModelRc::new(VecModel::from(Vec::<GridLine>::new())));
-            self.ui.set_file_expand_index_right(-1);
-            self.ui.set_file_expand_name_right(SharedString::default());
-            self.ui.set_file_expand_box_w_right(0.0);
-            self.ui.set_file_expand_line_ws_right(empty_lengths());
-            self.ui.set_file_expand_lines_right(ModelRc::new(VecModel::from(
-                Vec::<GridLine>::new(),
-            )));
-            // 悬停层同样要清掉：`hover_display_index` 只在图标视图的行
-            // TouchArea 上更新，切走视图时不会自动归零。虽非图标视图下
-            // 两层浮层都不绘制，但旧值留着会在切回图标视图的第一帧里
-            // 拿一个早已不在鼠标下的格子画出悬停浮层。
-            self.hover_display_index = [-1, -1];
-            self.cell_hovered = [-1, -1];
-            self.overlay_hovered = [false, false];
-            self.ui.set_file_hover_expand_index(-1);
-            self.ui
-                .set_file_hover_expand_lines(ModelRc::new(VecModel::from(Vec::<GridLine>::new())));
-            self.ui.set_file_hover_expand_box_w(0.0);
-            self.ui.set_file_hover_expand_line_ws(empty_lengths());
-            self.ui.set_file_hover_expand_index_right(-1);
-            self.ui.set_file_hover_expand_lines_right(ModelRc::new(VecModel::from(
-                Vec::<GridLine>::new(),
-            )));
-            self.ui.set_file_hover_expand_box_w_right(0.0);
-            self.ui.set_file_hover_expand_line_ws_right(empty_lengths());
-            // 切回图标视图时需要能重新下发，签名必须清空。
-            self.expand_sig = None;
-            return;
+    /// 选中层优先显示正在编辑的条目。悬停层由格子维护，不能挤掉选中层。
+    fn expand_targets_for_pane(&mut self, pane: usize) -> ExpandCache {
+        let tab = self.state.active();
+        let Some(p) = tab.panes.get(pane) else { return ExpandCache::default() };
+        if (pane == 1 && !tab.is_split) || !is_grid_icons_view(&p.view_mode) {
+            return ExpandCache::default();
+        }
+        let rename = self.ui.get_rename_path();
+        let renaming = self.ui.get_rename_pane() == pane as i32 && !rename.is_empty();
+        let path = if renaming {
+            Some(Path::new(rename.as_str()))
+        } else if p.selection.len() == 1 {
+            p.selection.iter().next().map(PathBuf::as_path)
+        } else {
+            None
+        };
+        let selected = path.and_then(|path| expand_locate(p, path, &mut self.expand_row_cache[pane]));
+        let (hover, rows) = if pane == 0 {
+            (self.ui.get_file_hover_row(), self.ui.get_file_rows())
+        } else {
+            (self.ui.get_file_hover_row_right(), self.ui.get_file_rows_right())
+        };
+        if selected.is_none() && hover < 0 {
+            return ExpandCache::default();
         }
 
-        let rename = self.ui.get_rename_path().to_string();
-        let rename_pane = self.ui.get_rename_pane() as usize;
-        let is_split = self.state.active().is_split;
-        // 先拷出悬停索引，避免与 self.state 的不可变借用纠缠。
-        let hovers = self.hover_display_index;
-        // 每栏两份目标：选中/重命名（expand）与鼠标悬停（hover）。
-        // 必须分开：只有一个索引时两层浮层会轮流顶掉对方（选中一个再悬停
-        // 另一个长名文件，两个浮层就会交替闪烁）。
-        let mut targets: [(i32, String, Vec<(String, bool)>); 2] = [
-            (-1, String::new(), Vec::new()),
-            (-1, String::new(), Vec::new()),
-        ];
-        let mut hover_targets: [(i32, String, Vec<(String, bool)>); 2] = [
-            (-1, String::new(), Vec::new()),
-            (-1, String::new(), Vec::new()),
-        ];
-        // 定位缓存取到本地：下面 `p` 借用着 `self.state`，不能再借 `self`。
-        let mut cache = std::mem::take(&mut self.expand_row_cache);
-        for pane in 0..2 {
-            if pane == 1 && !is_split {
-                break;
-            }
-            // 这一栏不是「网格图标」视图：它没有名称浮层，不必算目标。
-            if !grid[pane] {
-                continue;
-            }
-            let tab = self.state.active();
-            let Some(p) = tab.panes.get(pane) else { continue };
-            // 选中/重命名层：重命名 > 单选。悬停层单独算，互不占用。
-            let target: Option<PathBuf> = if pane == rename_pane && !rename.is_empty() {
-                Some(PathBuf::from(&rename))
-            } else if p.selection.len() == 1 {
-                p.selection.iter().next().cloned()
-            } else {
-                None
-            };
-            // 悬停层：指针下的格子，它的显示下标本来就是已知的（hovers[pane]），
-            // 不必再去显示列表里搜一遍。与选中项相同时下面会跳过重复绘制。
-            let hover_hit = if hovers[pane] >= 0
-                && p.display_entry(hovers[pane] as usize).is_some()
-            {
-                Some(hovers[pane])
-            } else {
-                None
-            };
-            // 选中 / 重命名层：先用上一帧的行号验一次，对不上才扫整个显示列表。
-            let sel_hit = target
-                .as_ref()
-                .and_then(|w| expand_locate(p, w.as_path(), &mut cache[pane]));
-            let rows = if pane == 1 {
-                self.ui.get_file_rows_right()
-            } else {
-                self.ui.get_file_rows()
-            };
-            let resolve = |di: Option<i32>| -> Option<(i32, String, Vec<(String, bool)>)> {
-                let di = di?;
-                let e = p.display_entry(di as usize)?;
-                let name = e.name.clone();
-                // 该条目的完整高亮分段：行模型里存的就是未截断的原始分段，
-                // 直接复用，避免在这里重跑一遍搜索命中计算。
-                let key = e.path.to_string_lossy();
-                let mut parts: Vec<(String, bool)> = Vec::new();
-                for i in 0..rows.row_count() {
-                    let Some(r) = rows.row_data(i) else { continue };
-                    if r.path.as_str() == key.as_ref() {
-                        parts = (0..r.name_parts.row_count())
-                            .filter_map(|k| r.name_parts.row_data(k))
-                            .map(|x| (x.text.to_string(), x.hl))
-                            .collect();
-                        break;
-                    }
-                }
-                if parts.is_empty() {
-                    parts = vec![(name.clone(), false)];
-                }
-                Some((di, name, parts))
-            };
-            if let Some(t) = resolve(sel_hit) {
-                targets[pane] = t;
-            }
-            if let Some(t) = resolve(hover_hit) {
-                hover_targets[pane] = t;
-            }
-        }
-        self.expand_row_cache = cache;
-        // 是否需要浮层（名字超过 3 行）改在 Rust 侧判定：只有需要时才给
-        // expand-index，Slint 侧因此不再依赖文本测量决定弹不弹。
-        //
-        // 本函数每帧都会走到（滚动 / 几何变化 / 数据刷新），但选中项通常没变。
-        // 用「索引 + 框宽 + 行内容哈希」做签名，未变就整段跳过：不重建嵌套
-        // ModelRc，也不 set（set 会触发 Slint 侧重排）。
-        let hash_lines = |lines: &GridLines| -> u64 {
-            let mut h = lines.len() as u64;
-            for line in lines {
-                h = h.wrapping_mul(31).wrapping_add(line.len() as u64);
-                for (t, hl) in line {
-                    for ch in t.chars() {
-                        h = h.wrapping_mul(31).wrapping_add(ch as u64);
-                    }
-                    h = h.wrapping_mul(31).wrapping_add(*hl as u64);
-                }
-            }
-            h
-        };
-        let hash_str = |s: &str| -> u64 {
-            let mut h = 0u64;
-            for ch in s.chars() {
-                h = h.wrapping_mul(31).wrapping_add(ch as u64);
-            }
-            h
-        };
-
-        let mut sigs: [ExpandSig; 2] = [(-1, 0, 0, 0, -1, 0, 0); 2];
-        // 每项：(框宽, 逐行分段, 逐行文字宽, 名称, 悬停框宽, 悬停逐行分段, 悬停逐行文字宽)
-        #[allow(clippy::type_complexity)]
-        let mut plans: [Option<(f32, GridLines, Vec<f32>, SharedString, f32, GridLines, Vec<f32>)>;
-            2] = [None, None];
-        for (pane, t) in targets.iter().enumerate() {
-            let ht = &hover_targets[pane];
-            // 悬停项与选中/重命名项是同一个格子：不重复画（Slint 侧也会跳过）。
-            let hover_same = ht.0 < 0 || ht.0 == t.0;
-            let mut hover_sig = (-1i32, 0u32, 0u64);
-            let mut hover_plan = (0.0f32, GridLines::new(), Vec::new());
-            if !hover_same {
-                let (needs, box_w, lines) = expand_layout(&self.ui, pane == 1, &ht.2);
-                let index = if needs { ht.0 } else { -1 };
-                hover_sig = (index, box_w.to_bits(), hash_lines(&lines));
-                let ws = line_widths(&lines);
-                hover_plan = (box_w, lines, ws);
-            }
-            if t.0 < 0 {
-                sigs[pane] = (-1, 0, 0, 0, hover_sig.0, hover_sig.1, hover_sig.2);
-                plans[pane] = Some((
-                    0.0,
-                    Vec::new(),
-                    Vec::new(),
-                    SharedString::default(),
-                    hover_plan.0,
-                    hover_plan.1,
-                    hover_plan.2,
-                ));
-                continue;
-            }
-            // 重命名中输入框的实时文本才是浮层该显示的内容；否则每帧都会用
-            // 磁盘上的旧名字，把用户正在输入的行覆盖回去。
-            let renaming_here = rename_pane == pane && !rename.is_empty();
-            let parts: Vec<(String, bool)> = if renaming_here {
+        // 框比格子略宽，但不越过本栏的可用宽度。分屏时两栏可使用不同图标尺寸。
+        let base_box = (cell_metrics(&self.ui, pane == 1).0 - 8.0).max(24.0);
+        let box_w = (base_box * 1.05).min((self.columns_viewport(pane).0 - 12.0).max(base_box));
+        let resolve = |index: i32, renaming: bool| {
+            let entry = p.display_entry(index as usize)?;
+            // 行模型按缩略图优先级排列，槽位不是绝对显示行号。回收站内同一原路径
+            // 可以有多条记录，必须同时核对行号和显示路径，不能拿内部标识查找。
+            let path = entry.original_path.as_ref().unwrap_or(&entry.path).to_string_lossy();
+            let row = rows.iter().find(|r| r.index == index && r.path.as_str() == path.as_ref());
+            let shown = crate::emoji::display_name(&entry.name);
+            let name = row.as_ref().map_or_else(|| shown.as_ref().into(), |r| r.name.clone());
+            let parts = if renaming {
                 vec![(self.ui.get_rename_text().to_string(), false)]
+            } else if let Some(row) = row.filter(|r| {
+                r.name.as_str() == shown.as_ref() && r.tip_parts.row_count() > 0
+            }) {
+                row.tip_parts.iter().map(|p| (p.text.to_string(), p.hl)).collect()
             } else {
-                t.2.clone()
+                vec![(name.to_string(), false)]
             };
-            let (needs, box_w, lines) = expand_layout(&self.ui, pane == 1, &parts);
-            // 重命名必须弹浮层（输入框就在浮层里），与「名字是否超过 3 行」无关：
-            // 超大图标视图格子宽，名字基本都在 3 行内，之前会因 needs=false
-            // 拿不到 expand-index，于是完全无法重命名。
-            let index = if needs || renaming_here { t.0 } else { -1 };
-            sigs[pane] = (
-                index,
-                box_w.to_bits(),
-                hash_lines(&lines),
-                hash_str(&t.1),
-                hover_sig.0,
-                hover_sig.1,
-                hover_sig.2,
-            );
-            let line_ws = line_widths(&lines);
-            plans[pane] = Some((
-                box_w,
-                lines,
-                line_ws,
-                t.1.as_str().into(),
-                hover_plan.0,
-                hover_plan.1,
-                hover_plan.2,
-            ));
-        }
-        if self.expand_sig.as_ref() == Some(&sigs) {
-            return;
-        }
-        self.expand_sig = Some(sigs);
-
-        for (pane, plan) in plans.into_iter().enumerate() {
-            let (box_w, lines, line_ws, name, hv_box_w, hv_lines, hv_line_ws) = match plan {
-                Some(v) => v,
-                None => (
-                    0.0f32,
-                    Vec::new(),
-                    Vec::new(),
-                    SharedString::default(),
-                    0.0f32,
-                    Vec::new(),
-                    Vec::new(),
-                ),
-            };
-            let index = sigs[pane].0;
-            let hv_index = sigs[pane].4;
-            let model = ModelRc::new(VecModel::from(
-                lines
-                    .into_iter()
-                    .map(|line| GridLine {
-                        parts: ModelRc::new(VecModel::from(
-                            line.into_iter()
-                                .map(|(text, hl)| NamePart {
-                                    text: text.into(),
-                                    hl,
-                                })
-                                .collect::<Vec<_>>(),
-                        )),
-                    })
-                    .collect::<Vec<_>>(),
-            ));
-            let hv_model = ModelRc::new(VecModel::from(
-                hv_lines
-                    .into_iter()
-                    .map(|line| GridLine {
-                        parts: ModelRc::new(VecModel::from(
-                            line.into_iter()
-                                .map(|(text, hl)| NamePart {
-                                    text: text.into(),
-                                    hl,
-                                })
-                                .collect::<Vec<_>>(),
-                        )),
-                    })
-                    .collect::<Vec<_>>(),
-            ));
-            if pane == 0 {
-                self.ui.set_file_expand_index(index);
-                self.ui.set_file_expand_name(name);
-                self.ui.set_file_expand_box_w(box_w);
-                self.ui
-                    .set_file_expand_line_ws(ModelRc::new(VecModel::from(line_ws)));
-                self.ui.set_file_expand_lines(model);
-                self.ui.set_file_hover_expand_index(hv_index);
-                self.ui.set_file_hover_expand_box_w(hv_box_w);
-                self.ui
-                    .set_file_hover_expand_line_ws(ModelRc::new(VecModel::from(hv_line_ws)));
-                self.ui.set_file_hover_expand_lines(hv_model);
-            } else {
-                self.ui.set_file_expand_index_right(index);
-                self.ui.set_file_expand_name_right(name);
-                self.ui.set_file_expand_box_w_right(box_w);
-                self.ui
-                    .set_file_expand_line_ws_right(ModelRc::new(VecModel::from(line_ws)));
-                self.ui.set_file_expand_lines_right(model);
-                self.ui.set_file_hover_expand_index_right(hv_index);
-                self.ui.set_file_hover_expand_box_w_right(hv_box_w);
-                self.ui
-                    .set_file_hover_expand_line_ws_right(ModelRc::new(VecModel::from(hv_line_ws)));
-                self.ui.set_file_hover_expand_lines_right(hv_model);
-            }
+            Some(ExpandTarget { index, name, parts, renaming, base_box, box_w })
+        };
+        ExpandCache {
+            selected: selected.and_then(|index| resolve(index, renaming)),
+            hover: if hover >= 0 && Some(hover) != selected { resolve(hover, false) } else { None },
         }
     }
 
-    /// 为指定面板构建可视窗口的行模型（左栏 pane 0 / 右栏 pane 1）。
-    ///
+    fn sync_expand_targets(&mut self) {
+        self.expand_refresh_pending.set(false);
+        self.sync_rename_row();
+        for pane in 0..2 {
+            let next = self.expand_targets_for_pane(pane);
+            let previous = &self.expand_cache[pane];
+            if previous.selected != next.selected {
+                let name = next.selected.as_ref().map(|t| t.name.clone()).unwrap_or_default();
+                let (index, width, lines, widths) = expand_layout(next.selected.as_ref());
+                if pane == 0 {
+                    self.ui.set_file_expand_index(index);
+                    self.ui.set_file_expand_name(name);
+                    self.ui.set_file_expand_box_w(width);
+                    self.ui.set_file_expand_line_ws(widths);
+                    self.ui.set_file_expand_lines(lines);
+                } else {
+                    self.ui.set_file_expand_index_right(index);
+                    self.ui.set_file_expand_name_right(name);
+                    self.ui.set_file_expand_box_w_right(width);
+                    self.ui.set_file_expand_line_ws_right(widths);
+                    self.ui.set_file_expand_lines_right(lines);
+                }
+            }
+            if previous.hover != next.hover {
+                let (index, width, lines, widths) = expand_layout(next.hover.as_ref());
+                if pane == 0 {
+                    self.ui.set_file_hover_expand_index(index);
+                    self.ui.set_file_hover_expand_box_w(width);
+                    self.ui.set_file_hover_expand_line_ws(widths);
+                    self.ui.set_file_hover_expand_lines(lines);
+                } else {
+                    self.ui.set_file_hover_expand_index_right(index);
+                    self.ui.set_file_hover_expand_box_w_right(width);
+                    self.ui.set_file_hover_expand_line_ws_right(widths);
+                    self.ui.set_file_hover_expand_lines_right(lines);
+                }
+            }
+            self.expand_cache[pane] = next;
+        }
+    }
+
     /// 修改时间文本（带记忆表，见 `time_text_memo`）。
     fn time_text(&mut self, time: Option<SystemTime>) -> SharedString {
         if let Some(hit) = self.time_text_memo.get(&time) {
@@ -10490,25 +10462,30 @@ impl App {
         };
         let RowBatch { rows, stamps, .. } = batch;
         let mut patched = 0usize;
-        match patch {
-            Some(idx) => {
+        match (patch, prev) {
+            (Some(idx), Some(previous)) => {
                 patched = idx.len();
                 for i in idx {
                     if let Some(row) = rows.get(i) {
+                        // 原地更新保留 TouchArea，换文件时没有离开事件。仅清除旧目标，
+                        // 不让其他格子的更新或同一文件补图打断当前悬停。
+                        let old = &previous.stamps[i];
+                        if old.index != row.index || old.path_text != row.path {
+                            self.ui.invoke_clear_file_hover(pane as i32, old.index);
+                        }
                         model.set_row_data(i, row.clone());
                     }
                 }
             }
-            None => {
+            _ => {
                 let model_rc = ModelRc::new(VecModel::from(rows));
                 if pane == 0 {
                     self.ui.set_file_rows(model_rc);
                 } else {
                     self.ui.set_file_rows_right(model_rc);
                 }
-                // 整表换模型：悬停路径浮层记的是旧内容里的行号与路径，先清掉，
-                // 否则鼠标不动时会继续显示上一批结果的路径。
-                self.ui.invoke_clear_path_tip(pane as i32);
+                // 新旧模型可以复用同一行号，但指向不同的文件。
+                self.ui.invoke_clear_file_hover(pane as i32, -1);
             }
         }
         // 诊断（ROVE_LOG=1）：一行一行补更新时打一行，便于确认「缩略图到达只动
@@ -10543,10 +10520,6 @@ impl App {
                 return RowBatch::empty();
             };
             let computer_view = pane.path.is_none();
-            // 小图标视图（横排单行）名称区宽 = item-w - 50px，item-w = cell-w - 8px。
-            // 搜索态的高亮分段走 HighlightName：它把前几段宽度钉死、最后一段
-            // 被压到 0 宽，overflow:elide 画不出省略号。这里按格宽预算做一次
-            // 单行切分，超宽时末段腾位补 `…`（保留命中高亮），与竖排 grid-lines 同源。
             let view_mode = self.pane_view_mode(pane_index);
             // 多列视图和小图标一样是「图标 + 单行名称」，名称预算/高亮分段共用。
             let small_icons = view_mode == "icons-small" || view_mode == "columns";
@@ -10582,10 +10555,7 @@ impl App {
                 // 时两栏格宽不同，用左栏的会把右栏的小图标名称算错。
                 (cell_metrics(&self.ui, pane_index == 1).0 - 66.0).max(24.0)
             };
-            let details_name_w = name_area_w;
-            let grid_name_w = name_area_w;
-            // 只有竖排图标网格真正渲染 `grid-lines`：details/list 用单行 elide，
-            // icons-small 用行内 name-parts。其余档位以前也在算三行切分，白做。
+            // 只有竖排图标需要切行和逐行命中宽度。单行视图由 Slint 实测文字。
             let grid_view = is_grid_icons_view(&view_mode);
             // 剥离盘符前缀（如 c:），避免在文件名中误匹配 c: 里的无关字符
             let (_, clean_filter) = crate::search::parse_drive_prefix(&pane.filter);
@@ -10594,15 +10564,6 @@ impl App {
             let collected: Vec<PreRow> = (first..first + count)
                     .filter_map(|di| {
                         let entry = pane.display_entry(di)?;
-                        // 多列：本行名称的可用宽度 = 自己那一列的宽 − 名称左边距。
-                        let row_name_w = match &col_layout {
-                            Some((_, ws, rows)) => ws
-                                .get(di / (*rows).max(1))
-                                .copied()
-                                .map(|w| (w - COL_NAME_LEFT).max(24.0))
-                                .unwrap_or(small_name_w),
-                            None => small_name_w,
-                        };
                         let selected = pane.selection.contains(&entry.path);
                         let cut = cut.contains(&entry.path);
                         // 显示用的名字：界面字体里没有字形的 emoji 补一个选择符
@@ -10626,22 +10587,6 @@ impl App {
                                 })
                                 .unwrap_or_default()
                         };
-                        // 切行预算：小图标/多列只切一行，详细/列表一行，
-                        // 中/大/超大图标最多三行。
-                        let (budget, max_lines) = if small_icons {
-                            (row_name_w, 1)
-                        } else if view_mode == "details" || view_mode == "list" {
-                            (details_name_w, 1)
-                        } else {
-                            // 中/大/超大图标：名称最多 3 行
-                            (grid_name_w, 3)
-                        };
-                        let full: Vec<(String, bool)> = if tip_parts.is_empty() {
-                            vec![(shown.clone().into_owned(), false)]
-                        } else {
-                            tip_parts.clone()
-                        };
-                        let layout = grid_display_lines(&full, budget, max_lines);
                         // 此电脑视图的驱动器条目：显示名里的类型标签（"本地磁盘"）走
                         // 字典翻译，卷标保持原样（与侧边栏 / 面包屑的 tr_drive_label
                         // 一致）。只改显示名；排序、打开、重命名仍用 entry.name/path。
@@ -10650,56 +10595,21 @@ impl App {
                         } else {
                             shown.as_ref().into()
                         };
-                        // 小图标 / 多列的行内名称（搜索态）怎么交给界面：
-                        //
-                        // 行内那条高亮分段只有**末段**能被压缩并打省略号，前面的段
-                        // 宽度是钉死的。所以：
-                        //  · 除末段外的部分放得下 → 原样交完整分段，让界面把溢出
-                        //    推给末段、在真正放不下的位置打省略号（与普通浏览的
-                        //    省略位置逐像素一致）；
-                        //  · 放不下 → 高亮那几段根本落不进可见范围，退回「整名一段、
-                        //    不高亮」，界面按单段省略，截断位置同样与普通浏览一致。
-                        //
-                        // 不再按字宽表估算去「预切」：那个估算误差能到一成多
-                        // （`ෆ ˶ ᵕ ’` 这类符号只能猜），会把截断位置提前两三个字，
-                        // 于是出现「搜索时截在铃酱、普通浏览截在铃酱变」这种不一致。
-                        let head_w = if tip_parts.len() > 1 {
-                            est_text_w(&tip_parts[..tip_parts.len() - 1])
+                        // 小图标 / 多列只有末段能省略。前缀已放不下时，行内交给
+                        // Slint 按整名省略；提示仍保留完整高亮，不按估算宽度预切。
+                        let plain_inline = if small_icons && tip_parts.len() > 1 {
+                            let width = col_layout.as_ref()
+                                .and_then(|(_, ws, rows)| ws.get(di / (*rows).max(1)))
+                                .map(|w| (w - COL_NAME_LEFT).max(24.0))
+                                .unwrap_or(small_name_w);
+                            est_text_w(&tip_parts[..tip_parts.len() - 1]) > width
                         } else {
-                            0.0
+                            false
                         };
-                        let needs_cut = small_icons && !tip_parts.is_empty() && head_w > row_name_w;
-                        let name_parts = if needs_cut {
-                            vec![(display_name.to_string(), false)]
+                        let grid_lines = if grid_view {
+                            grid_row_lines(&tip_parts, &display_name, &shown, name_area_w)
                         } else {
-                            tip_parts.clone()
-                        };
-                        // 图标网格的 name-area-w 恰好 = item-w-8 = cell-w-16，与渲染
-                        // 预算同源，所以上面那次截断探针的切行结果可以直接当
-                        // grid-lines 用，不必再按同一预算算第二遍。
-                        // 此电脑视图的显示名被翻译过（探针用的是原名），单独再算一次。
-                        let grid_lines = if !grid_view {
                             Vec::new()
-                        } else {
-                            grid_row_lines(&layout, &display_name, &shown, grid_name_w)
-                        };
-                        // 文字宽度按该视图的字号换算：估算表是按图标视图的 11.5px
-                        // 定的，详细信息/列表用 13px、小图标用 12px。
-                        let name_font_scale = if small_icons {
-                            12.0 / 11.5
-                        } else if view_mode == "details" || view_mode == "list" {
-                            13.0 / 11.5
-                        } else {
-                            1.0
-                        };
-                        // 必须用**实际渲染出来的那一行**（`layout` / `grid_lines`）来量宽，
-                        // 不能用 `name_parts`：没有搜索高亮时 `tip_parts` 是空的，
-                        // `name_parts` 也就空 → 宽度算成 0 → 详细信息 / 列表 / 小图标
-                        // 里「单选后再点名字」整片都判不进重命名。
-                        let name_line_ws: Vec<f32> = if grid_lines.is_empty() {
-                            layout.iter().map(|l| est_text_w(l) * name_font_scale).collect()
-                        } else {
-                            grid_lines.iter().map(|l| est_text_w(l)).collect()
                         };
                         Some(PreRow {
                             index: di as i32,
@@ -10738,9 +10648,8 @@ impl App {
                             icon_text: icon_text_for(entry).into(),
                             selected,
                             cut,
-                            name_parts,
+                            plain_inline,
                             tip_parts,
-                            name_line_ws,
                         })
                     })
                     .collect();
@@ -10884,9 +10793,9 @@ impl App {
         }
         // 同排名称行数对齐：Slint 没有循环，扫不了「这一排最长几行」，只能在这里
         // 先按 `index / cells_per_row` 分组取最大行数，再逐行写回 `row_name_lines`。
-        // 详情/列表视图 grid_lines 为空（= 1 行），整排恒为 1，等价于旧行为。
+        // 非竖排视图没有 grid_lines，不需要分组。
         let mut row_line_max: std::collections::HashMap<i32, i32> = std::collections::HashMap::new();
-        for p in &ordered {
+        for p in ordered.iter().filter(|p| !p.grid_lines.is_empty()) {
             let slot = p.index.max(0) / cells_per_row.max(1) as i32;
             let lines = (p.grid_lines.len() as i32).clamp(1, 3);
             let e = row_line_max.entry(slot).or_insert(1);
@@ -10895,25 +10804,24 @@ impl App {
             }
         }
         let mut stamps: Vec<RowStamp> = Vec::with_capacity(ordered.len());
-        // 多列视图要真·系统图标（16px）：按可视列窗口取，窗口外的行不取图。
-        let want_thumbs = true;
         let rows: Vec<FileRow> = ordered
             .into_iter()
             .map(|p| {
-                let (thumb, thumb_epoch) = if want_thumbs {
-                    self.thumb_for(&p.thumb_path, p.modified, p.size, thumb_px)
-                } else {
-                    (slint::Image::default(), 0)
-                };
+                let (thumb, thumb_epoch) = self.thumb_for(&p.thumb_path, p.modified, p.size, thumb_px);
                 // 同一批条目每次重建都会重新格式化一遍（`format_local` 里有
                 // Win32 的时区换算），走记忆表；指纹复用同一份结果，避免第二次格式化。
                 let modified_text = self.time_text(p.modified);
+                let row_name_lines = *row_line_max
+                    .get(&(p.index.max(0) / cells_per_row.max(1) as i32))
+                    .unwrap_or(&1);
                 // 指纹只留判等需要的字段：文案类多克隆一次 SharedString
                 // （短名是内联存储，长名只是引用计数 +1），比重建整行便宜得多。
                 stamps.push(RowStamp {
                     index: p.index,
                     name: p.name.clone(),
                     path_text: p.path_text.clone(),
+                    row_name_lines,
+                    plain_inline: p.plain_inline,
                     type_text: p.type_text.clone(),
                     size_text: p.size_text.clone(),
                     modified_text: modified_text.clone(),
@@ -10926,33 +10834,18 @@ impl App {
                     modified: p.modified,
                     thumb: thumb_epoch,
                 });
+                let tip_parts = name_part_model(p.tip_parts);
+                let name_parts = if p.plain_inline {
+                    ModelRc::new(VecModel::from(vec![NamePart { text: p.name.clone(), hl: false }]))
+                } else {
+                    tip_parts.clone()
+                };
                 FileRow {
                     index: p.index,
                     name: p.name,
                     name_edit: p.name_edit,
-                    grid_lines: if p.grid_lines.is_empty() {
-                        // details / list / icons-small 不渲染 grid-lines：给空模型，
-                        // 省掉每行一次三行切分（搜索高亮那几段在这里也没人读）。
-                        // 注意用显式空表而不是 `ModelRc::default()`——后者是 null 模型
-                        // （`Self(None)`），并非「空列表」。
-                        ModelRc::new(VecModel::from(Vec::<GridLine>::new()))
-                    } else {
-                        ModelRc::new(VecModel::from(
-                            p.grid_lines
-                                .into_iter()
-                                .map(|line| GridLine {
-                                    parts: ModelRc::new(VecModel::from(
-                                        line.into_iter()
-                                            .map(|(text, hl)| NamePart {
-                                                text: text.into(),
-                                                hl,
-                                            })
-                                            .collect::<Vec<_>>(),
-                                    )),
-                                })
-                                .collect::<Vec<_>>(),
-                        ))
-                    },
+                    name_line_ws: ModelRc::new(VecModel::from(line_widths(&p.grid_lines))),
+                    grid_lines: grid_line_model(p.grid_lines),
                     dir_path: dir_path_text(&p.path_text).into(),
                     path: p.path_text,
                     is_dir: p.is_dir,
@@ -10966,22 +10859,9 @@ impl App {
                     selected: p.selected,
                     cut: p.cut,
                     thumb,
-                    name_parts: ModelRc::new(VecModel::from(
-                        p.name_parts
-                            .into_iter()
-                            .map(|(text, hl)| NamePart { text: text.into(), hl })
-                            .collect::<Vec<_>>(),
-                    )),
-                    tip_parts: ModelRc::new(VecModel::from(
-                        p.tip_parts
-                            .into_iter()
-                            .map(|(text, hl)| NamePart { text: text.into(), hl })
-                            .collect::<Vec<_>>(),
-                    )),
-                    name_line_ws: ModelRc::new(VecModel::from(p.name_line_ws)),
-                    row_name_lines: *row_line_max
-                        .get(&(p.index.max(0) / cells_per_row.max(1) as i32))
-                        .unwrap_or(&1),
+                    name_parts,
+                    tip_parts,
+                    row_name_lines,
                 }
             })
             .collect();
@@ -11459,6 +11339,7 @@ fn is_grid_icons_view(view_mode: &str) -> bool {
 /// 增量更新时逐个比对：完全相同的行不必重写（Slint 那边连属性都不会重算）。
 /// 不追求“冗余”，关键是**任何会让行外观变化的输入都在里面**：
 /// - `index` / `name` / `path_text`：条目本身（重命名、排序、回收站原始路径）
+/// - `row_name_lines` / `plain_inline`：同排最大行数、单行视图的省略方式
 /// - `type_text` / `size_text` / `modified_text`：文案（语言切换、目录体积统计陆续到达）
 /// - `is_dir` / `is_hidden`：图标、角标、隐藏态（同名条目被删掉后换成别的类型）
 /// - `selected` / `cut`：用户操作态
@@ -11471,6 +11352,8 @@ struct RowStamp {
     index: i32,
     name: SharedString,
     path_text: SharedString,
+    row_name_lines: i32,
+    plain_inline: bool,
     type_text: SharedString,
     size_text: SharedString,
     modified_text: SharedString,
@@ -11614,12 +11497,9 @@ struct PreRow {
     icon_text: SharedString,
     selected: bool,
     cut: bool,
-    name_parts: Vec<(String, bool)>,
+    /// 行内前缀已超宽，只在行内改用单段纯文本省略。
+    plain_inline: bool,
     tip_parts: Vec<(String, bool)>,
-    /// 图标视图逐行文字宽度（与 `grid_lines` 一一对应）；其余视图只有一个元素。
-    /// 用来把「再次点击名称进入重命名」限定在文字上：名称区是整格宽，
-    /// 点在文字旁边的空白不该算「点击名称」。
-    name_line_ws: Vec<f32>,
 }
 
 /// 一次多列列布局的结果 + 它的失效键。
@@ -12099,21 +11979,15 @@ fn est_text_w(parts: &[(String, bool)]) -> f32 {
 
 /// 图标视图一格的名称切行。
 ///
-/// `layout` 是按条目**原名**切出来的（带搜索高亮段）。显示名和原名一致时直接
-/// 复用；「此电脑」里驱动器卷标会被翻译（`OS (C:)` → `本地磁盘 (C:)`），段文本
-/// 就对不上显示名了，只能按翻译后的纯文本重排。
-///
-/// 曾经的写法是「只要是此电脑就按纯文本重排」——于是从「此电脑」发起全局搜索时，
-/// 中/大/超大图标视图拿到的段全部没有高亮标记，命中词不高亮（详细信息 / 列表 /
-/// 小图标走 `name-parts`，所以看着正常）。
+/// 「此电脑」中的翻译卷标不能套用原名的高亮段；全局搜索结果显示名没变，仍保留高亮。
 fn grid_row_lines(
-    layout: &GridLines,
+    parts: &[(String, bool)],
     display_name: &str,
     raw_name: &str,
     width_px: f32,
 ) -> GridLines {
-    if display_name == raw_name {
-        layout.clone()
+    if display_name == raw_name && !parts.is_empty() {
+        grid_display_lines(parts, width_px, 3)
     } else {
         grid_display_lines(&[(display_name.to_string(), false)], width_px, 3)
     }
@@ -12272,21 +12146,29 @@ fn group_parts(chars: &[(char, bool)]) -> Vec<(String, bool)> {
     out
 }
 
-/// 浮层布局：先按格宽判断是否需要浮层（名字超过 3 行），需要时把框放宽到
-/// 1.4 倍尽量压到 4 行内，仍放不下就继续往下长。行分段与框宽由同一处算出，
-/// 保证高亮分段与真实换行位置一致。
-fn expand_layout(ui: &MainWindow, right: bool, parts: &[(String, bool)]) -> (bool, f32, GridLines) {
-    let base_box = (cell_metrics(ui, right).0 - 8.0).max(24.0);
-    let cap = (ui.get_view_width() as f32 - 12.0).max(base_box);
-    let at_cell = grid_display_lines(parts, (base_box - 8.0).max(20.0), 64);
-    let needs = at_cell.len() > 3;
-    // 浮层固定 1.05 倍格宽，4 行放不下就继续往下长（不再逐级试探宽度，
-    // 否则宽度与切行容易对不上）。1.1 倍在超大图标视图下会被右侧滚动条挤到：
-    // 滚动条会吃掉末列右侧的 net gap，实际可用边距小于 min-gap。1.05 倍时
-    // 单侧只伸出 0.025 × item-w（xl 约 4.7px），滚动条占位也留得住。
-    let wide = (base_box * 1.05).min(cap);
-    let lines = grid_display_lines(parts, (wide - 8.0).max(20.0), 64);
-    (needs, wide, lines)
+/// 只有格子里放不下的名称需要展开。重命名框也在展开层里，空文本时仍要保留它。
+fn expand_layout(target: Option<&ExpandTarget>) -> (i32, f32, ModelRc<GridLine>, ModelRc<f32>) {
+    let visible = target.filter(|t| {
+        t.renaming || grid_display_lines(&t.parts, (t.base_box - 8.0).max(20.0), 4).len() > 3
+    });
+    let (index, width, lines) = match visible {
+        Some(t) => (t.index, t.box_w, grid_display_lines(&t.parts, (t.box_w - 8.0).max(20.0), 64)),
+        None => (-1, 0.0, Vec::new()),
+    };
+    let widths = ModelRc::new(VecModel::from(line_widths(&lines)));
+    (index, width, grid_line_model(lines), widths)
+}
+
+fn name_part_model(parts: Vec<(String, bool)>) -> ModelRc<NamePart> {
+    ModelRc::new(VecModel::from(
+        parts.into_iter().map(|(text, hl)| NamePart { text: text.into(), hl }).collect::<Vec<_>>(),
+    ))
+}
+
+fn grid_line_model(lines: GridLines) -> ModelRc<GridLine> {
+    ModelRc::new(VecModel::from(
+        lines.into_iter().map(|line| GridLine { parts: name_part_model(line) }).collect::<Vec<_>>(),
+    ))
 }
 
 /// 逐行文字宽度（与 `grid_display_lines` 的切行一一对应）。
@@ -12296,11 +12178,6 @@ fn expand_layout(ui: &MainWindow, right: bool, parts: &[(String, bool)]) -> (boo
 /// 只按「最宽一行」算，那些行右侧的空白就会被当成文字。
 fn line_widths(lines: &GridLines) -> Vec<f32> {
     lines.iter().map(|line| est_text_w(line)).collect()
-}
-
-/// 空的「逐行文字宽」模型（`ModelRc::default()` 是 null 模型，不能当空表用）。
-fn empty_lengths() -> ModelRc<f32> {
-    ModelRc::new(VecModel::from(Vec::<f32>::new()))
 }
 
 /// 状态栏文案是否属于「危险 / 强提醒」：这类提示用红色，普通提示保持主题色。
@@ -16756,6 +16633,28 @@ impl App {
         self.sync_expand_targets();
     }
 
+    fn rename_text_changed(&mut self) {
+        self.rename_edit_pending.set(false);
+        if self.ui.get_rename_path().is_empty() {
+            return;
+        }
+        // 不回写输入框，以免移动光标。超出系统上限时退出，不提交截断后的名称。
+        if utf16_len(self.ui.get_rename_text().as_str()) > MAX_FILE_NAME_UNITS {
+            self.ui.set_rename_path(SharedString::default());
+            self.sync_expand_targets();
+            self.drag_pending = None;
+            self.ui.invoke_set_drag_armed(false);
+            let too_long = self.trf(
+                "名称超过 {} 个字符上限，已退出重命名",
+                &[MAX_FILE_NAME_UNITS.to_string()],
+            );
+            self.set_status_job(too_long);
+        } else if is_grid_icons_view(&self.pane_view_mode(self.ui.get_rename_pane() as usize)) {
+            // 文本已由双向绑定更新。与取消、滚动共用同一个缓存和行模型写入口。
+            self.sync_expand_targets();
+        }
+    }
+
     /// 当前聚焦的那一栏是不是回收站。
     fn pane_is_recycle(&self) -> bool {
         self.state.active().active().path.as_deref()
@@ -16794,8 +16693,8 @@ impl App {
     /// 延迟进入重命名：先起定时器留出双击窗口。
     ///
     /// 窗口内若来第二下按下（双击打开），调用方会 `cancel_rename_defer` 取消它。
-    fn schedule_rename(&mut self, path: PathBuf, from: &str) {
-        logv!("[rename] schedule via {} path={}", from, path.display());
+    fn schedule_rename(&mut self, path: PathBuf) {
+        logv!("[rename] schedule path={}", path.display());
         let Some(weak) = self.self_weak.clone() else {
             self.begin_rename(&path);
             return;
@@ -16827,14 +16726,7 @@ impl App {
         self.rename_defer_timer.stop();
     }
 
-    /// 名称浮层当前指向的（栏号, 条目路径）。
-    ///
-    /// 选中/重命名层与悬停层是两套属性，只有 `hover-expand-index` 或
-    /// `expand-index` 有值时才有浮层；悬停优先（鼠标下的那一层才是用户看的那层）。
     /// 空白处右键按下：记快照 + 置背景菜单范围（菜单推迟到抬手才弹）。
-    ///
-    /// 抽出来是因为名称浮层盖住空白时也要走同一套：那里没有行元素，
-    /// 事件只能由浮层转交。
     fn background_right_press(&mut self) {
         logln!(
             "[menu] background right-press pane={} path={:?}",
@@ -16861,97 +16753,6 @@ impl App {
         // 行内右键挂起的那份也作废：两种菜单不可能同时算数。
         self.pending_row_menu = None;
         self.pending_row_menu_at = None;
-    }
-
-    /// 某一栏第 `index` 个显示条目对应的路径。
-    fn overlay_hit_row(&self, pane: usize, index: usize) -> Option<PathBuf> {
-        self.state
-            .active()
-            .panes
-            .get(pane)
-            .and_then(|p| p.display_entry(index))
-            .map(|e| e.path.clone())
-    }
-
-    /// 在某一栏的某一行上「右键」：没选中就先单选它，然后弹出选中集菜单。
-    fn row_right_click(&mut self, pane: usize, index: usize) {
-        if self.state.active().active_pane != pane {
-            self.focus_pane(pane);
-        }
-        let Some(path) = self.overlay_hit_row(pane, index) else {
-            return;
-        };
-        logln!(
-            "[menu] row right-click pane={} idx={} path={} sel={}",
-            pane,
-            index,
-            path.display(),
-            self.state.active().active().selection.len()
-        );
-        // 上一次空白右键若没等到抬手（菜单把 up 吃掉了），这里必须作废，
-        // 否则它会在下一次空白抬手时冒出来。挂着的行内右键同理。
-        self.deferred_bg_menu = None;
-        self.pending_row_menu = None;
-        self.pending_row_menu_at = None;
-        self.last_left_press_row = None;
-        if !self.state.active().active().selection.contains(&path) {
-            let tab = self.state.active_mut().active_mut();
-            tab.selection.clear();
-            tab.selection.insert(path.clone());
-            tab.anchor = Some(path.clone());
-        }
-        self.menu_anchor_path = Some(path);
-        let target = MenuScope::Selection(self.state.active().active().selected_paths());
-        self.visible_cache = None;
-        self.visible_cache_right = None;
-        self.refresh_visible_rows();
-        self.sync_status();
-        self.open_menu(target);
-    }
-
-    /// 在某一栏的某一行上「单击」：只做单选，不进重命名。
-    fn row_left_click_select(&mut self, pane: usize, index: usize) {
-        if self.state.active().active_pane != pane {
-            self.focus_pane(pane);
-        }
-        let Some(path) = self.overlay_hit_row(pane, index) else {
-            return;
-        };
-        logln!(
-            "[click] overlay selects neighbour pane={} idx={} path={}",
-            pane,
-            index,
-            path.display()
-        );
-        {
-            let tab = self.state.active_mut().active_mut();
-            tab.selection.clear();
-            tab.selection.insert(path.clone());
-            tab.anchor = Some(path.clone());
-        }
-        self.pending_single_click = None;
-        self.last_left_press_row = Some(path.clone());
-        self.last_click = Some((path, std::time::Instant::now()));
-        self.cancel_rename_defer();
-        self.visible_cache = None;
-        self.visible_cache_right = None;
-        self.refresh_visible_rows();
-        self.sync_status();
-    }
-
-    /// 浮层相关的两个索引（选中层 / 悬停层），只用于诊断日志。
-    fn overlay_indices(&self, pane: usize) -> (i32, i32) {
-        if pane == 1 {
-            (
-                self.ui.get_file_expand_index_right(),
-                self.ui.get_file_hover_expand_index_right(),
-            )
-        } else {
-            (
-                self.ui.get_file_expand_index(),
-                self.ui.get_file_hover_expand_index(),
-            )
-        }
     }
 
     /// 打开选中项。
@@ -19388,7 +19189,7 @@ impl App {
                 }
                 if on_name && !ctrl && !shift && !multi && row_selected {
                     if second_press_on_row {
-                        self.schedule_rename(path.clone(), "cell-row");
+                        self.schedule_rename(path.clone());
                         return;
                     }
                     logv!(
@@ -20794,6 +20595,12 @@ fn setup_timers(app: &Rc<RefCell<App>>) {
             // 尺寸值已经在回调里落到 `reported_view`，这里只负责在布局稳定后重排。
             app.refresh_visible_rows();
         }
+        if app.rename_edit_pending.get() {
+            app.rename_text_changed();
+        }
+        if app.expand_refresh_pending.get() {
+            app.sync_expand_targets();
+        }
         if app.tab_drag.is_some() && !app.ui.get_mouse_left_pressed() {
             app.cancel_tab_drag("poll");
         }
@@ -21980,241 +21787,23 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
 
     // ---- 文件列表 ----
     {
+        let pending = app.borrow().expand_refresh_pending.clone();
         let app = Rc::downgrade(app);
-        // 图标视图里单选后的文件名浮层：再次点击同样进入重命名。
-        let overlay_app = app.clone();
-        let overlay_right_app = app.clone();
-        let hover_app = app.clone();
-        let overlay_hover_app = app.clone();
-        upgrade().on_file_row_pointer_event(move |index, event, x, y, on_name| {
+        upgrade().on_file_hover_changed(move || {
             let Some(app) = app.upgrade() else { return };
-            app.borrow_mut()
-                .row_pointer_event(index as usize, &event, x, y, on_name);
-        });
-        upgrade().on_file_name_overlay_right_clicked(move |pane, owner, hit, x, y| {
-            let Some(app) = overlay_right_app.upgrade() else { return };
-            let Ok(mut app) = app.try_borrow_mut() else { return; };
-            let pane = pane.max(0) as usize;
-            // `hit` 是浮层下面那一刻真正压着的行（-1 = 空白）。浮层向下伸出
-            // 自己的格子是常态，落在别处时要按**那里的**行/空白处理，
-            // 不能一律当成浮层主人那一行（那正是「右键别的文件却弹出它的菜单」）。
-            let (expand, hover) = app.overlay_indices(pane);
-            logln!(
-                "[menu] overlay right-click pane={} owner={} hit={} expand={} hover={} at=({:.0},{:.0})",
-                pane,
-                owner,
-                hit,
-                expand,
-                hover,
-                x,
-                y
-            );
-            if hit < 0 {
-                // 浮层盖住空白：按「空白」处理。这个回调本身就在抬手时刻，
-                // 所以直接弹（不再推迟到下一次抬手）。
-                // 先切到浮层所在的那一栏：空白菜单的目录快照 / 「新建」都按
-                // 活动栏算，栏没切就会拿错目录。
-                if app.state.active().active_pane != pane {
-                    app.focus_pane(pane);
-                }
-                app.background_right_press();
-                app.open_deferred_background_menu();
-                return;
-            }
-            // 主人是谁由 Slint 直接告诉我们（`owner`）。原先是回调到达时按
-            // 「悬停优先」再推一遍，而那一刻悬停索引可能已经被清成 -1 或换了人 ——
-            // 推错就是「右键 A 弹出 B」。
-            let under = app.overlay_hit_row(pane, hit as usize);
-            if owner != hit {
-                // 落点压在别的格子上：完全按行内右键走。
-                if under.is_some() {
-                    app.row_right_click(pane, hit as usize);
-                }
-                return;
-            }
-            let Some(path) = app.overlay_hit_row(pane, owner as usize) else {
+            let Ok(mut app) = app.try_borrow_mut() else {
+                pending.set(true);
                 return;
             };
-            // 浮层吃掉了这次按下：行那边不会收到 Up，残留的拖拽手势要在这里清掉，
-            // 否则它会在之后某次移动里被当成「拖出这个文件」。
-            app.drag_pending = None;
-            app.ui.invoke_set_drag_armed(false);
-            // 菜单的操作对象是「活动栏的选中集」，所以先把浮层所在的栏切过去。
-            if app.state.active().active_pane != pane {
-                app.focus_pane(pane);
-            }
-            // 右键打断「同一行连续按下」链条（与行内右键一致）。
-            app.last_left_press_row = None;
-            if !app.state.active().active().selection.contains(&path) {
-                let tab = app.state.active_mut().active_mut();
-                tab.selection.clear();
-                tab.selection.insert(path.clone());
-                tab.anchor = Some(path.clone());
-            }
-            app.deferred_bg_menu = None;
-            app.menu_anchor_path = Some(path.clone());
-            let target = MenuScope::Selection(app.state.active().active().selected_paths());
-            logln!(
-                "[menu] overlay own-row right-click path={} sel={}",
-                path.display(),
-                app.state.active().active().selection.len()
-            );
-            app.visible_cache = None;
-            app.visible_cache_right = None;
-            app.refresh_visible_rows();
-            app.sync_status();
-            app.open_menu(target);
-        });
-        upgrade().on_file_name_overlay_clicked(move |pane, owner, hit, x, y| {
-            let Some(app) = overlay_app.upgrade() else { return };
-            let Ok(mut app) = app.try_borrow_mut() else { return; };
-            let pane = pane.max(0) as usize;
-            let (expand, hover) = app.overlay_indices(pane);
-            logln!(
-                "[click] overlay click pane={} owner={} hit={} expand={} hover={} at=({:.0},{:.0})",
-                pane,
-                owner,
-                hit,
-                expand,
-                hover,
-                x,
-                y
-            );
-            // 同右键：落点在别的格子上时按那一行处理（单击选中），不做重命名。
-            if hit < 0 {
-                logln!("[click] overlay click on blank, ignored");
-                return;
-            }
-            let under = app.overlay_hit_row(pane, hit as usize);
-            if owner != hit {
-                if under.is_some() {
-                    app.row_left_click_select(pane, hit as usize);
-                }
-                return;
-            }
-            // 浮层里的 TouchArea 吃掉了点击，格子那边收不到，所以这里要自己处理：
-            //  · 该文件还没被选中 → 先选中它（单击选中，与点图标一致）；
-            //  · 已经是唯一选中项 → 进入重命名（原有行为）。
-            // 不做这一步的话，仅因悬停而弹出的浮层被单击后会毫无反应。
-            //
-            // 主人用 Slint 传来的 `owner`（理由同右键那条：事后重推会推错）。
-            let target = owner.max(0) as usize;
-            let Some(path) = app.overlay_hit_row(pane, target) else {
-                return;
-            };
-            if app.state.active().active_pane != pane {
-                app.focus_pane(pane);
-            }
-            // 双击检测：浮层盖在名称区上，格子自己的 TouchArea 收不到这些点击，
-            // 所以双击打开必须在这里自己判（与 row_pointer_event 同一套机制：
-            // 有效双击间隔内同一路径第二次点击 = 打开）。
-            // 不做的话，长文件名在图标视图里双击会先选中、再进重命名，
-            // 而短文件名双击是打开文档，两者不一致。
-            let now = std::time::Instant::now();
-            if app.last_click.as_ref().is_some_and(|(p, t)| {
-                *p == path && t.elapsed().as_millis() < effective_double_click_ms() as u128
-            }) {
-                app.last_click = None;
-                if app.state.active().active().selection.len() != 1
-                    || !app.state.active().active().selection.contains(&path)
-                {
-                    let tab = app.state.active_mut().active_mut();
-                    tab.selection.clear();
-                    tab.selection.insert(path.clone());
-                    tab.anchor = Some(path.clone());
-                }
-                app.cancel_rename_defer();
-                app.activate_row(target as usize);
-                return;
-            }
-            app.last_click = Some((path.clone(), now));
-            let selected_single = {
-                let tab = app.state.active().active();
-                tab.selection.len() == 1 && tab.selection.contains(&path)
-            };
-            if !selected_single {
-                let tab = app.state.active_mut().active_mut();
-                tab.selection.clear();
-                tab.selection.insert(path.clone());
-                tab.anchor = Some(path.clone());
-                // 这一下也算「在本行按下」：否则浮层上的第一次点击不记帐，
-                // 下一次点击仍被判成第一次按下，要点三下才进重命名。
-                app.last_left_press_row = Some(path.clone());
-                app.visible_cache = None;
-                app.visible_cache_right = None;
-                app.refresh_visible_rows();
-                app.sync_status();
-                return;
-            }
-            // 已经是唯一选中项：不要当场进重命名。与行内的名称点击一致，
-            // 先挂一个延时，留出双击窗口：窗口内再来一击 = 双击打开（在上面
-            // 已处理），否则窗口过后才进重命名。
-            // 当场 start-rename 的话，重命名输入框会立刻顶掉浮层，
-            // 第二次点击落到输入框上，双击打开就永远做不到。
-            // 与行内点击同一规则：只认「同一行的连续第二次按下」。
-            let second_press = app.last_left_press_row.as_deref() == Some(path.as_path());
-            app.last_left_press_row = Some(path.clone());
-            if second_press {
-                app.schedule_rename(path, "name-overlay");
-            } else {
-                logv!(
-                    "[rename] overlay press without previous press on this row, select only: {}",
-                    path.display()
-                );
-            }
-        });
-        upgrade().on_file_overlay_hover(move |pane, inside| {
-            let Some(app) = overlay_hover_app.upgrade() else { return };
-            let Ok(mut app) = app.try_borrow_mut() else { return; };
-            let p = pane.clamp(0, 1) as usize;
-            app.overlay_hovered[p] = inside;
-            if !inside {
-                // 指针离开浮层：若格子那边也已经不在悬停，就把悬停索引清掉，
-                // 让浮层正常收起（否则会一直挂着不走）。
-                let effective = if app.cell_hovered[p] >= 0 {
-                    app.cell_hovered[p]
-                } else {
-                    -1
-                };
-                if app.hover_display_index[p] != effective {
-                    app.hover_display_index[p] = effective;
-                    app.expand_sig = None;
-                    app.sync_expand_targets();
-                }
-            }
-        });
-        upgrade().on_file_hover_row(move |pane, index| {
-            let Some(app) = hover_app.upgrade() else { return };
-            let Ok(mut app) = app.try_borrow_mut() else { return; };
-            let p = pane.clamp(0, 1) as usize;
-            app.cell_hovered[p] = index;
-            // 指针还在浮层上时，格子自己的 hover=false 不能把悬停清掉，
-            // 否则浮层会随鼠标下移到文件名上而反复闪烁。
-            let effective = if index >= 0 {
-                index
-            } else if app.overlay_hovered[p] {
-                app.hover_display_index[p]
-            } else {
-                -1
-            };
-            if app.hover_display_index[p] == effective {
-                return;
-            }
-            app.hover_display_index[p] = effective;
-            // 重算图标视图的名称浮层目标（选中 / 悬停 / 重命名）。
-            // 小图标视图有自己的行内浮层，不需要这里重建嵌套模型。
-            let icons_big = is_grid_icons_view(&app.pane_view_mode(p));
-            if icons_big {
-                app.expand_sig = None;
-                app.sync_expand_targets();
-            }
+            app.sync_expand_targets();
         });
     }
     {
-        upgrade().on_file_row_double_clicked(move |_index| {
-            // 双击激活已由 row_pointer_event 的 Rust 侧判定处理
-            // （500ms 阈值，不受行模型重建影响），这里不再重复触发，
-            // 否则导航/还原会被执行两次。
+        let app = Rc::downgrade(app);
+        upgrade().on_file_row_pointer_event(move |index, event, x, y, on_name| {
+            let Some(app) = app.upgrade() else { return };
+            let Ok(mut app) = app.try_borrow_mut() else { return };
+            app.row_pointer_event(index as usize, &event, x, y, on_name);
         });
     }
     {
@@ -22401,62 +21990,15 @@ fn wire_callbacks(app: &Rc<RefCell<App>>) {
         });
     }
     {
+        let pending = app.borrow().rename_edit_pending.clone();
         let app = Rc::downgrade(app);
-        upgrade().on_file_rename_text_changed(move |pane, text| {
+        upgrade().on_file_rename_text_changed(move || {
             let Some(app) = app.upgrade() else { return };
-            // 输入达到系统上限（255 UTF-16 码元）时**直接退出重命名**：
-            // 不回写文本（回写会让 TextInput 光标错位、把字插进扩展名内部），
-            // 也不提交截断后的名字（用户输入与实际生效不一致更糟），
-            // 浮层同时不会无限往下长。退出动作与 Esc 取消完全一致。
-            if utf16_len(text.as_str()) > MAX_FILE_NAME_UNITS {
-                let mut guard = app.borrow_mut();
-                guard.ui.set_rename_path(SharedString::default());
-                guard.sync_expand_targets();
-                guard.drag_pending = None;
-                guard.ui.invoke_set_drag_armed(false);
-                let too_long = guard.trf(
-                    "名称超过 {} 个字符上限，已退出重命名",
-                    &[MAX_FILE_NAME_UNITS.to_string()],
-                );
-                guard.set_status_job(too_long);
+            let Ok(mut app) = app.try_borrow_mut() else {
+                pending.set(true);
                 return;
-            }
-            let Ok(app) = app.try_borrow() else { return; };
-            // 不在输入过程中回写文本：Slint 的 TextInput 被外部改 text 后，
-            // 光标（按字符索引维护）会错位，用户继续输入就会插进扩展名内部，
-            // 表现为 `.mp4` 被插成 `.xmpx4`。TextInput 也没有 max-length 之类的
-            // 声明式限长属性，所以长度上限统一在提交时由 clamp_file_name()
-            // 处理（截断主名、保留扩展名），输入阶段不打断用户。
-            //
-            // 浮层行按输入框里的真实文本重算，保证与显示内容一致。
-            let width = app.ui.get_file_expand_box_w();
-            let box_w = if width > 1.0 {
-                width
-            } else {
-                (app.ui.get_cell_w_out() - 8.0).max(24.0)
             };
-            let parts = vec![(text.to_string(), false)];
-            let lines = grid_display_lines(&parts, (box_w - 8.0).max(20.0), 64);
-            let model = ModelRc::new(VecModel::from(
-                lines
-                    .into_iter()
-                    .map(|line| GridLine {
-                        parts: ModelRc::new(VecModel::from(
-                            line.into_iter()
-                                .map(|(t, hl)| NamePart {
-                                    text: t.into(),
-                                    hl,
-                                })
-                                .collect::<Vec<_>>(),
-                        )),
-                    })
-                    .collect::<Vec<_>>(),
-            ));
-            if pane == 1 {
-                app.ui.set_file_expand_lines_right(model);
-            } else {
-                app.ui.set_file_expand_lines(model);
-            }
+            app.rename_text_changed();
         });
     }
     {
