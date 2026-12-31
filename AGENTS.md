@@ -1,111 +1,93 @@
 # AGENTS.md
 
 Rove — a Windows file manager in Rust + Slint (custom-drawn, borderless window).
-This file is for AI / automation agents working in this repo: how to build, how to
-verify, and which things break when touched carelessly. Human-facing docs live in
-`README.md` / `README.en.md`.
 
 ## Build & verify
 
-```bash
-# Skia renderer (Direct3D 12) — the default recommendation, MSVC target
-cargo xwin build --target x86_64-pc-windows-msvc --features skia
+- **Windows (default)**: use PowerShell and native MSVC (`x86_64-pc-windows-msvc`).
+- Run only the checks needed for the change. For **UI-only changes**, check the edited
+  files for syntax errors only, unless the user asks for more.
+- Do not routinely chain `cargo check`, `cargo clippy --all-targets`, a full `cargo build`
+  and `git diff --check`.
+- Prefer headless checks. Ask before opening desktop windows, taking focus, switching
+  keyboard layouts or sending mouse or keyboard input.
+- When a build is needed, use `cargo build --features skia` (`just debug`) for Skia.
+- For the femtovg fallback, use `cargo build` (`just debug-femtovg`).
+- **Debug only.** Leave `--release`, `just rel`, `just skia`, `just all` and `just notes` to the user.
+- Builds must have **0 errors and 0 warnings** in the same round.
+- Add focused tests **only for hard-to-diagnose bugs or bugs likely to recur**.
+  Remove temporary verification code after use.
+- Do not run tests every round. Run them only on an explicit request for a code check
+  or tests, or when unsure about a change to pure logic already covered by unit tests.
+- On Windows, use `cargo test --features skia` for Skia or `cargo test` for femtovg.
 
-# femtovg renderer (OpenGL) — lightweight fallback, GNU target
-cargo build --target x86_64-pc-windows-gnu
-```
+### WSL cross-builds
 
-**Debug only during development**: only the two targets above. Leave `--release` and
-the release-time `just` recipes (`rel` / `skia` / `all` / `notes`) to the user, who runs
-them when publishing.
+- Skia: `cargo xwin build --target x86_64-pc-windows-msvc --features skia`.
+- femtovg: `cargo build --target x86_64-pc-windows-gnu`.
+- Tests, when warranted: `cargo test --target x86_64-pc-windows-gnu`.
 
-**Hard requirement**: builds must be **0 errors and 0 warnings** in the same round.
+### Manual deployment on Windows
 
-**Tests**: `cargo test --target x86_64-pc-windows-gnu` takes ~35 s. **Do not run it
-every round** — run it only when the user explicitly asks for a code check / test run,
-or when you changed pure logic that already has unit tests and you are genuinely unsure.
-Everyday verification = build + on-machine probe (below).
+- Deploy only on request. Stop old Rove instances before copying the executables.
+- Copy `target\debug\rove.exe` after **each** native build, before building the other renderer:
+  Skia → `$HOME\Downloads\rove-dbg-skia.exe`; femtovg → `$HOME\Downloads\rove-dbg-menu105.exe`.
 
-**Deploying for the user to test by hand**: `Stop-Process` old instances first, then copy
-the two exes to `C:\Users\captain\Downloads\rove-dbg-menu105.exe` (femtovg) and
-`rove-dbg-skia.exe` (Skia). The app holds a global single-instance mutex: if an old
-instance is alive, the new process hands off and exits by itself
-(log line `forwarded to running daemon, exiting`).
+## Git
 
-**git**: the user commits. Reading `git status` / `git diff` is fine; **never**
-`commit` / `stash` / `checkout` on your own. Write commit messages only when asked.
-Don't touch the README unless the user asks.
-
-**Commit messages**: first line = what the user can notice; body grouped by feature;
-no internal names (types, paths, library terms), no jargon. Never mention a defect
-that this same change introduced and then fixed — "I nearly broke X, then fixed it"
-is noise to the reader. Describe the result, not the road there.
+- The user commits. Reading `git status` / `git diff` is fine; never commit, stash, or
+  checkout on your own.
+- Write commit messages only when asked. First line = what the user can notice; body
+  grouped by feature. No internal names, paths, jargon, or development history. Do not
+  mention defects introduced and fixed in the same change.
+- Do not edit READMEs unless asked.
 
 ## Code conventions
 
-- **No filesystem work on the UI thread**: directory listing, thumbnails, folder sizes
-  and search all run on worker threads; results merge into the 40 ms main poll.
-- **Never `if x.borrow() … { x.borrow_mut() }`** (`refcell_guard` rejects that shape).
-  If you need read+write, take a single `borrow_mut()`; inside event callbacks use
-  `try_borrow_mut()` plus a flag so the re-entrant work is finished by the poll.
-- **Slint traps** (all of these have burned us):
-  - `Rectangle` has no `has-hover`; wrap it in a `TouchArea` for hover;
-  - children inside a layout cannot set `x` / `y`; leave the layout for absolute positioning;
-  - `HorizontalLayout { alignment: center }` re-centers when one child hides — use
-    absolute positioning instead;
-  - a fixed-`width` layout inside a free-position parent gets centered unless `x: 0px`;
-  - `wrap: word-wrap` does **not** break CJK text;
-  - `in-out property … : other.thing` in both directions creates a binding loop — use an
-    empty default property and push values from Rust.
-- **Never treat UI getters as geometry truth**: `get_list_height()` / `get_view_width()` /
-  `get_scroll_x_out()` return stale values after window resizing, split toggling and
-  horizontal scrolling. Always use the numbers Slint passes in callback arguments
-  (`view-size-changed` / `column-window-changed`), store them in Rust, compute from those.
-  Getters are only a first-frame fallback.
-- **One single source per geometry value**: rows-per-column and the column width table are
-  computed in Rust and pushed down; Slint only reads them. Two independent computations
-  drift by a frame and paint items into the wrong column.
-- **i18n**: the ZH and EN arrays in `src/i18n.rs` are index-aligned; add a key to both
-  (`dictionaries_are_aligned` fails otherwise). Change display strings only in the
-  dictionaries — internal ids (`details` / `list` / `columns` / `icons-*`) are used by
-  config, per-path view memory and shortcuts, so they stay.
-- **Icons**: user-supplied single-color Lucide silhouettes. At small sizes (16 px) the
-  stroke must be 1 px — 2 px smears the glyph. Verify both renderers when adding one.
-  - Sources live in `assets/menu-icons/*.svg` (`stroke="currentColor"`, `viewBox 24`).
-    Every icon has **two** derived artifacts: the 48×48 `.alpha` mask for native menus and
-    the 48×48 tinted `assets/ui/*.png` for Slint. Filenames don't always match the source —
-    the mapping table and the colour table are in `assets/menu-icons/README.md`; follow
-    them instead of inventing a new name or tint.
-  - Generate the Slint PNG by rendering **at 48×48** (`rsvg-convert -w 48 -h 48`, stroke
-    colour baked in) or by the README's mask-then-composite order. Never composite a
-    192px render onto a 48×48 canvas: ImageMagick crops it to the top-left corner and the
-    icon ships as one zoomed fragment while the bbox still looks plausible. Check the
-    result with `magick FILE -alpha extract -threshold 20% -format '%@' info:` — a full
-    glyph is ~40–44 px inside the 48 px box.
-  - Simple geometric glyphs may also be drawn inline in Slint (`Rectangle` + `Path`) —
-    fine for a pixel-aligned box, but then it is a second style next to the PNG set, so
-    prefer the PNG unless the shape is trivial.
-- **PowerShell scripts** (`docs/tools/*.ps1`): when written from WSL they must be
-  **UTF-8 with BOM + CRLF**, otherwise Windows PowerShell 5.1 decodes them as ANSI and dies
-  with `The string is missing the terminator`. `config.json` is the opposite: **no BOM**.
+- No filesystem work on the UI thread. Run directory listing, thumbnails, folder sizes
+  and search on workers; merge results in the 40 ms main poll.
+- Never use `if x.borrow() … { x.borrow_mut() }`. Take one `borrow_mut()` for read/write;
+  in callbacks use `try_borrow_mut()` and defer re-entrant work to the poll via a flag.
+- Slint:
+  - Use `TouchArea` for hover, not `Rectangle`.
+  - For exact placement, use `x` / `y` outside layouts, not `HorizontalLayout` alignment.
+  - Set `x: 0px` on left-aligned fixed-width layouts in free-position parents.
+  - Do not rely on `word-wrap` for CJK text.
+  - Avoid circular property bindings. Set one default and push values from Rust.
+- One source per geometry value. Do not compute the same layout independently in Rust
+  and Slint. Compute rows per column and column widths in Rust.
+- Cache `view-size-changed` / `column-window-changed` arguments in Rust. Use geometry
+  getters only as a first-frame fallback, never after resize, split or horizontal scroll.
+- Keep ZH and EN index-aligned in `src/i18n.rs`. Change display strings there only;
+  preserve internal IDs (`details`, `list`, `columns`, `icons-*`).
+- Save `docs/tools/*.ps1` as UTF-8 with BOM and CRLF for Windows PowerShell 5.1.
+  Save `config.json` as UTF-8 **without BOM**.
+
+## Icons
+
+- Use the supplied monochrome Lucide SVGs in `assets/menu-icons/` (`currentColor`,
+  24×24 viewBox). Keep strokes at 1 px at 16 px. Use inline Slint only for simple shapes.
+- Register outputs and tints in `tools/icons/src/catalog.rs`. Let the build or `just icons`
+  generate 48×48 menu masks and UI PNGs. Do not edit generated files by hand.
+- Run `just icons-check` and verify both renderers when adding icons.
+
+## Single-line text inputs (hard rule)
+
+- Use `SingleLineEdit` for single-line inputs, never a raw `TextInput` or a local substitute.
+  Migrate legacy single-line inputs in the component you touch.
+- Bind `mouse-pressed` to the window's winit left-button state; dialogs must forward it.
+- Bind writable text with `<=>`; write model-backed edits back via `text-changed`.
+- Keep `preferred-width: 0px`, `min-width: 0px`, inner `height: 100%` and inner width
+  `max(root.width + root.scroll-x + 2px, root.content-w + 2px)`.
+- Keep the focus `TouchArea` below `ContextMenuArea` / `TextInput`, never above.
+- When testing input behavior, verify caret tracking, drag-selection from the right margin,
+  auto-scroll at both edges, vertical centering and unchanged neighbor positions.
 
 ## Debugging UI problems
 
-- Logging: `logv!` only prints with `ROVE_LOG=2` (`L0` always prints). Layout diagnostics,
-  all throttled by value: `[state]` (view / y / x, plus the rename overlay when active),
-  `[collay]` (column layout), `[sizer]` (viewport size changes), `[view]` (save / restore
-  on view switch). `L0` and `!!` are reserved for real anomalies — don't use them for
-  routine diagnostics.
-- Probes: `docs/tools/probe-window.ps1` (DPI-aware full-window screenshot + optional wheel
-  scroll) together with `docs/tools/probe-geometry.py` (measures content right edge /
-  horizontal thumb / vertical thumb from a screenshot). The app exposes
-  `ROVE_PROBE_SCROLL_X` / `ROVE_PROBE_SCROLL_Y` / `ROVE_PROBE_SPLIT` env hooks for these;
-  they are no-ops in normal runs.
-- **Switch to a US keyboard layout before synthesizing input**: with a Chinese IME active,
-  `SendKeys` / `keybd_event` are frequently swallowed (typing does nothing, `Alt+Left`
-  doesn't fire — you'll see no `[nav] history jump` in the log). Use
-  `LoadKeyboardLayout('00000409')` + `WM_INPUTLANGCHANGEREQUEST` +
-  `ImmAssociateContextEx(hwnd, NULL, 0)`. Full snippet and the other pitfalls are in
-  `docs/tools/README.md`.
-- Claims need evidence: state the before/after log lines or the pixel numbers, and say
-  explicitly what you did **not** verify.
+- Use `ROVE_LOG=2` and `logv!` for routine diagnostics (`[state]`, `[collay]`, `[sizer]`,
+  `[view]`). Log only changes. Reserve `L0` and `!!` for real anomalies.
+- For approved desktop probes, use `docs/tools/probe-window.ps1` and `docs/tools/probe-geometry.py`.
+  Set `ROVE_PROBE_SCROLL_X`, `ROVE_PROBE_SCROLL_Y` or `ROVE_PROBE_SPLIT` only for probes.
+  Switch to US layout (`00000409`) before synthesizing input. Follow `docs/tools/README.md`.
+- Report before/after log lines or pixel measurements. State what was **not** verified.
